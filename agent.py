@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter, OrderedDict
 import ipaddress
+import hashlib
 import sys
 import getpass
 import http.client
@@ -19,7 +20,7 @@ from urllib.parse import urlencode, urlsplit
 
 from agent_inspection import InspectionError, collect as collect_inspection
 
-VERSION = '0.8.0'
+VERSION = '0.9.0'
 TCP_ID_LIMIT = 10000
 TCP_BASELINE_LIMIT = 100000
 SCAN_WINDOW_SECONDS = 120
@@ -29,6 +30,7 @@ SCAN_SYN, SCAN_ESTABLISHED = 1, 2
 SCAN_WEB_PORTS = (80, 443, 8080, 8443)
 RESULT_CACHE_LIMIT = 4
 MAX_SAMPLE_SPAN = 600
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 RETRY_SECONDS = 30
 SOCKET = os.getenv('IA_INCUS_SOCKET', '/var/lib/incus/unix.socket')
 
@@ -91,11 +93,13 @@ def socket_count(pid, proto, root=Path('/proc')):
     for suffix in ('', '6'):
         try:
             with (folder / (proto + suffix)).open('rb') as f:
-                next(f, None)
+                if next(f, None) is None:
+                    return None
                 for i, row in enumerate(f):
                     if i >= 50000:
                         return None  # Do not turn a truncated sample into a low reading.
-                    if proto == 'udp' or row.split(None, 4)[3] == b'01':
+                    state = row.split(None, 4)[3]
+                    if proto == 'udp' or state == b'01':
                         total += 1
         except FileNotFoundError:
             if not suffix or not folder.exists():
@@ -120,6 +124,7 @@ def tcp_profile(pid, root=Path('/proc'), record_peers=False, identities=None, sc
         return {}
     folder = root / str(pid) / 'net'
     listeners, established = set(), []
+    listener_endpoints = set()
     observed = set() if identities is not None else None
     scan = {} if scan_targets is not None else None
     families = set()
@@ -147,17 +152,22 @@ def tcp_profile(pid, root=Path('/proc'), record_peers=False, identities=None, sc
                         return {}
                     fields = line.split()
                     local, remote, state = fields[1:4]
-                    port = int(local.split(b':')[1], 16)
+                    local_ip, local_port = local.split(b':')
+                    port = int(local_port, 16)
+                    address = proc_address(local_ip)
                     if state == b'0A':
+                        if not 1 <= port <= 65535:
+                            return {}
                         listeners.add(port)
+                        listener_endpoints.add((suffix, None if address.is_unspecified else address, port))
                         continue
                     counts['tcp_total'] += 1
                     if state == b'01':
                         # Normalize before counting distinct peers or truncating the
                         # optional details; mapped IPv6 and IPv4 are the same IP.
-                        address = proc_address(remote.split(b':')[0])
+                        peer = proc_address(remote.split(b':')[0])
                         remote_port = int(remote.split(b':')[1], 16) if scan is not None else None
-                        established.append((port, address, remote_port))
+                        established.append((suffix, address, port, peer, remote_port))
                         if observed is not None:
                             # Socket inode distinguishes reused endpoint tuples. Invalid
                             # identities invalidate only the abuse metric, not TCP count.
@@ -185,11 +195,14 @@ def tcp_profile(pid, root=Path('/proc'), record_peers=False, identities=None, sc
     counts['listen'] = sorted(listeners)[:128]
     counts['listen_count'] = len(listeners)
     peers = {'src': Counter(), 'dst': Counter()}
-    for port, address, remote_port in established:
-        incoming = port in listeners
-        peers['src' if incoming else 'dst'][address] += 1
+    for suffix, local, port, peer, remote_port in established:
+        # A listener on another address or address family does not make this
+        # socket inbound. Wildcard listeners match their own proc table.
+        incoming = ((suffix, local, port) in listener_endpoints or
+                    (suffix, None, port) in listener_endpoints)
+        peers['src' if incoming else 'dst'][peer] += 1
         if not incoming and scan is not None:
-            scan_add(address, remote_port, SCAN_ESTABLISHED)
+            scan_add(peer, remote_port, SCAN_ESTABLISHED)
     for key, addresses in peers.items():
         counts[key + '_count'] = len(addresses)
         if record_peers:
@@ -272,6 +285,22 @@ def inventory(item):
     return root, {k: v.strip()[:256].strip() for k, v in info.items() if v and v.strip() and v.isprintable()}
 
 
+def process_start(pid, root):
+    """Linux process birth tick (comm may contain spaces and parentheses)."""
+    if type(pid) is not int or pid <= 1:
+        return None
+    try:
+        return int((root / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def interface_identity(interface):
+    # Name alone can survive replacement of a NIC; Incus exposes the MAC and
+    # link properties. Do not compare addresses (DHCP changes are not resets).
+    return tuple(interface.get(k) for k in ('hwaddr', 'host_name', 'type'))
+
+
 def delta(current, previous):
     if current is not None and previous is not None and current >= previous:
         return current - previous
@@ -289,6 +318,11 @@ class HostSampler:
             try:
                 fn(out)
             except (OSError, ValueError, IndexError, KeyError, StopIteration):
+                # A failed read is an unknown interval, not a zero baseline.
+                if fn == self.processor:
+                    self.cpu = None
+                elif fn == self.network:
+                    self.net = None
                 continue  # Unavailable host metrics must not interrupt container reporting.
         out['tcp'] = socket_count(1, 'tcp', self.root)
         return out
@@ -296,13 +330,18 @@ class HostSampler:
     def processor(self, out):
         lines = (self.root / 'stat').read_text().splitlines()
         ticks = [int(x) for x in lines[0].split()[1:9]]  # guest time already included in user/nice
-        total, idle = sum(ticks), ticks[3] + ticks[4]
-        out['cores'] = sum(bool(re.match(r'^cpu\d+ ', row)) for row in lines)
-        if self.cpu:
-            elapsed, rest = total - self.cpu[0], idle - self.cpu[1]
-            if elapsed > 0 and 0 <= rest <= elapsed:
+        if len(ticks) != 8 or any(tick < 0 for tick in ticks):
+            raise ValueError('Incomplete host CPU counters')
+        cores = out['cores'] = sum(bool(re.match(r'^cpu\d+ ', row)) for row in lines)
+        if self.cpu and self.cpu[0] == cores:
+            changes = [delta(tick, old) for tick, old in zip(ticks, self.cpu[1])]
+            # A decrease in one category can be hidden by growth in others.
+            # CPU hotplug and even Linux iowait adjustments can invalidate
+            # the interval; do not turn those into a utilization percentage.
+            if None not in changes and sum(changes) > 0:
+                elapsed, rest = sum(changes), changes[3] + changes[4]
                 out['cpu'] = round(100 * (elapsed - rest) / elapsed, 2)
-        self.cpu = total, idle
+        self.cpu = cores, ticks
 
     def memory(self, out):
         mem = {key.rstrip(':'): int(value) * 1024 for key, value, *_ in
@@ -334,7 +373,7 @@ class HostSampler:
         now, rx, tx = time.monotonic(), int(counters[0]), int(counters[8])
         if self.net and self.net[0] == interface:
             elapsed = now - self.net[1]
-            if elapsed > 0 and rx >= self.net[2] and tx >= self.net[3]:
+            if 0 < elapsed <= MAX_SAMPLE_SPAN and rx >= self.net[2] and tx >= self.net[3]:
                 out.update(rx_rate=round((rx-self.net[2])/elapsed, 2), tx_rate=round((tx-self.net[3])/elapsed, 2))
         self.net = interface, now, rx, tx
 
@@ -881,7 +920,7 @@ class Sampler:
                          (not member or item.get('location') == member)]
         pid_counts, net_counts, net_ids = Counter(), Counter(), {}
         host_net = None
-        if self.allow_auto_ban or self.connections:
+        if local_entries:
             try: host_net = os.readlink(self.proc_root / '1' / 'ns' / 'net')
             except OSError: pass
             for item in local_entries:
@@ -922,14 +961,19 @@ class Sampler:
             identities = []
             started = state.get('started_at') or item.get('last_used_at')
             uuid = instance_uuid(item)
-            key = (project, name, pid, started, uuid)
-            incarnation_known = (uuid is not None and type(pid) is int and pid > 0 and
-                                 isinstance(started, str) and bool(started))
+            birth = process_start(pid, self.proc_root)
+            key = (project, name, pid, started, uuid, birth)
+            incarnation_known = (uuid is not None and type(pid) is int and pid > 1 and
+                                 (birth is not None or isinstance(started, str) and bool(started)))
+            # A stable, opaque incarnation lets the controller discard evidence
+            # from the previous run even if it never observed Stopped.
+            if incarnation_known:
+                row['incarnation'] = hashlib.sha256(json.dumps((uuid, pid, started, birth, net)).encode()).hexdigest()
             # Same namespace/PID safeguards as the ordinary isolation estimate;
             # do not attribute known shared or raw-LXC network traffic to a tenant.
             scan_targets = [] if (incarnation_known and isolated and scan_budget > 0 and
                                   auto_network_eligible(item)) else None
-            if self.connections:
+            if self.connections and isolated:
                 row.update(tcp_profile(pid, self.proc_root, self.record_peers, identities, scan_targets))
                 row['udp'] = socket_count(pid, 'udp', self.proc_root)
                 if scan_targets is not None:
@@ -963,33 +1007,51 @@ class Sampler:
             at, last_cpu, last_net = self.previous.get(key, (now, None, {}))
             elapsed = now - at
             used = delta(cpu, last_cpu)
-            if used is not None and elapsed > 0:
+            span_valid = type(pid) is int and pid > 1 and 0 < elapsed <= MAX_SAMPLE_SPAN
+            if used is not None and span_valid:
                 row['cpu'] = round(used / elapsed / 1e7, 2)
-            span_valid = incarnation_known and 0 < elapsed <= MAX_SAMPLE_SPAN
             if incarnation_known and identities:
                 current, families = identities[0]
                 cost = max(1, len(current))
                 if cost <= tcp_budget:
                     tcp_budget -= cost
-                    previous = self.tcp_previous.get(key)
+                    tcp_key = key + (net,)
+                    previous = self.tcp_previous.get(tcp_key)
                     if span_valid and previous is not None and previous[0] == at and previous[2] == families:
                         row['new_tcp'] = len(current - previous[1])
-                    tcp_baseline[key] = (now, current, families)
-            net = {}
-            for direction, counter in [('rx', 'bytes_received'), ('tx', 'bytes_sent')]:
-                values = {k: available((v.get('counters') or {}).get(counter)) for k, v in interfaces.items()}
-                net[direction] = values
+                    tcp_baseline[tcp_key] = (now, current, families)
+            net_baseline = {direction: {(k, net, interface_identity(v)): available((v.get('counters') or {}).get(counter))
+                                        for k, v in interfaces.items()} if isolated else {}
+                            for direction, counter in [('rx', 'bytes_received'), ('tx', 'bytes_sent')]}
+            # A decrease in either directional counter can indicate a reset
+            # of the entire NIC. An increasing sibling may have caught up past
+            # its old baseline, so withhold both deltas for that interval.
+            counter_reset = False
+            for direction, values in net_baseline.items():
+                old = last_net.get(direction, {})
+                if any(values[k] is not None and old[k] is not None and values[k] < old[k]
+                       for k in values.keys() & old.keys()):
+                    counter_reset = True
+                    break
+            for direction, values in net_baseline.items():
                 if not values or None in values.values():
                     continue
-                row[direction] = sum(values.values())
+                total = sum(values.values())
+                if total <= 2**64 - 1:
+                    row[direction] = total
                 old = last_net.get(direction, {})
                 changes = [delta(n, old.get(k)) for k, n in values.items()]
-                if elapsed > 0 and values.keys() == old.keys() and None not in changes:
-                    row[direction + '_bytes'] = sum(changes)
-                    row[direction + '_rate'] = round(sum(changes) / elapsed, 2)
-            if span_valid and any(metric in row for metric in ('rx_bytes', 'tx_bytes', 'new_tcp')):
+                if span_valid and not counter_reset and values.keys() == old.keys() and None not in changes:
+                    change = sum(changes)
+                    if change <= 10**15:  # Controller's bounded per-sample delta.
+                        rate = change / elapsed
+                        if rate <= 2**63 - 1:
+                            row[direction + '_bytes'] = change
+                            row[direction + '_rate'] = round(rate, 2)
+            if span_valid and any(metric in row for metric in ('cpu', 'rx_bytes', 'tx_bytes', 'new_tcp')):
                 row['sample_span'] = math.ceil(elapsed)
-            baseline[key] = (now, cpu, net)
+            if elapsed >= 0:
+                baseline[key] = (now, cpu, net_baseline)
         self.previous = baseline
         self.tcp_previous = tcp_baseline
         self.scan_previous = scan_baseline
@@ -997,21 +1059,33 @@ class Sampler:
 
 
 def post(url, path, token, data):
-    dest = urlsplit(url)
-    local = dest.hostname in ('127.0.0.1', 'localhost', '::1')
-    if not dest.hostname or dest.username or dest.query or dest.fragment or dest.path.strip('/'):
+    # urlsplit strips some control characters and does not distinguish an
+    # empty query/fragment from an absent delimiter. Reject before parsing.
+    if (not isinstance(url, str) or not url or not url.isprintable() or
+            any(c.isspace() for c in url) or any(c in url for c in ('?', '#', '\\'))):
         raise ValueError('Use an origin URL without path or credentials')
+    dest = urlsplit(url)
+    if (not dest.hostname or dest.username is not None or dest.password is not None or
+            dest.path not in ('', '/') or not re.fullmatch(r'(?:\[[0-9a-fA-F:.]+\]|[^:\[\]@%]+)(?::[0-9]+)?', dest.netloc)):
+        raise ValueError('Use an origin URL without path or credentials')
+    port = dest.port  # Raises ValueError for invalid or out-of-range ports.
+    if port == 0:
+        raise ValueError('Invalid controller port')
+    local = dest.hostname in ('127.0.0.1', 'localhost', '::1')
     if dest.scheme != 'https' and not (local and dest.scheme == 'http'):
         raise ValueError('HTTPS is required outside loopback')
     cls = http.client.HTTPSConnection if dest.scheme == 'https' else http.client.HTTPConnection
-    conn = cls(dest.hostname, dest.port, timeout=20)
+    conn = cls(dest.hostname, port, timeout=20)
     try:
         conn.request('POST', path, json.dumps(data).encode(),
                      {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
         res = conn.getresponse()
         if res.status != 200:
             raise OSError(f'Controller HTTP {res.status}')
-        return json.load(res)
+        body = res.read(MAX_RESPONSE_BYTES + 1)
+        if len(body) > MAX_RESPONSE_BYTES:
+            raise ValueError('Controller response exceeds size limit')
+        return json.loads(body)
     finally:
         conn.close()
 

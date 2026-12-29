@@ -89,6 +89,41 @@ class Validation(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 i.encode_evidence(dict(enriched, processes=[dict(row, **change)]))
 
+    def test_activity_and_resources_exact_optional_schema_and_bounds(self):
+        legacy = evidence()
+        activity = dict.fromkeys(i.ACTIVITY_FIELDS, 0) | dict(in_public_peers=1,
+                    out_public_peers=1, smtp25_out_public_sockets=2, smtp25_out_public_peers=1)
+        resources = dict(age_s=60, cpu_avg_millicores=2500, rss_kib=1234)
+        row = dict(legacy['processes'][0], tcp_out_peers=2, tcp_out_remote_ports=1,
+                   tcp_syn_peers=0, tcp_syn_remote_ports=0, tcp_activity=activity,
+                   process_resources=resources, flags=['miner_tool', 'kernel_name_user_exe'])
+        enriched = dict(legacy, processes=[row])
+        self.assertEqual(json.loads(i.encode_evidence(enriched)), enriched)
+        complete = dict(enriched, process_count=1, truncated=False, limitations=[], network_coverage='complete',
+                        processes=[dict(row, udp=0, process_resources=None)])
+        self.assertEqual(json.loads(i.encode_evidence(complete)), complete)
+        self.assertEqual(json.loads(i.encode_evidence(dict(enriched, processes=[dict(row, tcp_activity=None)])))
+                         ['processes'][0]['tcp_activity'], None)
+        with self.assertRaises(ValueError):
+            i.encode_evidence(dict(complete, processes=[dict(complete['processes'][0], tcp_activity=None)]))
+        for bad in (activity | {'ip': '10.0.0.1'}, activity | {'path': '/secret'},
+                    activity | {'out_public_peers': True}, activity | {'in_public_peers': -1},
+                    activity | {'syn_retransmit_sockets': 1}, activity | {'smtp25_out_public_sockets': 3},
+                    activity | {'smtp25_out_public_peers': 2}, activity | {'smtp25_out_public_peers': 0},
+                    activity | {'out_loopback_sockets': 1}, activity | {'out_public_peers': 32769},
+                    activity | {'out_public_peers': '1'}, activity | {'out_public_peers': 1.5}, {}, []):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                i.encode_evidence(dict(enriched, processes=[dict(row, tcp_activity=bad)]))
+        for bad in (resources | {'argv': 'secret'}, resources | {'age_s': True}, resources | {'age_s': -1},
+                    resources | {'rss_kib': '12'}, resources | {'cpu_avg_millicores': 2**53 + 1}, {}, []):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                i.encode_evidence(dict(enriched, processes=[dict(row, process_resources=bad)]))
+        for change in (dict(tcp_syn_peers=None), dict(tcp_out_peers=0), dict(tcp_out_remote_ports=0),
+                       dict(public_peers=0), dict(tcp_out=None)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                i.encode_evidence(dict(enriched, processes=[row | change]))
+        self.assertEqual(json.loads(i.encode_evidence(legacy)), legacy)
+
     def test_same24_syn_clue_optional_schema_and_privacy(self):
         legacy = evidence()
         clue = dict(port=2222, destinations=16, syn_sockets=20)

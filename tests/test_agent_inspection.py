@@ -25,8 +25,9 @@ def address(ip, port):
                     for i in range(0, len(raw), 4)) + f':{port:04X}'.encode()
 
 
-def socket_line(local, remote, state, inode):
-    return b'0: ' + address(*local) + b' ' + address(*remote) + b' ' + state + b' 0 0 0 0 0 ' + str(inode).encode() + b'\n'
+def socket_line(local, remote, state, inode, retransmit=0):
+    return (b'0: ' + address(*local) + b' ' + address(*remote) + b' ' + state +
+            b' 0 0 ' + f'{retransmit:x}'.encode() + b' 0 0 ' + str(inode).encode() + b'\n')
 
 
 def process(pid, local, ppid, comm, exe, pidns=42, netns=43, cgroup='/lxc.payload.ct/system.slice'):
@@ -81,6 +82,10 @@ class FakeProc:
         d = self.data
         if path == 'stat':
             values = [b'S', str(d['ppid']).encode()] + [b'0'] * 17 + [str(d['start']).encode()]
+            if 'resource_stat' in d:
+                user, system, rss = d['resource_stat']
+                values[11:13] = [str(user).encode(), str(system).encode()]
+                values.extend((b'0', str(rss).encode()))
             value = str(d['pid']).encode() + b' (' + d['comm'] + b') ' + b' '.join(values)
         elif path == 'status':
             value = f"Name:\ttest\nNSpid:\t{d['pid']}\t{d['local']}\n".encode()
@@ -141,7 +146,9 @@ class ProcInspection(unittest.TestCase):
                                    remote_ports=3, remote_ports_sample=[80, 443, 54321],
                                    tcp_syn_peers=1, tcp_syn_remote_ports=1,
                                    tcp_out_peers=1, tcp_out_remote_ports=1,
-                                   tcp_syn_ipv4_24_port_clues=[],
+                                   tcp_syn_ipv4_24_port_clues=[], process_resources=None,
+                                   tcp_activity=dict.fromkeys(ins.ACTIVITY_FIELDS, 0) |
+                                   dict(in_public_peers=1, out_public_peers=1, syn_public_peers=1),
                                    listen=[dict(proto='tcp', port=443, scope='wildcard'),
                                            dict(proto='udp', port=53, scope='loopback')]))
         self.assertEqual(evidence['processes'][0]['ppid'], 0)
@@ -149,10 +156,86 @@ class ProcInspection(unittest.TestCase):
         self.assertEqual(evidence['processes'][2]['comm'], '[redacted]')
         self.assertIsNone(evidence['processes'][2]['exe'])
         self.assertTrue(all(pid in (200, 201, 202) for pid, _ in f.sensitive_reads))
+        self.assertNotIn((201, 'cmdline'), f.sensitive_reads)  # Proxy basename alone suffices.
         self.assertTrue(all(pid == 200 for pid, _ in f.net_reads))
         text = json.dumps(evidence)
         for secret in ('PASSWORD', 'secret', '/host', '192.0.2.4', '1.1.1.1', '8.8.8.8', '10.0.0.5', 'socket:['):
             self.assertNotIn(secret, text)
+
+    def test_public_tcp_activity_is_directional_and_inode_bounded(self):
+        f = Fixture()
+        f.data[201].update(comm=b'python3', exe='/fixture/python3', fds=[])
+        f.tables = {proto: [] for proto in f.tables}
+
+        def add(local, remote, state, proto='tcp', retransmit=0, owned=True):
+            inode = 100 + sum(map(len, f.tables.values()))
+            f.tables[proto].append(socket_line(local, remote, state, inode, retransmit))
+            if owned:
+                f.data[201]['fds'].append(f'socket:[{inode}]')
+
+        add(('::', 8080), ('::', 0), b'0A', 'tcp6')
+        # IPv4-mapped client on a dual-stack listener, source port 25: NOT SMTP egress.
+        add(('::ffff:10.0.0.2', 8080), ('::ffff:8.8.8.8', 25), b'01', 'tcp6')
+        add(('127.0.0.1', 8080), ('127.0.0.1', 50000), b'01')
+        add(('127.0.0.1', 50001), ('127.0.0.1', 8080), b'01')
+        add(('10.0.0.2', 50002), ('1.1.1.1', 25), b'01')
+        add(('10.0.0.2', 50003), ('1.1.1.1', 25), b'01')
+        add(('10.0.0.2', 50004), ('1.1.1.1', 587), b'01')
+        add(('10.0.0.2', 50005), ('10.0.0.3', 25), b'01')
+        add(('10.0.0.2', 50006), ('9.9.9.9', 25), b'02', retransmit=3)
+        f.data[201]['fds'].append(f.data[201]['fds'][-1])
+        add(('10.0.0.2', 50007), ('9.9.9.9', 25), b'02')
+        add(('10.0.0.2', 50008), ('8.8.4.4', 25), b'02', retransmit=1)
+        add(('10.0.0.2', 50009), ('8.8.4.4', 465), b'02', retransmit=2)
+        add(('10.0.0.2', 50010), ('8.8.8.8', 25), b'01', 'udp')
+        add(('10.0.0.2', 50011), ('8.8.8.8', 25), b'03', retransmit=4)
+        add(('10.0.0.2', 50012), ('8.8.8.8', 25), b'02', retransmit=4, owned=False)
+        evidence = f.collect()
+        self.assertEqual(evidence['unattributed'], 1)
+        row = evidence['processes'][1]
+        self.assertEqual(row[ins.TCP_ACTIVITY], dict(in_public_peers=1, out_public_peers=1,
+            syn_public_peers=2, in_loopback_sockets=1, out_loopback_sockets=1, syn_retransmit_sockets=3,
+            smtp25_out_public_sockets=2, smtp25_out_public_peers=1,
+            smtp25_syn_public_sockets=3, smtp25_syn_public_peers=2))
+        self.assertEqual(json.loads(inspection.encode_evidence(evidence)), evidence)
+        for ip in ('1.1.1.1', '9.9.9.9', '10.0.0.3', '127.0.0.1', '8.8.4.4'):
+            self.assertNotIn(ip, json.dumps(evidence))
+        f.data[201]['fd_denied'] = True
+        self.assertIsNone(f.collect()['processes'][1][ins.TCP_ACTIVITY])
+
+    def test_ssh_chain_option_is_fixed_flag_only(self):
+        f = Fixture()
+        f.data[201].update(comm=b'ssh', exe='/secret/bin/ssh',
+                           args=b'ssh\0-fND1080\0-J\0private-user@192.0.2.5\0destination\0-Lremote-command\0')
+        evidence = f.collect()
+        row = evidence['processes'][1]
+        self.assertEqual(row['flags'], ['proxy_args', 'ssh_transport_proxy_args'])
+        self.assertEqual(json.loads(inspection.encode_evidence(evidence)), evidence)
+        model = process_analysis.model_evidence(process_analysis.derived_evidence(evidence))
+        for secret in ('private-user', '192.0.2.5', 'destination', '/secret/bin', 'remote-command', '1080'):
+            self.assertNotIn(secret, json.dumps(evidence))
+            self.assertNotIn(secret, json.dumps(model))
+        self.assertEqual(ins.ACTIVITY_FIELDS, inspection.ACTIVITY_FIELDS)
+        self.assertEqual(ins.MAX_SOCKETS, inspection.MAX_ACTIVITY_COUNT)
+
+    def test_miner_label_and_resources_from_pinned_stat(self):
+        f = Fixture()
+        f.data[201].update(comm=b'kthreadd', exe='/private/xmrig', resource_stat=(18000, 2000, 512))
+        f.data[202].update(comm=b'worker', exe='/private/xmrig-backup')
+        with patch.object(ins.time, 'CLOCK_BOOTTIME', 7, create=True), patch.object(
+                ins.time, 'clock_gettime', return_value=101.23, create=True), patch.object(
+                ins.os, 'sysconf', side_effect=lambda name: {'SC_CLK_TCK': 100, 'SC_PAGE_SIZE': 4096}[name], create=True):
+            evidence = f.collect()
+        row = evidence['processes'][1]
+        self.assertEqual(set(row['flags']), {'miner_tool', 'name_mismatch', 'kernel_name_user_exe'})
+        self.assertEqual(row[ins.RESOURCE_FIELD], dict(age_s=100, cpu_avg_millicores=2000, rss_kib=2048))
+        self.assertNotIn('miner_tool', evidence['processes'][2]['flags'])
+        self.assertIsNone(evidence['processes'][2][ins.RESOURCE_FIELD])
+        self.assertNotIn((201, 'cmdline'), f.sensitive_reads)
+        self.assertNotIn('/private', json.dumps(evidence))
+        self.assertEqual(json.loads(inspection.encode_evidence(evidence)), evidence)
+        self.assertIsNone(ins.resource_metrics(100, (1, 1), 1, 100, 4096))
+        self.assertIsNone(ins.resource_metrics(0, None, 1, 100, 4096))
 
     def test_directional_fanout_ignores_inbound_udp_and_unrelated_states(self):
         f = Fixture()
@@ -305,7 +388,7 @@ class ProcInspection(unittest.TestCase):
         self.assertEqual(json.loads(inspection.encode_evidence(evidence)), evidence)
         udev, worker = evidence['processes'][1:]
         self.assertEqual((udev['comm'], udev['exe'], udev['flags']), ('systemd-udevd', 'udevadm', []))
-        self.assertEqual((worker['comm'], worker['exe'], worker['flags']), ('kworker/u8:2', 'python3', ['name_mismatch']))
+        self.assertEqual((worker['comm'], worker['exe'], worker['flags']), ('kworker/u8:2', 'python3', ['kernel_name_user_exe', 'name_mismatch']))
         self.assertEqual(ins.safe_comm(b'kworker/0:1H'), 'kworker/0:1H')
         self.assertIsNone(ins.safe_name('kworker/u8:2'))  # No executable/path exception.
         for raw in (b'/etc/passwd', b'kworker/../../x', b'kworker/secret', b'kworker/u8:2/x',
@@ -461,6 +544,11 @@ class ProcInspection(unittest.TestCase):
         self.assertEqual(ins.ssh_flags([b'-i', b'-D', b'host', b'-L80:host:80']), set())
         self.assertEqual(ins.ssh_flags([b'-D8080', b'-L', b'8080:remote:80', b'host']), {'proxy_args', 'tunnel_args'})
         self.assertEqual(ins.ssh_flags([b'host', b'-D8080']), set())
+        self.assertEqual(ins.ssh_flags([b'-fND1080', b'-J', b'jump', b'host']), {'proxy_args', 'ssh_transport_proxy_args'})
+        self.assertEqual(ins.ssh_flags([b'-oProxyCommand=secret', b'host']), {'ssh_transport_proxy_args'})
+        self.assertEqual(ins.ssh_flags([b'-Jnone', b'-oProxyCommand=none', b'host']), set())
+        self.assertEqual(ins.ssh_flags([b'-i-D1080', b'host']), set())
+        self.assertEqual(ins.ssh_flags([b'host', b'-Jjump']), set())
         self.assertEqual(ins.ssh_flags([b'-o', b'DynamicForward=127.0.0.1:99', b'host']), {'proxy_args'})
         self.assertIsNone(ins.safe_name('..'))
         self.assertIsNone(ins.safe_name('hidden-1.2.3.4'))

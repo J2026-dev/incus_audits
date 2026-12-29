@@ -32,6 +32,7 @@ services:
       PGUSER: auditor
       PGDATABASE: incusaudits
       PGPASSWORD: ${PG_APP_PASSWORD:?missing application password}
+      IA_PROXY_TOKEN: ${IA_PROXY_TOKEN:?missing internal proxy credential; run install upgrade}
       CONFIG_FILE: /run/ia/config.json
       INTEGRATIONS_FILE: /run/integrations/settings.json
       TMPDIR: /scratch
@@ -59,6 +60,7 @@ services:
         condition: service_healthy
     environment:
       AUDIT_DOMAIN: ${AUDIT_DOMAIN:?missing domain}
+      IA_PROXY_TOKEN: ${IA_PROXY_TOKEN:?missing internal proxy credential; run install upgrade}
     ports:
       - "80:80"
       - "443:443"

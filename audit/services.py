@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from . import integrations, inspection, process_analysis, store as s
 from .database import dump_postgres
+from . import notify
 
 LEVELS = {'process': 0, 'snapshot': 0, 'hour': 3600, 'day': 86400}
 AI_SAFETY_PROMPT = (
@@ -87,11 +88,11 @@ def dav_headers(env):
     return {'Authorization': 'Basic ' + auth}
 
 
-def request(url, data, headers=None, size=None, method=None):
+def request(url, data, headers=None, size=None, method=None, telegram=False):
     integrations.https(url)  # Validate the complete request URL, not just the saved base.
     u = urlsplit(url)
     path = u.path or '/'
-    conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=120 if size else 45)
+    conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=15 if telegram else 120 if size else 45)
     try:
         if method == 'PROPFIND':
             conn.request('PROPFIND', path, headers={**headers, 'Depth': '0', 'Content-Length': '0'})
@@ -105,6 +106,14 @@ def request(url, data, headers=None, size=None, method=None):
                          {'Content-Type': 'application/json', **(headers or {})})
         response = conn.getresponse()
         if not 200 <= response.status < 300:
+            if telegram:
+                body = None
+                if response.status == 429:
+                    try:
+                        body = json.loads(response.read(8192))
+                    except (ValueError, OSError):
+                        pass
+                raise notify.TelegramError(response.status, body)
             raise OSError(f'HTTP {response.status}')  # Never follow a redirect carrying a secret.
         if method == 'PROPFIND':
             if response.status != 207:
@@ -156,11 +165,15 @@ def evidence(db, node_id, target, level, geo=None):
         payload['dst_cdn_context'] = context
     if window:
         buckets, peak = {}, None
+        skipped_identity = 0
         for sample in db.execute('SELECT ts,metrics FROM samples WHERE node=? AND target=? AND ts>=? ORDER BY ts',
                                   (node_id, target, s.now() - window)):
             ts, raw = sample['ts'], sample['metrics']
-            bucket = buckets.setdefault(ts // (300 if level == 'hour' else 3600), {})
             observation = json.loads(raw)
+            if observation.get('uuid') != row.get('uuid'):
+                skipped_identity += 1
+                continue  # Do not mix another instance or unidentifiable legacy samples into this audit.
+            bucket = buckets.setdefault(ts // (300 if level == 'hour' else 3600), {})
             if observation.get('subnet_scan') is not None:
                 scan = s.clean_subnet_scan(observation['subnet_scan'])
                 if peak is None or s.subnet_scan_rank(scan) > s.subnet_scan_rank(peak):
@@ -172,6 +185,8 @@ def evidence(db, node_id, target, level, geo=None):
                 acc[0] += v
                 acc[1] += 1
                 acc[2] = max(acc[2], v)
+        if skipped_identity:
+            payload['identity_excluded_samples'] = skipped_identity
         if peak is not None:
             payload['subnet_scan_peak'] = peak
         if buckets:
@@ -182,39 +197,105 @@ def evidence(db, node_id, target, level, geo=None):
     return node['name'], payload
 
 
-def telegram_command(db, message, allowed):
-    chat = message.get('chat', {})
-    if (chat.get('type') != 'private' or chat.get('id') != allowed or
-            message.get('from', {}).get('id') != allowed):
+def telegram_command(db, message, allowed, tone='cat'):
+    if not isinstance(message, dict):
         return None
-    parts = message.get('text', '').split()
+    chat, sender = message.get('chat'), message.get('from')
+    if (not isinstance(chat, dict) or not isinstance(sender, dict) or
+            chat.get('type') != 'private' or chat.get('id') != allowed or sender.get('id') != allowed):
+        return None
+    text = message.get('text')
+    if not isinstance(text, str) or not text.startswith('/'):
+        return None
+    parts = text.split()
     if not parts:
         return None
-    cmd = parts[0].split('@')[0]
-    nodes = s.records(db, 'SELECT name,seen,interval FROM nodes ORDER BY id')
+    cmd = parts[0].split('@', 1)[0].lower()
     ts = s.now()
+
+    def say(text):
+        return notify.voice(text, tone)
+
+    def usage(text):
+        return say('用法：' + text + '。输入 /help 查看命令。')
+
+    if cmd in ('/help', '/start'):
+        return notify.help_text(tone)
+    if cmd in ('/status', '/unmute') and len(parts) != 1:
+        return usage(cmd)
     if cmd == '/status':
-        count = db.execute('SELECT count(*) FROM events WHERE ended IS NULL').fetchone()[0]
-        muted = ' · 已静音' if s.settings(db).get('mute', 0) > ts else ''
-        return f'节点在线 {sum(s.online(n,ts) for n in nodes)}/{len(nodes)} · 未恢复 {count}{muted}'
-    if cmd == '/nodes':
-        return '\n'.join(('在线 ' if s.online(n, ts) else '离线 ') + n['name'] for n in nodes)[:3500] or '暂无节点'
-    if cmd == '/alerts':
-        return '\n'.join(f"#{r['id']} {r['host']} {r['target']} {r['detail']}" for r in db.execute(
-            'SELECT id,host,target,detail FROM events WHERE ended IS NULL ORDER BY last DESC LIMIT 15'))[:3500] or '无活动告警'
-    try:
-        if cmd == '/ack' and len(parts) == 2:
-            s.acknowledge(db, int(parts[1]), 'TG')
-            return '事件已确认'
-        if cmd in ('/mute', '/unmute'):
-            minutes = s.number(int(parts[1]), 1, 1440) if cmd == '/mute' else 0
-            s.put(db, 'mute', ts + minutes * 60)
-            msg = f'通知静音 {minutes} 分钟' if minutes else '已恢复通知'
-            s.log(db, 'TG ' + msg)
-            return msg
-    except (IndexError, ValueError):
-        return '参数无效或事件已处理，输入 /help 查看用法'
-    return '/status 总览\n/nodes 节点\n/alerts 风险\n/ack 编号\n/mute 分钟 (1–1440)\n/unmute 恢复\n/help 帮助'
+        nodes = s.records(db, 'SELECT seen,interval FROM nodes')
+        counts = db.execute('SELECT count(*) AS total,count(*)-count(ack) AS unacked FROM events WHERE ended IS NULL').fetchone()
+        count, unacked = counts[0], counts[1]
+        mute = s.settings(db).get('mute', 0)
+        state = '静音至 ' + notify.timestamp(mute) if mute > ts else '正常推送'
+        pending = db.execute('SELECT count(*) FROM outbox').fetchone()[0]
+        expired = s.settings(db).get('tg_expired_count', 0)
+        return say('值班总览') + (f'\n节点在线：{sum(s.online(n,ts) for n in nodes)}/{len(nodes)}'
+                f'\n活动风险：{count} · 待确认已阅：{unacked}\n通知：{state}\n'
+                f'待发送：{pending} · 累计过期未送达：{expired}\n时间：{notify.timestamp(ts)}\n/nodes 查看节点 · /alerts 查看风险')
+    if cmd in ('/nodes', '/alerts'):
+        try:
+            if len(parts) > 2:
+                raise ValueError
+            page = s.number(int(parts[1]), 1, 1000000) if len(parts) == 2 else 1
+        except ValueError:
+            return usage(cmd + ' [页码≥1]')
+        size = 15 if cmd == '/nodes' else 5
+        offset = (page - 1) * size
+        if cmd == '/nodes':
+            total = db.execute('SELECT count(*) FROM nodes').fetchone()[0]
+            rows = s.records(db, 'SELECT id,name,seen,interval FROM nodes ORDER BY id LIMIT ? OFFSET ?', (size,offset))
+            entries = [f"#{r['id']} {'在线' if s.online(r,ts) else '离线'} · {r['name']}\n"
+                       f"最近心跳：{notify.timestamp(r['seen'])} · 间隔 {r['interval']} 秒" for r in rows]
+            title = '节点清单' if total else '暂无节点'
+        else:
+            total = db.execute('SELECT count(*) FROM events WHERE ended IS NULL').fetchone()[0]
+            rows = s.records(db, 'SELECT id,host,target,detail,severity,first,last,hits,ack FROM events '
+                             'WHERE ended IS NULL ORDER BY last DESC,id DESC LIMIT ? OFFSET ?', (size,offset))
+            entries = [f"【风险：{r['severity']}】#{r['id']} · {'已确认已阅' if r['ack'] is not None else '待确认已阅'}\n"
+                       f"{r['host']} / {r['target'] or '节点'}\n{r['detail']}\n"
+                       f"首次 {notify.timestamp(r['first'])} · 最近 {notify.timestamp(r['last'])} · {r['hits']} 次"
+                       + (f"\n/ack {r['id']} 确认已阅" if r['ack'] is None else '') for r in rows]
+            title = '活动风险（非违规结论）' if total else '无活动告警'
+        pages = max(1, (total + size - 1) // size)
+        if page > pages:
+            return say(f'该页不存在，共 {pages} 页。输入 {cmd} 1 返回首页。')
+        footer = '\n' + (f'{cmd} {page+1} 下一页 · ' if page < pages else '') + '/status 返回总览'
+        return say(f'{title} · 共 {total} 条 · {page}/{pages} 页') + '\n\n' + '\n\n'.join(
+            notify.fit(entry, 700 if cmd == '/alerts' else 240) for entry in entries) + footer
+    if cmd == '/ack':
+        try:
+            if len(parts) != 2:
+                raise ValueError
+            ident = s.number(int(parts[1].removeprefix('#')), 1)
+        except ValueError:
+            return usage('/ack 编号')
+        row = db.execute('SELECT ack,ended FROM events WHERE id=?', (ident,)).fetchone()
+        if not row or row['ended'] is not None:
+            return say(f'事件 #{ident} 不存在或已结束；请用 /alerts 查看活动风险。')
+        if row['ack'] is not None:
+            return say(f'事件 #{ident} 此前已确认已阅，风险状态不变。')
+        s.acknowledge(db, ident, 'TG')
+        return say(f'事件 #{ident} 已确认已阅；风险仍在监测，不代表违规确认或恢复。')
+    if cmd == '/mute':
+        try:
+            if len(parts) != 2:
+                raise ValueError
+            minutes = s.number(int(parts[1]), 1, 1440)
+        except ValueError:
+            return usage('/mute 分钟（1–1440）')
+        until = ts + minutes * 60
+        s.put(db, 'mute', until)
+        s.log(db, f'TG 通知静音 {minutes} 分钟')
+        return say(f'通知静音 {minutes} 分钟，至 {notify.timestamp(until)}。\n监测继续；静音期间告警不补发，/unmute 可提前恢复。')
+    if cmd == '/unmute':
+        if s.settings(db).get('mute', 0) > ts:
+            s.put(db, 'mute', ts)
+            s.log(db, 'TG 已恢复通知')
+            return say('已恢复通知，仅推送新的告警。/alerts 可查看当前风险。')
+        return say('通知已处于恢复状态，无需重复操作。/alerts 可查看当前风险。')
+    return say('暂不支持该命令，输入 /help 查看可用命令。')
 
 
 class Services:
@@ -227,6 +308,15 @@ class Services:
         self.config_lock = threading.Lock()
         self.backup_lock = threading.Lock()
         self.ai_lock = threading.Lock()
+        self.tg_tone = 'plain' if self.env.get('TG_TONE', source.get('TG_TONE')) == 'plain' else 'cat'
+        if 'TG_TONE' not in self.env and source.get('TG_TONE') in ('cat','plain'):
+            self.env['TG_TONE'] = self.tg_tone
+        self.tg_lock = threading.Lock()
+        self.tg_identity = None
+        self.tg_generation = 0
+        self.tg_reply = None
+        self.tg_delivered = []
+        self.tg_poll_after = self.tg_send_after = 0
         if self.enabled['tg']:
             s.number(int(self.env['TG_USER_ID']), 1)
 
@@ -251,14 +341,19 @@ class Services:
             else:
                 fields = integrations.proposed(self.env, group, data.get('fields'))
             updated = {k: v for k, v in self.env.items() if k not in integrations.group_keys(group)} | fields
+            tg_changed = group == 'tg' and any(updated.get(k) != self.env.get(k) for k in integrations.FIELDS['tg'])
             with s.connect(self.path, True) as db:
-                if group == 'tg' and updated != self.env:
+                if tg_changed:
                     s.put(db, 'offset', 0)
                     db.execute('DELETE FROM outbox')
                 disabled = action == 'disable' or (group == 'ai' and not integrations.ai_enabled(updated))
                 s.log(db, ('禁用' if disabled else '更新') + '外部服务 · ' + integrations.NAMES[group])
                 integrations.save(self.file, updated)
+            if tg_changed:
+                self.tg_generation += 1
             self.env = updated
+            if group == 'tg':
+                self.tg_tone = updated.get('TG_TONE', 'cat')
         return {'enabled': self.enabled[group]}
 
     @staticmethod
@@ -292,7 +387,7 @@ class Services:
                 return {'message': '模型已返回文本，未发送审计数据。'}
             if group == 'tg':
                 reply = request('https://api.telegram.org/bot' + fields['TG_TOKEN'] + '/sendMessage',
-                                {'chat_id': int(fields['TG_USER_ID']), 'text': 'Incus Audits · 通知测试成功'})
+                                notify.payload('【通知测试】Incus Audits · 消息通道正常（非风险告警）。', fields))
                 if not reply['ok']:
                     raise ValueError
                 return {'message': '已向指定私聊发送测试消息。'}
@@ -304,23 +399,27 @@ class Services:
                               'dav': '目录检查失败，请核对地址、账户、应用密码和 PROPFIND 权限。'}[group]) from None
 
     def analyze(self, data):
+        from . import presets
         env = self.env
         s.require(integrations.ai_ready(env), '请先启用并配置模型服务')
         s.require(self.ai_lock.acquire(False), '正在生成其他审计报告，请稍后再试')
         try:
             level, target = data['level'], s.text(data['target'], 257)
+            preset = data.get('preset', presets.DEFAULT)
+            label, _, _ = presets.select(preset)
+            required = {'id', 'target', 'level'} | ({'inspection'} if level == 'process' else set())
+            s.require(set(data) - {'preset'} == required, '审计请求字段无效或缺少本次取证任务')
             captured = None
             with s.connect(self.path) as db:
                 host, payload = evidence(db, data['id'], target, level, self.geo)
                 if level == 'process':
-                    s.require(set(data) == {'id', 'target', 'level', 'inspection'}, '进程快照需要本次取证任务')
                     captured = process_analysis.derived_evidence(inspection.for_analysis(
                         db, data['id'], target, data['inspection']))
                     payload['process_snapshot'] = process_analysis.model_evidence(
                         captured, (host, *target.split('/'), env['AI_API_KEY']))
             prompt = process_analysis.PROCESS_PROMPT if captured is not None else AI_SAFETY_PROMPT
             try:
-                content = model_review(env, prompt, payload)
+                content = model_review(env, presets.apply(prompt, preset), payload)
                 if captured is not None:
                     captured['ai_status'] = 'succeeded'
             except Exception:
@@ -332,11 +431,14 @@ class Services:
                 content = ('## AI 分析未完成\n模型请求失败或未返回文本，未生成 AI 风险判断。'
                            '\n\n**本次采集到的独立进程与网络证据已保存。** '
                            '请查看下方证据并检查模型配置或服务额度；需要时重新生成一次进程快照。')
+            content = f"**审计重点：{label}**\n\n" + content
+            if captured is not None:
+                captured['audit_preset'] = preset
             with s.connect(self.path, True) as db:
                 db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence) VALUES(?,?,?,?,?,?,?)',
                            (s.now(), host, target, level, content[:16000], data['id'],
                             json.dumps(captured, ensure_ascii=False, separators=(',', ':')) if captured is not None else None))
-                s.log(db, f'AI 审计 · {host} · {target} · {level}' +
+                s.log(db, f'AI 审计 · {host} · {target} · {level} · {label}' +
                       (' · 已保存证据，AI失败' if captured is not None and captured['ai_status'] == 'failed' else ''))
         finally:
             self.ai_lock.release()
@@ -509,40 +611,122 @@ class Services:
             self.backup_lock.release()
 
     def telegram(self, method, token, **data):
-        res = request('https://api.telegram.org/bot' + token + '/' + method, data)
-        if not res['ok']:
-            raise OSError('Telegram error')
+        res = request('https://api.telegram.org/bot' + token + '/' + method, data, telegram=True)
+        if not isinstance(res, dict) or res.get('ok') is not True or 'result' not in res:
+            status = res.get('error_code') if isinstance(res, dict) else None
+            raise notify.TelegramError(status, res)
         return res['result']
 
-    def poll(self):
-        env = self.env
-        if not env.get('TG_TOKEN') or not env.get('TG_USER_ID'):
+    def tg_delay(self, lane, error):
+        # Retry independently: a failed getUpdates must not block outbound alerts.
+        # A flood limit is shared by both directions, so pause the whole bot.
+        retry = error.retry_after if isinstance(error, notify.TelegramError) else 0
+        limited = isinstance(error, notify.TelegramError) and error.status == 429
+        until = time.monotonic() + max(10, retry)
+        if limited or lane == 'poll':
+            self.tg_poll_after = max(self.tg_poll_after, until)
+        if limited or lane == 'send':
+            self.tg_send_after = max(self.tg_send_after, until)
+        logging.warning('Telegram %s deferred', lane)  # Never log URLs, tokens or provider bodies.
+
+    def tg_clear_delivered(self):
+        if not self.tg_delivered:
             return
-        user, token = int(env['TG_USER_ID']), env['TG_TOKEN']
-        with s.connect(self.path) as db:
-            cfg = s.settings(db)
-            pending = s.records(db, 'SELECT * FROM outbox ORDER BY id LIMIT 8')
-        for row in pending:
+        with s.connect(self.path, True) as db:
+            for row in self.tg_delivered:
+                # IDs may be recycled after a policy removes an outbox row.
+                db.execute('DELETE FROM outbox WHERE id=? AND ts=? AND kind=? AND body=?',
+                           (row['id'], row['ts'], row['kind'], row['body']))
+        self.tg_delivered = []
+
+    def poll(self):
+        if not self.tg_lock.acquire(False):
+            return
+        try:
+            self.poll_telegram()
+        finally:
+            self.tg_lock.release()
+
+    def poll_telegram(self):
+        env = self.env
+        token, user = env.get('TG_TOKEN'), env.get('TG_USER_ID')
+        identity = (self.tg_generation, token, user)
+        if identity != self.tg_identity:
+            self.tg_identity = identity
+            self.tg_reply = None
+            self.tg_delivered = []
+            self.tg_poll_after = self.tg_send_after = 0
+        if not token or not user:
+            return
+        user = int(user)
+        # If the previous send succeeded but DB cleanup failed, retry cleanup
+        # instead of sending the confirmed batch again in this process.
+        with self.config_lock:
             if env is not self.env:
                 return
-            # A policy change may have removed this message since the batch was read.
-            with s.connect(self.path) as db:
-                if not db.execute('SELECT 1 FROM outbox WHERE id=?', (row['id'],)).fetchone():
-                    continue
-            if row['ts'] >= max(cfg.get('mute', 0), s.now() - 900):
-                self.telegram('sendMessage', token, chat_id=user, text=row['body'])
-            with s.connect(self.path, True) as db:
-                db.execute('DELETE FROM outbox WHERE id=?', (row['id'],))
-        updates = self.telegram('getUpdates', token, offset=cfg.get('offset', 0), timeout=3, allowed_updates=['message'])
-        for item in updates:
-            with self.config_lock, s.connect(self.path, True) as db:
-                if env is not self.env:
+            self.tg_clear_delivered()
+        with s.connect(self.path) as db:
+            cfg = s.settings(db)
+            pending = db.execute('SELECT 1 FROM outbox LIMIT 1').fetchone()
+        if self.tg_reply and self.tg_reply[0] < s.now() - 300:
+            self.tg_reply = None
+        if self.tg_reply is None and time.monotonic() >= self.tg_poll_after:
+            try:
+                updates = self.telegram('getUpdates', token, offset=cfg.get('offset', 0),
+                                        timeout=0 if pending else 3, limit=8, allowed_updates=['message'])
+                if not isinstance(updates, list):
+                    raise notify.TelegramError()
+            except Exception as exc:
+                self.tg_delay('poll', exc)
+                updates = []
+            valid = [item for item in updates if isinstance(item, dict) and
+                     type(item.get('update_id')) is int and 0 <= item['update_id'] < 2**53]
+            for item in sorted(valid, key=lambda item: item['update_id']):
+                with self.config_lock, s.connect(self.path, True) as db:
+                    if env is not self.env:
+                        return
+                    if item['update_id'] < s.settings(db).get('offset', 0):
+                        continue  # Already committed; never repeat a command side effect.
+                    msg = item.get('message')
+                    date = msg.get('date') if isinstance(msg, dict) else None
+                    reply = (telegram_command(db, msg, user, self.tg_tone)
+                             if type(date) is int and s.now() - 300 < date <= s.now() + 60 else None)
+                    s.put(db, 'offset', item['update_id'] + 1)
+                if reply:
+                    self.tg_reply = (s.now(), reply)
+                    break  # The next offset fetch will return any remaining updates.
+        if time.monotonic() < self.tg_send_after:
+            return
+        with self.config_lock:
+            if env is not self.env:
+                return
+            if self.tg_reply:
+                try:
+                    self.telegram('sendMessage', token, **notify.payload(self.tg_reply[1], env))
+                except Exception as exc:
+                    self.tg_delay('send', exc)
                     return
-                msg = item.get('message', {})
-                reply = telegram_command(db, msg, user) if msg.get('date', 0) > s.now() - 300 else None
-                s.put(db, 'offset', item['update_id'] + 1)
-            if reply:
-                self.telegram('sendMessage', token, chat_id=user, text=reply)
+                self.tg_reply = None
+                return  # At most one bounded send per poll, prioritize command replies.
+            if not pending:
+                return  # Avoid a write transaction on every idle poll.
+            with s.connect(self.path, True) as db:
+                cutoff = s.settings(db).get('mute', 0)
+                # Explicit mute suppresses older messages; otherwise critical outcomes get a longer retry horizon.
+                if cutoff:
+                    db.execute('DELETE FROM outbox WHERE ts<?', (cutoff,))
+                s.expire_outbox(db, s.now())
+                rows = s.records(db, 'SELECT * FROM outbox ORDER BY id LIMIT 8')
+            if not rows:
+                return
+            text, sent = notify.batch(rows, env, self.tg_tone, now=s.now())
+            try:
+                self.telegram('sendMessage', token, **notify.payload(text, env))
+            except Exception as exc:
+                self.tg_delay('send', exc)
+                return  # Keep unsent rows until expiry; a failure is not delivery.
+            self.tg_delivered = sent
+            self.tg_clear_delivered()
 
     def tick(self):
         with s.connect(self.path, True) as db:

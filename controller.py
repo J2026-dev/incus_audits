@@ -3,28 +3,68 @@ import argparse
 from collections import deque
 from http.cookies import SimpleCookie, CookieError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import tempfile
 import threading
+from urllib.parse import urlsplit
 
 from audit import store as s
 from audit.services import Services
 from audit.geoip import GeoDB
+from audit.presets import public_presets
 from audit import VERSION, auth, control, inspection, integrations, storage, abuse
+
+
+# The shipped Compose deployment exposes only Caddy; its private web network is
+# the default trust boundary. It is NOT proxy authentication: any host or
+# container able to reach the backend from one of these ranges can forge XFP.
+# Narrow this to the actual, stable Caddy bridge address(es) in CONFIG_FILE,
+# e.g. {"TRUSTED_PROXY_CIDRS": "172.20.0.4/32"}. Comma-separated IPs/CIDRs;
+# an empty string disables forwarding trust. Never publish API port 9786.
+DEFAULT_PROXY_CIDRS = '127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7'
+AGENT_ROUTES = frozenset(('/api/v1/enroll', '/api/v1/report', '/api/v1/control/result', '/api/v1/inspection/result'))
+
+
+def authority(value, scheme):
+    """Parse only an HTTP authority, not a URL, userinfo or path."""
+    if not value or not re.fullmatch(r'(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:.]+\])(?::[0-9]+)?', value):
+        raise s.Denied
+    try:
+        parsed = urlsplit('//' + value)
+        if parsed.port == 0 or not parsed.hostname:
+            raise ValueError
+        return parsed.hostname, parsed.port or (443 if scheme == 'https' else 80)
+    except ValueError:
+        raise s.Denied from None
+
+
+def unique_fields(pairs):
+    value = dict(pairs)
+    s.require(len(value) == len(pairs))
+    return value
 
 
 class Controller(ThreadingHTTPServer):
     def __init__(self, path, password, port, env=None, demo=False, bind='127.0.0.1'):
         self.password = (env or {}).get('ADMIN_PASSWORD_HASH') or auth.encode(password)
+        self.trusted_proxies = tuple(ipaddress.ip_network(cidr.strip()) for cidr in
+                                     (env or {}).get('TRUSTED_PROXY_CIDRS', DEFAULT_PROXY_CIDRS).split(',')
+                                     if cidr.strip())
+        self.proxy_token = (env or {}).get('IA_PROXY_TOKEN')
+        if self.proxy_token is not None and (not isinstance(self.proxy_token, str) or not re.fullmatch(r'[0-9a-f]{64}', self.proxy_token)):
+            raise ValueError('Invalid internal proxy credential')
         if not auth.valid(self.password):
             raise ValueError('Invalid administrator password hash')
         self.path = path
         self.demo = demo
         self.lock = threading.Lock()
+        self.login_lock = threading.Lock()
         self.failures = deque(maxlen=20)
         self.sessions = {}
         s.init(path)
@@ -33,23 +73,96 @@ class Controller(ThreadingHTTPServer):
         super().__init__((bind, port), Handler)
 
     def login(self, password):
-        ts = s.now()
-        with self.lock:
+        # Serialize costly password verification without holding the session lock
+        # or accumulating a queue of unauthenticated PBKDF2 work.
+        if not self.login_lock.acquire(blocking=False):
+            raise s.Denied
+        try:
+            ts = s.now()
             if len(self.failures) == 20 and self.failures[0] > ts - 60:
                 raise s.Denied
-            if not auth.verify(self.password, password):
+            try:
+                valid = auth.verify(self.password, password)
+            except UnicodeError:
+                valid = False
+            if not valid:
                 self.failures.append(ts)
                 raise s.Denied
             self.failures.clear()
-            self.sessions = {k: t for k, t in self.sessions.items() if t > ts}
-            if len(self.sessions) >= 32:
-                del self.sessions[next(iter(self.sessions))]
-            sid = secrets.token_urlsafe(32)
-            self.sessions[sid] = ts + 43200
-            return sid
+            with self.lock:
+                ts = s.now()
+                self.sessions = {k: t for k, t in self.sessions.items() if t > ts}
+                if len(self.sessions) >= 32:
+                    del self.sessions[next(iter(self.sessions))]
+                sid = secrets.token_urlsafe(32)
+                self.sessions[sid] = ts + 43200
+                return sid
+        finally:
+            self.login_lock.release()
 
 
 class Handler(BaseHTTPRequestHandler):
+    def single_header(self, name, default=None):
+        values = self.headers.get_all(name, [])
+        if len(values) > 1:
+            raise s.Denied
+        return values[0] if values else default
+
+    def transport(self):
+        peer = ipaddress.ip_address(self.client_address[0])
+        if getattr(peer, 'ipv4_mapped', None):
+            peer = peer.ipv4_mapped
+        proto = self.single_header('X-Forwarded-Proto')
+        if proto is not None:
+            if proto not in ('http', 'https') or not any(peer in net for net in self.server.trusted_proxies):
+                raise s.Denied
+        host = self.single_header('Host', '')
+        if proto == 'https':
+            if self.server.proxy_token is not None:
+                supplied = self.single_header('X-IA-Proxy-Token', '')
+                if not re.fullmatch(r'[0-9a-f]{64}', supplied) or not secrets.compare_digest(supplied, self.server.proxy_token):
+                    raise s.Denied
+            authority(host, 'https')
+            return 'https'
+        # A loopback peer alone is insufficient (local proxies and DNS rebinding).
+        # The dev proxy does not forward Origin/forwarding headers and uses a
+        # loopback Host. Do not derive the peer from X-Forwarded-For.
+        if peer.is_loopback and authority(host, 'http')[0] in ('localhost', '127.0.0.1', '::1'):
+            try:
+                # Forwarded addresses can only veto this HTTP exemption; they
+                # can never turn a non-loopback socket into a loopback one.
+                if all(ipaddress.ip_address(value.strip()).is_loopback
+                       for header in self.headers.get_all('X-Forwarded-For', []) for value in header.split(',')):
+                    return 'http'
+            except ValueError:
+                pass
+        raise s.Denied
+
+    def same_origin(self):
+        site = self.single_header('Sec-Fetch-Site')
+        if site not in (None, 'same-origin') and not (self.command == 'GET' and site == 'none'):
+            raise s.Denied
+        origin = self.single_header('Origin')
+        if origin is not None:
+            # No CORS support: an explicit browser origin must match the Host
+            # retained by the TLS proxy, including the effective port.
+            prefix = self.scheme + '://'
+            if (not origin.startswith(prefix) or
+                    authority(origin[len(prefix):], self.scheme) != authority(self.single_header('Host'), self.scheme)):
+                raise s.Denied
+
+    def body_size(self, limit):
+        lengths = self.headers.get_all('Content-Length', [])
+        s.require(not self.headers.get_all('Transfer-Encoding') and len(lengths) <= 1)
+        if not lengths:
+            return 0
+        length = lengths[0]
+        # No signed, comma-joined, duplicated or arbitrarily long lengths.
+        s.require(re.fullmatch(r'[0-9]{1,10}', length) is not None)
+        size = int(length)
+        s.require(size <= limit)
+        return size
+
     def setup(self):
         super().setup()
         self.connection.settimeout(30)
@@ -63,17 +176,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
+        self.send_header('Connection', 'close')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'")
         if cookie is not None:
-            secure = '; Secure' if self.headers.get('X-Forwarded-Proto') == 'https' else ''
+            secure = '; Secure' if self.scheme == 'https' else ''
             self.send_header('Set-Cookie', f'ia={cookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age={43200 if cookie else 0}{secure}')
         self.end_headers()
         self.wfile.write(body)
 
     def session(self):
-        c = SimpleCookie(self.headers.get('Cookie', ''))
+        c = SimpleCookie(self.single_header('Cookie', ''))
         sid = c['ia'].value if 'ia' in c else ''
         with self.server.lock:
             if self.server.sessions.get(sid, 0) <= s.now():
@@ -84,56 +198,68 @@ class Handler(BaseHTTPRequestHandler):
         app = self.server
         path = self.path
         if self.command == 'GET':
+            self.scheme = self.transport()
+            s.require(self.body_size(0) == 0)
             if path == '/healthz':
                 with s.connect(app.path) as db:
                     db.execute('SELECT 1').fetchone()
                 return self.send({'ok': True})
             if path == '/api/v1/integrations':
+                self.same_origin()
                 self.session()
                 return self.send(integrations.public(app.services.env))
             if path == '/api/v1/dashboard':
+                self.same_origin()
                 self.session()
                 with s.connect(app.path) as db:
                     state = s.dashboard(db)
-                return self.send(dict(state, services=app.services.enabled, version=VERSION, demo=app.demo))
+                return self.send(dict(state, services=app.services.enabled, version=VERSION, demo=app.demo,
+                                      audit_presets=public_presets()))
             return self.send({}, 404)
-        size = int(self.headers.get('Content-Length', 0))
         limits = {'/api/v1/report': 8 * 1024 * 1024, '/api/v1/integrations': 32768,
                   '/api/v1/inspection/result': inspection.MAX_RESULT_BYTES,
                   '/api/v1/control/result': inspection.MAX_RESULT_BYTES + 4096}
-        limit = limits.get(path, 8192)
-        s.require(0 < size <= limit and self.headers.get_content_type() == 'application/json')
-        if path in ('/api/v1/inspection', '/api/v1/inspection/status', '/api/v1/inspection/result',
-                    '/api/v1/audit/evidence', '/api/v1/abuse/policy', '/api/v1/control/result'):
-            def unique_fields(pairs):
-                value = dict(pairs)
-                s.require(len(value) == len(pairs))
-                return value
-            data = json.loads(self.rfile.read(size), object_pairs_hook=unique_fields)
+        size = self.body_size(limits.get(path, 8192))
+        s.require(size > 0 and len(self.headers.get_all('Content-Type', [])) == 1 and
+                  self.headers.get_content_type() == 'application/json')
+        # Consume small, well-framed bodies before denial so clients get a
+        # reliable JSON 401 rather than a TCP reset on close with unread bytes.
+        # Never decode them before credential checks; for large bodies perform
+        # cheap header/session checks before reading at all.
+        raw = self.rfile.read(size) if size <= 8192 else None
+        self.scheme = self.transport()
+        if path in AGENT_ROUTES:
+            bearer = self.single_header('Authorization', '')
+            if not re.fullmatch(r'Bearer [!-~]{1,512}', bearer) or ',' in bearer:
+                raise s.Denied
         else:
-            data = json.loads(self.rfile.read(size))
+            if self.single_header('X-Audit') != '1':
+                raise s.Denied
+            self.same_origin()
+            if path != '/api/v1/login':
+                self.session()
+        if raw is None:
+            raw = self.rfile.read(size)
+        s.require(len(raw) == size)
+        data = json.loads(raw, object_pairs_hook=unique_fields)
         s.require(isinstance(data, dict))
         result = {}
-        if path in ('/api/v1/enroll', '/api/v1/report', '/api/v1/control/result', '/api/v1/inspection/result'):
-            auth = self.headers.get('Authorization', '')
-            if not auth.startswith('Bearer '):
-                raise s.Denied
+        if path in AGENT_ROUTES:
             with s.connect(app.path, True) as db:
                 if path == '/api/v1/enroll':
-                    result['token'] = s.enroll(db, auth[7:])
+                    result['token'] = s.enroll(db, bearer[7:])
                 elif path == '/api/v1/report':
-                    result = s.report(db, auth[7:], data, response=True, deliver_inspection=not app.demo, deliver_abuse=not app.demo)
+                    result = s.report(db, bearer[7:], data, response=True, deliver_inspection=not app.demo, deliver_abuse=not app.demo)
                 elif path == '/api/v1/control/result':
-                    result = control.result(db, auth[7:], data, allow_auto=not app.demo)
+                    result = control.result(db, bearer[7:], data, allow_auto=not app.demo)
                 else:
                     if app.demo:
                         raise s.Denied
-                    result = inspection.result(db, auth[7:], data)
+                    result = inspection.result(db, bearer[7:], data)
             return self.send(result)
-        if self.headers.get('X-Audit') != '1' or self.headers.get('Sec-Fetch-Site', 'same-origin') == 'cross-site':
-            raise s.Denied
         if path == '/api/v1/login':
             return self.send({}, cookie=app.login(data['password']))
+        # The session may have expired or been revoked while reading the body.
         sid = self.session()
         if path == '/api/v1/logout':
             with app.lock:
@@ -195,11 +321,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send(result)
 
     def handle_api(self):
+        self.close_connection = True
         try:
             self.dispatch()
         except s.Denied:
             self.send({'error': '认证失败或登录过期，请稍后重试'}, 401)
-        except (KeyError, TypeError, ValueError, CookieError, IndexError) as exc:
+        except (KeyError, TypeError, ValueError, CookieError, IndexError, RecursionError) as exc:
             msg = str(exc) if type(exc) is ValueError and str(exc)[:1] and not str(exc).isascii() else '请求参数或服务响应无效'
             self.send({'error': msg}, 400)
         except (ConnectionResetError, BrokenPipeError):

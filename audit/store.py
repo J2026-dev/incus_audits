@@ -255,10 +255,17 @@ def clean(raw):
     row['ips'] = [str(ipaddress.ip_address(text(ip))) for ip in ips]
     for k in METRICS:
         v = raw.get(k)
-        require(v is None or (type(v) in (int, float) and 0 <= v <= 2**63-1 and math.isfinite(v)))
+        types = (int, float) if k in ('cpu', 'rx_rate', 'tx_rate') else (int,)
+        upper = 2**64 - 1 if k in ('rx', 'tx') else 2**63 - 1
+        require(v is None or (type(v) in types and 0 <= v <= upper and math.isfinite(v)))
         if k in ('tcp', 'udp', 'rx_bytes', 'tx_bytes', 'processes', 'tcp_total', 'syn', 'time_wait', 'new_tcp', 'src_count', 'dst_count', 'listen_count') and v is not None:
             number(v, 0, 10**15)
         row[k] = v
+    if raw.get('incarnation') is not None:
+        incarnation = raw['incarnation']
+        require(isinstance(incarnation, str) and re.fullmatch(r'[0-9a-f]{64}', incarnation))
+        if row.get('uuid'):
+            row['incarnation'] = incarnation
     if raw.get('subnet_scan') is not None:
         row['subnet_scan'] = clean_subnet_scan(raw['subnet_scan'])
     if 'listen' in raw:
@@ -270,18 +277,25 @@ def clean(raw):
             peers = raw[key]
             require(isinstance(peers, dict) and len(peers) <= 16)
             row[key] = {str(ipaddress.ip_address(text(ip, 45))): number(n, 1, 100000) for ip, n in peers.items()}
+    for metric, (source, factor) in quota_sources(row).items():
+        if row[source] is not None:
+            row[metric] = round(row[source] * factor, 2)
+    return row
+
+
+def quota_sources(row):
     # Only infer quota occupancy for unambiguous single-core allowances.
     info = row['info']
+    sources = {}
     allowance = re.fullmatch(r'(\d{1,3})%', info.get('cpu_allowance', ''))
-    if row['cpu'] is not None and info.get('cpu_limit') == '1' and allowance and int(allowance[1]):
-        row['cpu_pct'] = round(row['cpu'] * 100 / int(allowance[1]), 2)
+    if info.get('cpu_limit') == '1' and allowance and int(allowance[1]):
+        sources['cpu_pct'] = ('cpu', 100 / int(allowance[1]))
     for d in ('rx', 'tx'):
         speed = re.fullmatch(r'(\d{1,9})([kMGT]?)bit', info.get(d + '_limit', ''))
-        rate = row[d + '_rate']
-        if speed and int(speed[1]) and rate is not None:
+        if speed and int(speed[1]):
             capacity = int(speed[1]) * 1000 ** ' kMGT'.index(speed[2] or ' ')
-            row[d + '_pct'] = round(800 * rate / capacity, 2)
-    return row
+            sources[d + '_pct'] = (d + '_rate', 800 / capacity)
+    return sources
 
 
 def checks(row):
@@ -333,13 +347,21 @@ def clean_host(raw):
                 'swap', 'swap_total', 'disk', 'disk_total', 'rx_rate', 'tx_rate', 'tcp'):
         value = raw.get(key)
         if value is not None:
-            require(type(value) in (int, float) and 0 <= value <= (100 if key == 'cpu' else 2**63-1))
+            types = (int, float) if key in ('cpu', 'load1', 'load5', 'load15', 'rx_rate', 'tx_rate') else (int,)
+            require(type(value) in types and 0 <= value <= (100 if key == 'cpu' else 2**63-1))
             result[key] = value
     if raw.get('mode') in ('native', 'docker'):
         result['mode'] = raw['mode']
     if type(raw.get('record_peers')) is bool:
         result['record_peers'] = raw['record_peers']
     return result
+
+
+def identity_changed(previous, current):
+    """Compare known identities; an upgraded agent can newly supply a UUID/run ID."""
+    return previous.get('uuid') != current.get('uuid') or (
+        previous['status'] == current['status'] == 'Running' and
+        previous.get('incarnation') != current.get('incarnation'))
 
 
 def report(db, token, data, *, response=False, deliver_inspection=True, deliver_abuse=True):
@@ -363,6 +385,24 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
     # liveness, change evidence, or deliver/reconcile any queued command/job.
     if not abuse.fresh(node, sampled, ts):
         return {'interval': node['interval']} if response else node['interval']
+    prior_rows = {control.target_of(r): r for r in json.loads(node['snapshot'] or '[]')}
+    for r in rows:
+        target = control.target_of(r)
+        prior = prior_rows.get(target)
+        if prior and identity_changed(prior, r):
+            # End the old incident without falsely notifying recovery of the
+            # replacement. Its first measured breach opens a new incident.
+            db.execute('UPDATE events SET ended=?,end_reason=? WHERE node=? AND target=? AND ended IS NULL',
+                       (ts, 'identity_changed', ident, target))
+            abuse.invalidate_identity(db, ident, target, prior.get('uuid'), ts)
+        span = r.get('sample_span')
+        if span is not None and node['sampled'] is not None and sampled - span < node['sampled'] - 1:
+            # Explicitly overlapping intervals cannot be added to history or
+            # used for alerts. Preserve instantaneous gauges and counters.
+            for metric in ('cpu', 'rx_bytes', 'tx_bytes', 'rx_rate', 'tx_rate', 'new_tcp'):
+                r[metric] = None
+            for metric in ('cpu_pct', 'rx_pct', 'tx_pct'):
+                r.pop(metric, None)
     db.execute('UPDATE nodes SET snapshot=?,version=?,arch=?,seen=?,sampled=? WHERE id=?',
                (json.dumps(rows, separators=(',', ':')), version, arch, ts, sampled, ident))
     db.execute('INSERT INTO host_snapshot(node,sampled,metrics) VALUES(?,?,?) '
@@ -375,7 +415,9 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
         if r['status'] != 'Running':
             continue
         metrics = {k: r[k] for k in (*METRICS, 'src', 'dst', 'subnet_scan') if r.get(k) is not None}
-        db.execute('INSERT INTO samples VALUES(?,?,?,?)', (ts, ident, target, json.dumps(metrics)))
+        if r.get('uuid'):
+            metrics['uuid'] = r['uuid']
+        db.execute('INSERT INTO samples VALUES(?,?,?,?)', (sampled, ident, target, json.dumps(metrics)))
         info = r['info']
         if cfg['alert_rate_limit'] and info.get('network') and ';' not in info['network']:
             missing = [title for key, title in [('rx_limit', '下行'), ('tx_limit', '上行')] if not info.get(key)]
@@ -387,6 +429,8 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
             limit = cfg[kind]
             high = value >= (min(95, limit * 1.5) if kind == 'disk' else limit * 1.5)
             severity = ('高风险' if high else '中风险') if value >= limit else None
+            if kind == 'quota_pct' and severity is None and any(metric not in r for metric in quota_sources(r)):
+                continue  # A low known ratio cannot clear an unknown configured dimension.
             detail = f'{title} {value:,.1f}{unit} · 阈值 {limit}{unit}'
             if kind == 'subnet_scan':
                 scan = r['subnet_scan']
@@ -408,12 +452,17 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
     # Use the same complete-pair eligibility as instance history. Do not
     # manufacture a total by combining unrelated one-sided measurements.
     traffic = [r for r in running if r['rx_bytes'] is not None and r['tx_bytes'] is not None]
+    hour = sampled - sampled % 3600
+    rx = sum(r['rx_bytes'] for r in traffic) if traffic else None
+    tx = sum(r['tx_bytes'] for r in traffic) if traffic else None
+    if traffic:
+        accumulated = db.execute('SELECT rx,tx FROM hourly WHERE hour=? AND node=?', (hour, ident)).fetchone()
+        for i, value in enumerate((rx, tx)):
+            require(value + ((accumulated[i] or 0) if accumulated else 0) <= 2**63 - 1, '小时流量统计超出范围')
     db.execute('''INSERT INTO hourly VALUES(?,?,?,?,?) ON CONFLICT(hour,node) DO UPDATE SET
       peak=CASE WHEN hourly.peak > excluded.peak THEN hourly.peak ELSE coalesce(excluded.peak,hourly.peak) END,
       rx=coalesce(hourly.rx+excluded.rx,hourly.rx,excluded.rx), tx=coalesce(hourly.tx+excluded.tx,hourly.tx,excluded.tx)''',
-               (ts - ts % 3600, ident, sum(tcp) if tcp else None,
-                sum(r['rx_bytes'] for r in traffic) if traffic else None,
-                sum(r['tx_bytes'] for r in traffic) if traffic else None))
+               (hour, ident, sum(tcp) if len(tcp) == len(running) else None, rx, tx))
     auto_fresh = deliver_abuse and abuse.on_report(db, node, rows, sampled, ts, deliver=response)
     command = control.dispatch(db, ident, rows, deliver=response, auto_fresh=auto_fresh, allow_auto=deliver_abuse)
     job = inspection.dispatch(db, ident, rows, deliver=response and deliver_inspection and command is None)
@@ -433,6 +482,18 @@ def acknowledge(db, ident, source='Web'):
     log(db, f'{source} 确认事件 #{ident}')
 
 
+def expire_outbox(db, ts):
+    # Ordinary alert transitions become stale quickly. Terminal auto-action
+    # results remain deliverable for a day and retain their original time.
+    removed = db.execute('DELETE FROM outbox WHERE (kind NOT LIKE ? AND ts<?) OR (kind LIKE ? AND ts<?)',
+                         ('abuse:%', ts - 900, 'abuse:%', ts - 86400)).rowcount
+    if removed:
+        old = db.execute('SELECT value FROM kv WHERE key=?', ('tg_expired_count',)).fetchone()
+        put(db, 'tg_expired_count', min(2**53 - 1, (old[0] if old else 0) + removed))
+        log(db, f'Telegram · {removed} 条通知超时未发送（可在风险/处置历史核查）')
+    return removed
+
+
 def maintain(db):
     ts, cfg = now(), settings(db)
     control.maintain(db, ts)
@@ -442,7 +503,7 @@ def maintain(db):
         if not online(node, ts) and ts - node['created'] > 60:
             transition(db, node, '', 'offline', '未收到节点心跳', '高风险', ts, cfg)
     db.execute('DELETE FROM pairing WHERE expires<=?', (ts,))
-    db.execute('DELETE FROM outbox WHERE ts<?', (ts - 900,))
+    expire_outbox(db, ts)
     db.execute('DELETE FROM samples WHERE ts<?', (ts - cfg['raw_hours'] * 3600,))
     db.execute('DELETE FROM hourly WHERE hour<?', (ts - cfg['trend_days'] * 86400,))
     cutoff = ts - cfg['event_days'] * 86400
@@ -467,7 +528,8 @@ def dashboard(db):
     control.enrich(db, nodes, ts)
     abuse.enrich(db, nodes)
     counts = db.execute('SELECT count(*) AS active, count(*)-count(ack) AS unacked FROM events WHERE ended IS NULL').fetchone()
-    return dict(nodes=nodes, ts=ts, settings=settings(db),
+    outbox = db.execute('SELECT count(*) AS pending,min(ts) AS oldest FROM outbox').fetchone()
+    return dict(nodes=nodes, ts=ts, settings=settings(db), tg_queue=dict(pending=outbox['pending'], oldest=outbox['oldest']),
                 pending=records(db, 'SELECT name,expires FROM pairing WHERE expires>? ORDER BY expires DESC LIMIT 100', (ts,)),
                 trend=records(db, '''SELECT hour,CAST(sum(peak) AS BIGINT) peak,CAST(sum(rx) AS BIGINT) rx,CAST(sum(tx) AS BIGINT) tx FROM hourly
                                       WHERE hour>=? GROUP BY hour ORDER BY hour''', (ts-ts%3600-167*3600,)),
@@ -488,8 +550,8 @@ def network(db, data):
     require(node, '节点已撤销')
     snapshot = next((r for r in json.loads(node[0]) if r['project'] + '/' + r['name'] == target), {})
     if not snapshot:
-        require(db.execute('SELECT 1 FROM events WHERE node=? AND target=? LIMIT 1',
-                           (ident, target)).fetchone(), '实例不存在')
+        require(db.execute('SELECT 1 FROM samples WHERE node=? AND target=? LIMIT 1', (ident, target)).fetchone() or
+                db.execute('SELECT 1 FROM events WHERE node=? AND target=? LIMIT 1', (ident, target)).fetchone(), '实例不存在')
     retention = settings(db)['raw_hours']
     step = {1: 60, 24: 900, 168: 3600, 336: 7200}[hours]
     start = now() - min(hours, retention) * 3600
@@ -499,9 +561,18 @@ def network(db, data):
     stats = {'src': {}, 'dst': {}}
     limited = {'src': False, 'dst': False}
     recorded = False
+    # For an existing instance, only serve history belonging to its UUID.
+    # For a removed target, use the most recent observed identity.
+    history_uuid = snapshot.get('uuid')
+    identity_selected = bool(snapshot)
     for row in rows:
         t = row['ts'] // step * step
         m = json.loads(row['metrics'])
+        if not identity_selected:
+            history_uuid = m.get('uuid')
+            identity_selected = True
+        if m.get('uuid') != history_uuid:
+            continue
         b = buckets.setdefault(t, dict(ts=t, samples=0, deltas=0))
         b['samples'] += 1
         if 'rx_bytes' in m and 'tx_bytes' in m:

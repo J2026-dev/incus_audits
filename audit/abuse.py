@@ -104,6 +104,19 @@ def reset_observations(db, node=None, uuid=None):
     db.execute('DELETE FROM abuse_observations' + (' WHERE ' + ' AND '.join(clauses) if clauses else ''), args)
 
 
+def invalidate_identity(db, node, target, uuid, ts):
+    """Discard evidence and prevent redispatch to a different incarnation."""
+    if not uuid:
+        return
+    args = (node, uuid, target)
+    db.execute('DELETE FROM abuse_observations WHERE node=? AND uuid=? AND target=?', args)
+    db.execute("UPDATE abuse_cases SET dispatch_allowed=0 WHERE node=? AND uuid=? AND target=? AND status IN ('pending','sent')", args)
+    db.execute("UPDATE commands SET status='cancelled',error='identity_changed',finished=? WHERE action='auto_ban' "
+               "AND status='pending' AND delivered IS NULL AND node=? AND uuid=? AND target=?", (ts, *args))
+    # Delivered actions may already have run. Keep their acknowledgement path.
+    reconcile(db, ts, node)
+
+
 def configure(db, data):
     s.require(set(data) == {'id', 'policy', 'confirm'})
     node_id = s.number(data['id'], 1)
@@ -191,6 +204,14 @@ def evaluate(policy, observations, sampled):
                      and r['rx'] is not None and r['tx'] is not None]
             if not valid or valid[-1]['sampled'] != sampled:
                 continue
+            # A difference is not additive across unknown gaps: an unobserved
+            # upload could cancel apparent download excess (or vice versa).
+            # Count the most recent contiguous measured suffix; retain the same
+            # threshold and the one-second allowance for integer span rounding.
+            start = len(valid) - 1
+            while start > 0 and abs(valid[start]['sampled'] - valid[start]['span'] - valid[start - 1]['sampled']) <= 1:
+                start -= 1
+            valid = valid[start:]
             rx, tx = sum(r['rx'] for r in valid), sum(r['tx'] for r in valid)
             threshold = rule['threshold_gb']
             difference = abs(rx - tx)

@@ -44,6 +44,60 @@ class ProcessAnalysis(unittest.TestCase):
         self.assertIn('未验证', next(x['summary'] for x in evidence['signals'] if x['code']=='proxy_listener'))
         self.assertNotIn('signals',snap)
 
+    def test_abuse_activity_signals_and_false_positive_controls(self):
+        def activity(**changes):
+            return dict.fromkeys(pa.ACTIVITY_FIELDS, 0) | changes
+
+        cases = [
+            (process(flags=['proxy_tool'], tcp_activity=activity(in_public_peers=3, out_public_peers=3)),
+             {'proxy_indicators', 'relay_public_both'}),
+            (process(flags=['tunnel_tool'], exe='frpc', tcp_activity=activity(in_loopback_sockets=3, out_public_peers=1)),
+             {'tunnel_indicators', 'relay_loopback_leg'}),
+            (process(flags=['tunnel_tool'], exe='sshd', tcp_activity=activity(in_public_peers=3, out_public_peers=3)),
+             {'tunnel_indicators'}),
+            (process(flags=['proxy_tool'], tcp_activity=activity(in_public_peers=2, out_loopback_sockets=2)),
+             {'proxy_indicators'}),
+            (process(flags=['ssh_transport_proxy_args'], exe='ssh', tcp_activity=activity(in_public_peers=3, out_public_peers=3)),
+             {'ssh_transport_proxy'}),
+            (process(tcp_in=100, tcp_activity=activity(in_public_peers=40)), {'inbound_public_load'}),
+            (process(tcp_in=99, tcp_activity=activity(in_public_peers=40)), set()),
+            (process(tcp_out=100, public_peers=40, remote_ports_sample=[25]), set()),
+            (process(tcp_out=20, tcp_activity=activity(smtp25_out_public_sockets=20, smtp25_out_public_peers=10)),
+             {'smtp25_public_fanout'}),
+            (process(tcp_syn=20, tcp_activity=activity(smtp25_syn_public_sockets=20, smtp25_syn_public_peers=10,
+                                                       syn_retransmit_sockets=10)),
+             {'smtp25_public_fanout', 'syn_retransmit_pressure'}),
+            (process(tcp_syn=21, tcp_activity=activity(smtp25_syn_public_sockets=20, smtp25_syn_public_peers=9,
+                                                       syn_retransmit_sockets=10)), set()),
+            (process(tcp_in=500, tcp_syn=500, tcp_out=500, tcp_activity=None), set()),
+            (process(flags=['miner_tool'], process_resources=None), {'miner_indicators'}),
+            (process(flags=['kernel_name_user_exe']), {'kernel_name_user_exe'}),
+            (process(process_resources=dict(age_s=59, cpu_avg_millicores=2000, rss_kib=0)), set()),
+            (process(process_resources=dict(age_s=60, cpu_avg_millicores=1000, rss_kib=0)), {'process_resource_load'}),
+            (process(process_resources=dict(age_s=1, cpu_avg_millicores=0, rss_kib=1024**2)), {'process_resource_load'}),
+        ]
+        for row, expected in cases:
+            with self.subTest(row=row):
+                signals = pa.derived_evidence(snapshot([row]))['signals']
+                self.assertEqual({r['code'] for r in signals}, expected)
+                self.assertFalse(any(r['severity'] == 'high' for r in signals))
+                self.assertTrue(all(r['observed'] for r in signals))
+
+    def test_activity_model_allowlist_and_unknowns(self):
+        activity = dict.fromkeys(pa.ACTIVITY_FIELDS, 0)
+        resources = dict(age_s=60, cpu_avg_millicores=1234, rss_kib=11)
+        enriched = process(3, tcp_activity=activity | {'ip':'8.8.8.8'},
+                           process_resources=resources | {'path':'/secret/path'})
+        ev = pa.derived_evidence(snapshot([process(), enriched, process(4, tcp_activity=None, process_resources=None)]))
+        model = pa.model_evidence(ev)
+        rows = [dict(zip(model['process_columns'], values)) for values in model['process_rows']]
+        self.assertEqual([r[pa.TCP_ACTIVITY] for r in rows], [None, activity, None])
+        self.assertEqual([r[pa.RESOURCE_FIELD] for r in rows], [None, resources, None])
+        for private in ('8.8.8.8', '/secret/path'):
+            self.assertNotIn(private, json.dumps(model))
+        for field in (pa.TCP_ACTIVITY, pa.RESOURCE_FIELD, *pa.ACTIVITY_FIELDS, *pa.RESOURCE_FIELDS):
+            self.assertIn(field, pa.PROCESS_PROMPT)
+
     def test_scan_thresholds_use_only_matching_directional_counts(self):
         mixed = process(tcp_syn=20, tcp_out=25, tcp_in=30, udp=10, peers=60, remote_ports=50,
                         remote_ports_sample=[54321], tcp_syn_peers=1, tcp_syn_remote_ports=1,

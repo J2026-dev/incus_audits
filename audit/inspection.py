@@ -16,6 +16,14 @@ SYN_24_MIN_DESTINATIONS = 16
 SYN_24_MIN_SOCKETS = 20
 SYN_24_WEB_PORTS = frozenset({80, 443, 8080, 8443})
 SYN_24_CLUE_FIELDS = {'port', 'destinations', 'syn_sockets'}
+TCP_ACTIVITY = 'tcp_activity'
+RESOURCE_FIELD = 'process_resources'
+ACTIVITY_FIELDS = ('in_public_peers', 'out_public_peers', 'syn_public_peers',
+                   'in_loopback_sockets', 'out_loopback_sockets', 'syn_retransmit_sockets',
+                   'smtp25_out_public_sockets', 'smtp25_out_public_peers',
+                   'smtp25_syn_public_sockets', 'smtp25_syn_public_peers')
+RESOURCE_FIELDS = ('age_s', 'cpu_avg_millicores', 'rss_kib')
+MAX_ACTIVITY_COUNT = 32768
 TTL = 300
 MAX_DELIVERIES = 3
 RETENTION = 1800
@@ -23,7 +31,8 @@ CLOCK_SKEW = 60
 
 FLAGS = frozenset({
     'proxy_tool', 'tunnel_tool', 'scanner_tool', 'proxy_args', 'tunnel_args', 'scanner_args',
-    'exe_deleted', 'name_mismatch', 'memfd_exe', 'exe_unreadable',
+    'exe_deleted', 'name_mismatch', 'memfd_exe', 'exe_unreadable', 'miner_tool', 'kernel_name_user_exe',
+    'ssh_transport_proxy_args',
 })
 LIMITATIONS = frozenset({
     'proc_unreadable', 'process_limit', 'fd_limit', 'time_limit', 'socket_limit',
@@ -123,6 +132,52 @@ def validate_syn_24_clues(process, complete):
     s.require(total_syn <= syn and len(seen_ports) <= ports)
 
 
+def validate_tcp_activity(process, complete):
+    if TCP_ACTIVITY not in process:
+        return  # Legacy V1: unknown, even when coverage was complete.
+    activity = process[TCP_ACTIVITY]
+    if activity is None:
+        s.require(not complete)
+        return
+    fields(activity, set(ACTIVITY_FIELDS))
+    for value in activity.values():
+        s.number(value, 0, MAX_ACTIVITY_COUNT)
+
+    def bounded(value, *keys):
+        s.require(all(process.get(key) is not None and value <= process[key] for key in keys))
+
+    for kind in ('in', 'out', 'syn'):
+        peers = activity[f'{kind}_public_peers']
+        bounded(peers, f'tcp_{kind}', 'public_peers', 'peers')
+        if kind in ('out', 'syn'):
+            bounded(peers, f'tcp_{kind}_peers')
+            smtp_peers = activity[f'smtp25_{kind}_public_peers']
+            smtp_sockets = activity[f'smtp25_{kind}_public_sockets']
+            # SMTP sockets and other public peers require distinct sockets.
+            minimum = smtp_sockets + peers - smtp_peers
+            if kind == 'out':
+                minimum += activity['out_loopback_sockets']
+            bounded(minimum, f'tcp_{kind}')
+            s.require(smtp_peers <= min(peers, smtp_sockets) and bool(smtp_peers) == bool(smtp_sockets))
+            if smtp_sockets:
+                ports = process.get(f'tcp_{kind}_remote_ports')
+                s.require(ports is not None and ports >= 1)
+        if kind in ('in', 'out'):
+            # Public peers require at least one socket per peer and cannot be
+            # the same sockets as loopback connections.
+            bounded(peers + activity[f'{kind}_loopback_sockets'], f'tcp_{kind}')
+    bounded(activity['syn_retransmit_sockets'], 'tcp_syn')
+
+
+def validate_process_resources(process):
+    resources = process.get(RESOURCE_FIELD)
+    if resources is None:
+        return  # Resource availability is independent of network coverage.
+    fields(resources, set(RESOURCE_FIELDS))
+    for value in resources.values():
+        s.number(value)
+
+
 def encode_evidence(evidence):
     """Validate recursively before persisting. Nothing is silently copied from unknown fields."""
     fields(evidence, EVIDENCE_FIELDS)
@@ -142,7 +197,7 @@ def encode_evidence(evidence):
     seen = set()
     for process in items(evidence['processes'], MAX_PROCESSES):
         s.require(isinstance(process, dict) and
-                  PROCESS_FIELDS <= process.keys() <= (PROCESS_FIELDS | DIRECTIONAL_COUNTS.keys() | {SYN_24_FIELD}))
+                  PROCESS_FIELDS <= process.keys() <= (PROCESS_FIELDS | DIRECTIONAL_COUNTS.keys() | {SYN_24_FIELD, TCP_ACTIVITY, RESOURCE_FIELD}))
         pid = s.number(process['pid'], 1, 2**31 - 1)
         s.require(pid not in seen)
         seen.add(pid)
@@ -166,6 +221,8 @@ def encode_evidence(evidence):
                 s.number(value)
                 s.require(all(process[bound] is not None and value <= process[bound] for bound in bounds))
         validate_syn_24_clues(process, complete)
+        validate_tcp_activity(process, complete)
+        validate_process_resources(process)
         if process['public_peers'] is not None and process['peers'] is not None:
             s.require(process['public_peers'] <= process['peers'])
         ports = items(process['remote_ports_sample'], MAX_PORTS)

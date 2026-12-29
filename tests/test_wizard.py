@@ -20,6 +20,24 @@ class Wizard(unittest.TestCase):
         with self.assertRaises(ValueError):
             wizard.https('http://example.org')
 
+    def test_proxy_credential_migration_is_idempotent_and_private(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            path = folder / 'compose.env'
+            path.write_text('PG_APP_PASSWORD=test-only\n')
+            with patch.object(wizard, 'save', side_effect=lambda file, body, owner: file.write_text(body)) as save:
+                wizard.ensure_proxy_token(folder)
+                first = path.read_text()
+                wizard.ensure_proxy_token(folder)
+                self.assertEqual(path.read_text(), first)
+                self.assertEqual(save.call_count, 1)
+                self.assertEqual(save.call_args.args[2], 0)
+            values = dict(line.split('=',1) for line in first.splitlines())
+            self.assertRegex(values['IA_PROXY_TOKEN'], r'^[a-f0-9]{64}$')
+            self.assertEqual(values['PG_APP_PASSWORD'], 'test-only')
+            with self.assertRaises(SystemExit):
+                wizard.proxy_token({'IA_PROXY_TOKEN':'bad'})
+
     def test_migration(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)

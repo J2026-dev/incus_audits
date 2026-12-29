@@ -16,12 +16,12 @@
 | POST `/rebind` | `{"id":1,"confirm":"node-01"}` → 10 分钟内有效的单次 `code`。兑换时旧令牌失效、当前快照清空，保留 ID 与历史 |
 | POST `/pair/cancel` | `{"name":"node-01","expires":1700000600}` 取消对应的待用配对码 |
 | GET `/integrations` | 分组返回 `ai,tg,dav` 非密钥字段和 `has_secret` 布尔值，仅管理员；AI 另含 `AI_ENABLED`（布尔）及 `AI_SYSTEM_PROMPT`（字符串） |
-| POST `/integrations` | `{"service":"ai","action":"save","fields":{"AI_ENABLED":true,"AI_BASE_URL":"https://example.com/v1","AI_MODEL":"example","AI_API_KEY":"...","AI_SYSTEM_PROMPT":""}}`；`tg` 用 `TG_USER_ID,TG_TOKEN`，`dav` 用 `DAV_URL,DAV_USER,DAV_PASSWORD`。除 `AI_ENABLED` 为布尔值外其余配置字段为字符串。支持 `save,test,disable`，AI 额外支持 `models`，详见下文。 |
+| POST `/integrations` | `{"service":"ai","action":"save","fields":{"AI_ENABLED":true,"AI_BASE_URL":"https://example.com/v1","AI_MODEL":"example","AI_API_KEY":"...","AI_SYSTEM_PROMPT":""}}`；`tg` 用 `TG_USER_ID,TG_TOKEN,TG_TONE`，`dav` 用 `DAV_URL,DAV_USER,DAV_PASSWORD`。除 `AI_ENABLED` 为布尔值外其余配置字段为字符串。支持 `save,test,disable`，AI 额外支持 `models`，详见下文。 |
 | POST `/node` | `{"id":1,"interval":15}` 修改采集周期（5–300），`{"id":1,"name":"new-name"}` 重命名，或 `{"id":1,"confirm":"node-01"}` 撤销 |
 | POST `/ack` | `{"id":7}` 确认未恢复且尚未确认的事件 |
 | POST `/control` | `{"id":1,"target":"default/ct-01","uuid":"12345678-1234-4123-8123-123456789abc","action":"ban","confirm":"default/ct-01"}` → `{id,action,status,error,expires}`；`action` 仅 `ban` / `unban`，异步任务，详见下文。 |
 | POST `/abuse/policy` | 管理员保存独立节点自动滥用策略：`{"id":1,"policy":{...},"confirm":"node-01"}` → `{policy}`，启用必须输入完整节点名称。见下文。 |
-| POST `/audit` | 指标快照/趋势 `{"id":1,"target":"default/ct-01","level":"snapshot"}`（`snapshot`、`hour` 或 `day`）；进程快照须传 `level:"process",inspection:"任务 UUID"`。同步返回，刷新 reports。 |
+| POST `/audit` | 指标快照/趋势 `{"id":1,"target":"default/ct-01","level":"snapshot"}`（`snapshot`、`hour` 或 `day`）；进程快照须传 `level:"process",inspection:"任务 UUID"`；可选 `preset` 为固定预设 ID，默认 `comprehensive`。同步返回，刷新 reports。 |
 | POST `/inspection` | 管理员创建按需进程取证任务：`{"id":1,"target":"default/ct-01","uuid":"实例 UUID"}` → `{id,status,expires,error}`。 |
 | POST `/inspection/status` | `{"id":"取证任务 UUID"}` → 任务摘要；状态 `pending/sent/succeeded/failed/expired`。 |
 | POST `/audit/evidence` | `{"id":1}`（报告 ID） → `{"evidence":{...}}`，指标报告的 evidence 为 null。 |
@@ -134,3 +134,12 @@ Agent 只执行只读、范围验证的取证；`POST /inspection/result` 要求
 ### v0.8.0 持续网络风险观察
 
 Agent 的实例快照可含 `subnet_scan:{window_seconds:120,port,destinations,syn_sent,established,syn_only}`，表示一个匿名 IPv4 `/24`、同一目的 TCP 端口的被动滑动窗口分组，各计数单位为不同目的 IP，`destinations = established + syn_only`、`syn_only <= syn_sent <= destinations`。空组 `port:null`、计数均为 0；缺失表示不可用。控制面 `subnet_scan` 阈值默认为 16（包含边界，范围 1–256），Web 端口 80/443/8080/8443 用 `syn_only`、其余用 `destinations`。仅普通风险提醒，不执行封禁，不改变原自动处置规则。AI 可收到当前及历史最强匿名分组、当前已记录的部分去向地址 CDN 匹配数量，不收到对端 IP、实际网段、运营商或 CDN 组织名。
+
+
+## v0.9.0 审计预设、通知与附加取证
+
+- `/dashboard` 新增 `audit_presets`（固定 `{id,label,description,prompt}` 数组），Web 端可预览并在 `/audit` 传 `preset`。接受 `comprehensive` 综合（默认）、`proxy_tunnel` 公共代理与隧道、`scan_bruteforce` 扫描与爆破、`network_attack` 攻击与异常外联、`process_identity` 进程伪装、`resource` 资源与流量、`false_positive` 误判复核。未知 ID 返回 400；不传时兼容旧客户端。选项仅附加模型关注重点，不提升采集权限、不改变处置策略；报告记录选用名称，进程报告证据另存 `audit_preset`。
+- `TG_TONE` 为 `cat`（默认）或 `plain`；仅更新话术不清空 TG 队列或轮询 offset。`/dashboard` 的 `tg_queue` 是 `{pending,oldest}`，`oldest` 为最早待发 Unix 秒或 null；`settings.tg_expired_count` 为累计过期数量。普通通知保留 15 分钟，自动处置终态最长保留 24 小时，晚送保留原始时间；关闭、切换账号或静音按策略清理消息，不能保证外部送达。
+- 进程条目可含 `tcp_activity`：`in_public_peers,out_public_peers,syn_public_peers,in_loopback_sockets,out_loopback_sockets,syn_retransmit_sockets,smtp25_out_public_sockets,smtp25_out_public_peers,smtp25_syn_public_sockets,smtp25_syn_public_peers`，为匿名即时不同地址数或 socket 数（不是客户端/请求/实际邮件数）；`process_resources`：`age_s`、`cpu_avg_millicores`（生命周期平均 CPU，1000=单核 100%）、`rss_kib`。新增标记 `miner_tool,kernel_name_user_exe,ssh_transport_proxy_args`，均是需要复查的线索；缺失的旧 Agent 字段不可当零。
+- 容器行可含 `incarnation`（匿名 64 位十六进制字符串），用于区分启动/命名空间身份。变化使旧观察失效，历史按可用实例 UUID 过滤；采样时间用于历史和小时归属，增量区间超过 600 秒、基线重置或明确重叠时不累计。跨整点增量按终点归属，不是按秒精确拆分；缺测不等于零，统计不是全量网络日志。事件 `end_reason=identity_changed` 指监测对象变化而不是恢复。
+- Docker 主控安装/升级向导生成并私密保存 `IA_PROXY_TOKEN` 到 `compose.env`；API 只信任配置网络内代理并校验 Caddy 覆盖后的 `X-IA-Proxy-Token`，禁止从浏览器直接传该凭据。不要将其写入日志、仓库或外部客户端。开发回环模式可无该配置。管理员设置的 AI/WebDAV 私有 HTTPS 地址仍在信任边界之内，尚未提供完整出站目标隔离。

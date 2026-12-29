@@ -34,9 +34,19 @@ SYN_24_MIN_SOCKETS = 20
 SYN_24_WEB_PORTS = frozenset({80, 443, 8080, 8443})
 
 PROXY = {'xray', 'v2ray', 'sing-box', 'clash', 'mihomo', 'ss-server', 'ss-local',
-         'tinyproxy', 'squid', '3proxy', 'danted', 'privoxy', 'trojan', 'gost', 'hysteria', 'brook'}
+         'tinyproxy', 'squid', '3proxy', 'danted', 'privoxy', 'trojan', 'gost', 'hysteria', 'brook',
+         'hysteria2', 'sslocal', 'ssserver', 'redsocks', 'tor', 'tuic-server'}
 TUNNEL = {'frpc', 'frps', 'cloudflared', 'chisel', 'ngrok', 'tailscaled', 'wireguard-go', 'rathole', 'socat', 'openvpn', 'wg', 'sshd'}
 SCANNER = {'nmap', 'masscan', 'zmap', 'rustscan'}
+MINER = {'xmrig', 'xmrig-proxy', 'minerd', 'cpuminer', 'cpuminer-multi', 'xmr-stak', 'cgminer', 'bfgminer'}
+# All fields are counters, never addresses, tuples or identifiers.
+# Keep the nested V1 schema in sync with audit/inspection.py.
+TCP_ACTIVITY = 'tcp_activity'
+RESOURCE_FIELD = 'process_resources'
+ACTIVITY_FIELDS = ('in_public_peers', 'out_public_peers', 'syn_public_peers',
+                   'in_loopback_sockets', 'out_loopback_sockets', 'syn_retransmit_sockets',
+                   'smtp25_out_public_sockets', 'smtp25_out_public_peers',
+                   'smtp25_syn_public_sockets', 'smtp25_syn_public_peers')
 # Directional fanout counts are additive V1 evidence; never infer them from mixed peers/ports.
 NET_FIELDS = ('tcp_in', 'tcp_out', 'tcp_syn', 'udp', 'peers', 'public_peers', 'remote_ports',
               'tcp_syn_peers', 'tcp_syn_remote_ports', 'tcp_out_peers', 'tcp_out_remote_ports')
@@ -146,7 +156,36 @@ def stat(proc, budget):
     data = proc.read('stat', 4096, budget)
     left, right = data.index(b'('), data.rindex(b')')
     fields = data[right+2:].split()
-    return int(fields[19]), int(fields[1]), data[left+1:right], fields[0]
+    # The same pinned stat read supplies optional coarse resource evidence.
+    # Missing/malformed resource-only fields must not invalidate identity.
+    try:
+        user, system, rss = int(fields[11]), int(fields[12]), int(fields[21])
+        resources = (user + system, rss) if min(user, system, rss) >= 0 else None
+    except (ValueError, IndexError):
+        resources = None
+    return int(fields[19]), int(fields[1]), data[left+1:right], fields[0], resources
+
+
+def resource_metrics(start, resources, boot_seconds, ticks_per_second, page_size):
+    # Lifetime mean, not instantaneous or cgroup-normalized CPU. No additional
+    # procfs reads or sampling delay; children are not included.
+    if resources is None or ticks_per_second <= 0 or page_size <= 0:
+        return None
+    age = int(boot_seconds * ticks_per_second) - start
+    if age <= 0 or start < 0:
+        return None
+    cpu_ticks, rss_pages = resources
+    values = dict(age_s=age // ticks_per_second, cpu_avg_millicores=cpu_ticks * 1000 // age,
+                  rss_kib=rss_pages * page_size // 1024)
+    return values if all(0 <= v <= 2**53 for v in values.values()) else None
+
+
+def process_resources(sample):
+    try:
+        return resource_metrics(sample[0], sample[4], time.clock_gettime(time.CLOCK_BOOTTIME),
+                                os.sysconf('SC_CLK_TCK'), os.sysconf('SC_PAGE_SIZE'))
+    except (AttributeError, OSError, ValueError, OverflowError):
+        return None
 
 
 def cgroups(proc, budget):
@@ -208,7 +247,7 @@ def name_mismatch(comm, exe):
         # Interpreters may legitimately expose a script name, but claiming a
         # kernel/system process or a known native tool is still worth noting.
         return bool(re.fullmatch(r'(?:kworker.*|kthreadd|migration.*|rcu_.*|systemd.*|init|kswapd.*)', comm)
-                    or comm in PROXY | TUNNEL | SCANNER)
+                    or comm in PROXY | TUNNEL | SCANNER | MINER)
     return True
 
 
@@ -224,19 +263,31 @@ def local_pid(proc, host_pid, budget):
 
 def ssh_flags(args):
     # Stop at the destination (remaining arguments may be a remote command).
-    # Only exact OpenSSH forwarding options, never arbitrary substrings.
+    # Parse exact OpenSSH short options, including clusters like -fND1080.
+    # Only fixed observations leave this function, never the supplied values.
     result = set()
     args = iter(args)
+    no_value = b'46AaCfGgKkMNnqsTtVvXxYy'
+    takes_value = b'BbcDEeFIiJLlmOopQRSWw'
     for arg in args:
         if not arg.startswith(b'-') or arg in (b'-', b'--'):
             break
-        opt, value = arg[:2], arg[2:]
-        if opt in (b'-D', b'-L', b'-R', b'-W', b'-w'):
-            value = value or next(args, b'')
+        options = arg[1:]
+        while options and options[0] in no_value:
+            options = options[1:]
+        if not options:
+            continue
+        opt, value = options[:1], options[1:]
+        if opt not in takes_value:
+            break  # unknown/ambiguous option: do not infer from what follows
+        value = value or next(args, b'')
+        if opt in (b'D', b'L', b'R', b'W', b'w'):
             if value and not value.startswith(b'-'):
-                result.add('proxy_args' if opt == b'-D' else 'tunnel_args')
-        elif opt == b'-o':
-            value = value or next(args, b'')
+                result.add('proxy_args' if opt == b'D' else 'tunnel_args')
+        elif opt == b'J':
+            if value and not value.startswith(b'-') and value.lower() != b'none':
+                result.add('ssh_transport_proxy_args')
+        elif opt == b'o':
             name, _, param = value.partition(b'=')
             if not param:
                 parts = value.split(None, 1)
@@ -246,11 +297,8 @@ def ssh_flags(args):
                     result.add('proxy_args')
                 elif name.lower() in (b'localforward', b'remoteforward', b'tunnel'):
                     result.add('tunnel_args')
-        elif opt in (b'-B', b'-b', b'-c', b'-E', b'-e', b'-F', b'-I', b'-i', b'-J', b'-l', b'-m', b'-O', b'-p', b'-Q', b'-S'):
-            if not value:
-                next(args, None)
-        elif not re.fullmatch(rb'-[46AaCfGgKkMNnqsTtVvXxYy]+', arg):
-            break  # unknown/ambiguous option: do not infer from what follows
+                elif name.lower() in (b'proxyjump', b'proxycommand'):
+                    result.add('ssh_transport_proxy_args')
     return result
 
 
@@ -269,15 +317,22 @@ def metadata(proc, raw_comm, budget):
     except OSError:
         flags.add('exe_unreadable')
         budget.limitations.add('exe_unreadable')
-    for names, code in ((PROXY, 'proxy_tool'), (TUNNEL, 'tunnel_tool'), (SCANNER, 'scanner_tool')):
+    for names, code in ((PROXY, 'proxy_tool'), (TUNNEL, 'tunnel_tool'), (SCANNER, 'scanner_tool'),
+                        (MINER, 'miner_tool')):
         if exe in names:
             flags.add(code)
     # comm is mutable, and legitimate processes can rename themselves. Flag
     # observable nontrivial differences, not a conclusion of malicious disguise.
-    known = PROXY | TUNNEL | SCANNER
+    # A kernel-thread-like name backed by a userspace executable is worth
+    # distinguishing even when executable and comm have the same basename.
+    if (exe or 'memfd_exe' in flags) and re.fullmatch(
+            rb'(?:kworker(?:/[A-Za-z0-9_:+.-]+)?|kthreadd|ksoftirqd(?:/[0-9]+)?|'
+            rb'kswapd[0-9]*|migration/[0-9]+|rcu_(?:sched|preempt|bh))', raw_comm):
+        flags.add('kernel_name_user_exe')
     if name_mismatch(comm, exe) or (exe and re.fullmatch(rb'kworker/[A-Za-z0-9_:+.-]+', raw_comm)):
         flags.add('name_mismatch')
-    if exe in known | {'ssh'}:
+    # Read argv only for the two tools whose exact options we actually inspect.
+    if exe in {'ssh', 'nmap'}:
         try:
             args = proc.read('cmdline', 4096, budget).split(b'\0')[1:]
             if exe == 'ssh':
@@ -350,8 +405,13 @@ def tables(anchor, budget):
                     fields = line.split()
                     local, remote, state, inode = endpoint(fields[1]), endpoint(fields[2]), fields[3], int(fields[9])
                     listening = proto == 'tcp' and state == b'0A' or proto == 'udp' and remote[1] == 0 and local[1] != 0
+                    # TCP procfs retrnsmt is a retransmission/RTO counter,
+                    # not a count of failed connections or login attempts.
+                    retransmit = int(fields[6], 16) if proto == 'tcp' and state == b'02' else 0
+                    if retransmit < 0:
+                        raise ValueError('invalid retransmission counter')
                     if inode > 0:
-                        sockets.setdefault(inode, (proto, local, remote, state, listening))
+                        sockets.setdefault(inode, (proto, local, remote, state, listening, retransmit > 0))
             except (OSError, ValueError, IndexError):
                 budget.limitations.add('net_unreadable')
                 return None
@@ -378,14 +438,18 @@ def top_syn_24_clues(groups):
 def network(row, ids, sockets, listeners, budget):
     row.update({key: None for key in NET_FIELDS}, listen=[], remote_ports_sample=[])
     row[SYN_24_FIELD] = None
+    row[TCP_ACTIVITY] = None
     if ids is None or sockets is None:
         return
     row.update({key: 0 for key in NET_FIELDS})
     peers, ports, binds = set(), set(), set()
     syn_peers, syn_ports, out_peers, out_ports = set(), set(), set(), set()
     syn_24_groups = {}  # At most the already-bounded number of owned socket inodes.
+    activity = dict.fromkeys(ACTIVITY_FIELDS, 0)
+    public = {direction: set() for direction in ('in', 'out', 'syn')}
+    smtp = {direction: set() for direction in ('out', 'syn')}
     for inode in ids & sockets.keys():
-        proto, local, remote, state, listening = sockets[inode]
+        proto, local, remote, state, listening, retransmitting = sockets[inode]
         direction = None
         if listening and local[1]:
             binds.add((proto, local[1], scope(local[0])))
@@ -394,13 +458,30 @@ def network(row, ids, sockets, listeners, budget):
         elif state == b'02':  # SYN_SENT only, not SYN_RECV.
             direction = 'tcp_syn'
             row[direction] += 1
+            activity['syn_retransmit_sockets'] += int(retransmitting)
         elif state == b'01':
             wildcard = ipaddress.ip_address('0.0.0.0' if local[0].version == 4 else '::')
-            direction = 'tcp_in' if local in listeners or (wildcard, local[1]) in listeners else 'tcp_out'
+            # IPv4-mapped accepted connections are normalized to IPv4 while
+            # a dual-stack listener may still appear as ::. Favor the inbound
+            # estimate when ambiguous rather than attributing outgoing abuse.
+            dual_stack = local[0].version == 4 and (ipaddress.ip_address('::'), local[1]) in listeners
+            direction = 'tcp_in' if local in listeners or (wildcard, local[1]) in listeners or dual_stack else 'tcp_out'
             row[direction] += 1
         if remote[1] and not remote[0].is_unspecified and (proto == 'udp' or state in (b'01', b'02')):
             peers.add(remote[0])
             ports.add(remote[1])
+            if direction is not None:
+                kind = direction.removeprefix('tcp_')
+                peer_scope = scope(remote[0])
+                if peer_scope == 'public':
+                    public[kind].add(remote[0])
+                    # Only port 25 and directional PUBLIC destinations. Mail
+                    # submission (465/587), inbound source ports and UDP excluded.
+                    if kind in smtp and remote[1] == 25:
+                        smtp[kind].add(remote[0])
+                        activity[f'smtp25_{kind}_public_sockets'] += 1
+                elif peer_scope == 'loopback' and kind in ('in', 'out'):
+                    activity[f'{kind}_loopback_sockets'] += 1
             # Count only the same TCP socket subset as the corresponding counter.
             # Inbound clients' ephemeral ports and UDP peers are not destinations.
             if direction == 'tcp_syn':
@@ -422,13 +503,18 @@ def network(row, ids, sockets, listeners, budget):
                tcp_out_peers=len(out_peers), tcp_out_remote_ports=len(out_ports),
                listen=[dict(proto=p, port=n, scope=s) for p, n, s in sorted(binds)[:MAX_LISTEN]])
     row[SYN_24_FIELD] = top_syn_24_clues(syn_24_groups)
+    for kind, addresses in public.items():
+        activity[f'{kind}_public_peers'] = len(addresses)
+    for kind, addresses in smtp.items():
+        activity[f'smtp25_{kind}_public_peers'] = len(addresses)
+    row[TCP_ACTIVITY] = activity
     if len(binds) > MAX_LISTEN:
         budget.truncated = True
         budget.limitations.add('socket_limit')
 
 
 def identity(proc, budget):
-    start, _, _, state = stat(proc, budget)
+    start, _, _, state, _ = stat(proc, budget)
     if state in (b'Z', b'X'):
         raise ValueError('dead process')
     return start, namespace(proc, 'pid'), namespace(proc, 'net'), cgroups(proc, budget)
@@ -482,7 +568,7 @@ def collect(pid, process_count, root=Path('/proc')):
                                 budget.limitations.add('process_limit')
                                 continue
                             scanned += 1
-                            start, ppid, raw_comm, state = stat(proc, budget)
+                            start, ppid, raw_comm, state, _ = stat(proc, budget)
                             nspid = local_pid(proc, candidate, budget)
                             comm, exe, flags = metadata(proc, raw_comm, budget)
                             ids = socket_ids(proc, budget) if cn == net_ns and exclusive else None
@@ -495,7 +581,8 @@ def collect(pid, process_count, root=Path('/proc')):
                                     local_pid(proc, candidate, budget) != nspid):
                                 budget.limitations.add('identity_changed')
                                 continue
-                            rows.append((candidate, dict(pid=nspid, ppid=ppid, comm=comm, exe=exe, flags=flags)))
+                            rows.append((candidate, dict(pid=nspid, ppid=ppid, comm=comm, exe=exe, flags=flags,
+                                                         **{RESOURCE_FIELD: process_resources(end_stat)})))
                             owners[candidate] = ids
                     except (FileNotFoundError, ProcessLookupError):
                         # A process exited during enumeration; never follow a recycled PID.
@@ -513,7 +600,7 @@ def collect(pid, process_count, root=Path('/proc')):
                 # Even the direction estimate uses only listeners owned by
                 # confirmed processes; do not infer from unattributed sockets.
                 owned = set().union(*(ids for ids in owners.values() if ids is not None))
-                listeners = {local for inode, (proto, local, _, _, listening) in sockets.items()
+                listeners = {local for inode, (proto, local, _, _, listening, _) in sockets.items()
                              if proto == 'tcp' and listening and inode in owned}
             # Identity lost is a hard failure, not evidence from an uncertain target.
             # Use a fresh small check even when the sampling deadline was reached.

@@ -97,7 +97,7 @@ class Sampling(unittest.TestCase):
             self.assertEqual((basic['tcp'], basic['tcp_total'], basic['syn'], basic['time_wait']), (2,4,1,1))
             self.assertEqual(basic['listen'], [80])
             self.assertNotIn('src', basic)
-            (net/'tcp6').write_text('header\n0: 00:AC01 00000000000000000000000001000000:0050 01 x\n')
+            (net/'tcp6').write_text('header\n0: 00000000000000000000000001000000:AC01 00000000000000000000000001000000:0050 01 x\n')
             peers = agent.tcp_profile(30, root, True)
             self.assertEqual(peers['src'], {'127.0.0.1': 1})
             self.assertEqual(peers['dst'], {'127.0.0.1': 1, '::1': 1})
@@ -434,9 +434,10 @@ class Store(unittest.TestCase):
         with s.connect(self.path,True) as db:
             self.assertIsNone(telegram_command(db,msg,8))
             self.assertIsNone(telegram_command(db,dict(msg,chat={'id':7,'type':'group'}),7))
-        with patch.object(svc,'telegram',side_effect=[True,[dict(update_id=9,message=msg)],True]) as bot:
+        with patch.object(svc,'telegram',side_effect=[[dict(update_id=9,message=msg)],True,[],True]) as bot:
             svc.poll()
-            self.assertEqual(bot.call_count,3)
+            svc.poll()
+            self.assertEqual(bot.call_count,4)
         with s.connect(self.path,True) as db:
             self.assertTrue(s.dashboard(db)['events'][0]['ack'])
             self.assertEqual(s.dashboard(db)['unacked'], 0)
@@ -473,7 +474,7 @@ class Contract(unittest.TestCase):
                 req('/api/v1/login',200,{'password':'test'})
                 api.services.file = Path(tmp)/'settings.json'
                 req('/api/v1/integrations',200,dict(service='tg',action='save',fields=dict(TG_USER_ID='123',TG_TOKEN='123:fake-token')))
-                self.assertEqual(req('/api/v1/integrations',200)['tg'], {'TG_USER_ID':'123', 'has_secret':True})
+                self.assertEqual(req('/api/v1/integrations',200)['tg'], {'TG_USER_ID':'123', 'has_secret':True, 'TG_TONE':'cat'})
                 self.assertNotIn('fake-token', str(req('/api/v1/dashboard',200)))
                 code=req('/api/v1/pair',200,{'name':'one'})['code']
                 origin='http://127.0.0.1:'+str(api.server_port)

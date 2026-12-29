@@ -79,10 +79,28 @@ def split_settings(folder, settings):
         save(target, json.dumps(separate), 10001)
 
 
+def proxy_token(values):
+    token = values.setdefault('IA_PROXY_TOKEN', secrets.token_hex(32))
+    if not re.fullmatch(r'[0-9a-f]{64}', token):
+        raise SystemExit('反向代理内部凭据格式无效，请检查主控 compose.env。')
+
+
+def ensure_proxy_token(folder):
+    path = folder / 'compose.env'
+    if not path.is_file():
+        return  # Broken/incomplete installation will fail the required Compose variable check.
+    values = dict(line.split('=', 1) for line in path.read_text(encoding='utf8').splitlines())
+    had_token = 'IA_PROXY_TOKEN' in values
+    proxy_token(values)
+    if not had_token:
+        save(path, ''.join(f'{k}={v}\n' for k, v in values.items()), 0)
+
+
 def update_password(folder, migrate=False):
     path = folder / 'config.json'
     settings = json.loads(path.read_text(encoding='utf8'))
     if migrate:
+        ensure_proxy_token(folder)
         if integrations.KEYS.intersection(settings) and (folder / 'integrations').is_dir():
             settings.update(integrations.load(folder / 'integrations' / 'settings.json', settings))
             split_settings(folder, settings)
@@ -108,6 +126,7 @@ def configure(folder):
     values['AUDIT_DOMAIN'] = ask('审计域名（例如 audit.example.com）', domain, current=values.get('AUDIT_DOMAIN'))
     values.setdefault('PG_ROOT_PASSWORD',secrets.token_hex(32))
     values.setdefault('PG_APP_PASSWORD',secrets.token_hex(32))
+    proxy_token(values)
     set_password(settings, keep=True)
     groups = [
         ('WebDAV', [('DAV_URL', '已存在的 WebDAV 目录', https), ('DAV_USER','用户名',str), ('DAV_PASSWORD','密码',str)]),

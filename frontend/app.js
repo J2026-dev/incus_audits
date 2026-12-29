@@ -112,6 +112,9 @@ let selected,
   period = 24,
   query = "",
   filter = "",
+  riskFilter = "",
+  eventNode = "",
+  eventQuery = "",
   sort = "speed",
   descending = true,
   eventKind = "",
@@ -300,13 +303,10 @@ function overview() {
     ratio = all ? Math.round((100 * count) / all) : null;
   const rows = live.flatMap((n) => n.instances),
     running = rows.filter((r) => r.status === "Running");
-  const sum = (k) =>
-    running.some((r) => r[k] != null)
-      ? running.reduce((s, r) => s + (r[k] || 0), 0) / 125000
-      : null;
-  const rx = sum("rx_rate"),
-    tx = sum("tx_rate");
-  return `<div class="cards">${stat("nodes", "已接入节点", all, `${count} 在线 · ${all - count} 离线或等待`)}${stat("box", "在线节点实例", rows.length, `${running.length} 运行中 · ${rows.length - running.length} 其他`)}${stat("traffic", "当前总速率", `${rx == null || tx == null ? "—" : unit(rx + tx)} <span>Mbps</span>`, `↓ ${unit(rx)} · ↑ ${unit(tx)} Mbps`)}${stat("alert", "未恢复风险", state.active, `待处理 ${state.unacked} · 已确认 ${state.active - state.unacked}`)}</div>
+  const validRates = running.filter(r => r.rx_rate != null && r.tx_rate != null);
+  const sum = k => validRates.length ? validRates.reduce((total,r) => total+r[k],0) / 125000 : null;
+  const rx = sum("rx_rate"), tx = sum("tx_rate"), rateComplete = validRates.length === running.length && validRates.length > 0;
+  return `<div class="cards">${stat("nodes", "已接入节点", all, `${count} 在线 · ${all - count} 离线或等待`)}${stat("box", "在线节点实例", rows.length, `${running.length} 运行中 · ${rows.length - running.length} 其他`)}${stat("traffic", rateComplete ? "当前总速率" : "已测实例速率", `${rx == null || tx == null ? "—" : unit(rx + tx)} <span>Mbps</span>`, `↓ ${unit(rx)} · ↑ ${unit(tx)} · 覆盖 ${validRates.length}/${running.length}${rateComplete ? "" : "（非全量）"}`)}${stat("alert", "未恢复风险", state.active, `待处理 ${state.unacked} · 已确认 ${state.active - state.unacked}`)}</div>
   <div class="grid"><section class="card"><div class="row">${head("连接峰值与时段流量")}<div class="spacer"></div><div class="segments">${[24, 7].map((i) => btn(i === 24 ? "24 小时" : "7 天", "period", i, i === period ? "active" : "")).join("")}</div></div>${chart()}<small>各节点小时峰值之和 · 流量按有效采样累计，缺失期间可能低估。</small></section>
   <section class="card">${head("节点健康度")}<div class="donut"><svg viewBox="0 0 120 120" fill="none" stroke-width="8"><circle stroke="var(--soft)" cx="60" cy="60" r="52"/><circle stroke="#3482ff" cx="60" cy="60" r="52" pathLength="100" stroke-dasharray="${ratio || 0} 100"/></svg><div><strong>${unit(ratio, "%")}</strong><small>在线率</small></div></div><div class="line row muted"><span class="dot">在线节点</span><div class="spacer"></div>${count}</div><div class="line row muted"><span class="dot off">离线或等待</span><div class="spacer"></div>${all - count}</div></section></div>
   <section class="card"><div class="row">${head("最近接入节点")}<div class="spacer"></div>${btn("查看全部 " + icon("arrow", 15), "page", "nodes", "link")}</div><div class="list">${
@@ -341,7 +341,7 @@ function hostPanel(n) {
 }
 
 const sortFields = {
-  speed: "当前速率", connections: "连接", src_count: "来源 IP", dst_count: "去向 IP",
+  speed: "当前速率", risk_count: "近期未恢复风险", connections: "连接", src_count: "来源 IP", dst_count: "去向 IP",
   rx: "累计流量入", tx: "累计流量出", rx_rate: "下行", tx_rate: "上行", tcp: "TCP", cpu: "CPU", memory: "内存", disk: "磁盘",
 };
 function sortButtons() {
@@ -351,19 +351,37 @@ function sortButtons() {
   }).join("");
 }
 const sumPair = (x, y) => x == null || y == null ? null : x + y;
+function nodeRisks(id) {
+  const found = (state.events || []).filter(e => e.node === id && !e.ended);
+  const perTarget = new Map();
+  for (const e of found) {
+    const counts = perTarget.get(e.target) || {total:0, pending:0, high:0};
+    counts.total++; if (!e.ack) counts.pending++; if (e.severity === "高风险") counts.high++;
+    perTarget.set(e.target, counts);
+  }
+  return {total:found.length, pending:found.filter(e => !e.ack).length, perTarget};
+}
+function instanceRisk(r, risk) {
+  const summary = risk.perTarget.get(target(r));
+  if (!summary?.total) return "";
+  return `<div class="risk-badges">${tag(`${summary.high ? "高风险" : "风险"} ${summary.total}`, summary.high ? "red" : "warn")}${summary.pending ? tag(`待处理 ${summary.pending}`, "gray") : tag("已确认", "gray")}</div>`;
+}
 function nodes() {
   const n = node();
   if (!n)
     return `<section class="card">${empty("暂无节点", btn("添加节点", "pair", "", "primary"))}</section>`;
+  const risks = nodeRisks(n.id), running = n.instances.filter(r => r.status === "Running"), scanReady = running.filter(r => r.subnet_scan != null).length;
   return (
     title(
       "按项目与实例 ID 区分容器，单击实例所在行查看详情。",
       tag(localStorage.pause === "yes" ? "已暂停刷新" : "每 5 秒刷新"),
     ) +
-    `<div class="split"><div class="card nodes">${state.nodes.map((a) => btn(`<span class="node-icon">${icon("nodes")}</span><div>${esc(a.name)}<small class="dot ${a.online ? "" : "off"}">#${a.id} · ${a.instances.length} 实例</small></div>`, "select", a.id, n.id === a.id ? "active" : "")).join("")}</div>
+    `<div class="split"><div class="card nodes">${state.nodes.map((a) => btn(`<span class="node-icon">${icon("nodes")}</span><div>${esc(a.name)}<small class="dot ${a.online ? "" : "off"}">#${a.id} · ${a.instances.length} 实例</small>${nodeRisks(a.id).pending ? `<small class="warn">待处理 ${nodeRisks(a.id).pending}</small>` : ""}</div>`, "select", a.id, n.id === a.id ? "active" : "")).join("")}</div>
   <section class="card"><div class="row">${head(esc(n.name))}<div class="spacer"></div>${status(n)}</div><p>${n.online ? "最近上报" : "以下为历史快照"} · ${date(n.seen)}</p>
   ${hostPanel(n)}<div class="host-title"><b>容器实例 · ${n.instances.length}</b></div>
-  <div class="toolbar"><input id="search" aria-label="搜索实例" placeholder="搜索实例、项目或 IP" value="${esc(query)}"><select aria-label="运行状态" id="filter">${options({ "": "全部状态", Running: "运行中", Stopped: "已停止" }, filter)}</select></div>
+  <div class="instance-kpis"><div><small>运行中 / 全部</small><strong>${running.length} / ${n.instances.length}</strong></div><div><small>可见未恢复 / 待处理</small><strong>${risks.total} / ${risks.pending}</strong></div><div><small>同网段采样覆盖</small><strong>${scanReady} / ${running.length}</strong></div></div>
+  <small>风险仅关联最近 500 条事件中的项目/名称；未显示风险不代表已确认安全。缺少新字段可能为旧 Agent 或采样受限。</small>
+  <div class="toolbar"><input id="search" aria-label="搜索实例" placeholder="搜索实例、项目或 IP" value="${esc(query)}"><select aria-label="运行状态" id="filter">${options({ "": "全部状态", Running: "运行中", Stopped: "已停止" }, filter)}</select><select aria-label="风险与覆盖" id="risk-filter">${options({"":"全部风险与覆盖",active:"可见未恢复风险",pending:"可见待处理风险",high:"可见高风险",missing:"运行中 · 同网段采样缺失",banned:"已受管封禁"},riskFilter)}</select></div>
   <div id="sort-bar" role="group" aria-label="实例排序">${sortButtons()}</div><div class="scroll" id="instances">${instances()}</div></section></div>`
   );
 }
@@ -471,10 +489,12 @@ async function submitControl(f, button, confirmation) {
 }
 function instances() {
   const n = node();
-  const rows = n.instances.map((r, i) => ({ ...r, i, speed: sumPair(r.rx_rate, r.tx_rate), connections: sumPair(r.tcp, r.udp) }))
+  const risk = nodeRisks(n.id);
+  const rows = n.instances.map((r, i) => ({ ...r, i, risk_count:risk.perTarget.get(target(r))?.total || 0, speed: sumPair(r.rx_rate, r.tx_rate), connections: sumPair(r.tcp, r.udp) }))
     .filter(
       (r) =>
         (!filter || r.status === filter) &&
+        (!riskFilter || riskFilter === "active" && r.risk_count > 0 || riskFilter === "pending" && risk.perTarget.get(target(r))?.pending > 0 || riskFilter === "high" && risk.perTarget.get(target(r))?.high > 0 || riskFilter === "missing" && r.status === "Running" && r.subnet_scan == null || riskFilter === "banned" && r.ban === true) &&
         (target(r) + " " + r.ips.join(" "))
           .toLowerCase()
           .includes(query.toLowerCase()),
@@ -485,7 +505,7 @@ function instances() {
       return descending ? y - x : x - y;
     });
   return rows.length
-    ? `<table><thead><tr><th>容器 / 项目</th><th>CPU / 内存</th><th>系统盘</th><th>实时速率</th><th>连接</th><th>来源 / 去向 IP</th><th>累计收发</th><th>手动处置</th></tr></thead><tbody>${rows.map((r) => `<tr data-action="detail" data-id="${r.i}"><td>${btn(esc(r.name), "detail", r.i, "link")}<small class="dot ${r.status === "Running" ? "" : "off"}">${esc(r.project)} · ${esc(r.ips[0] || r.status)}</small></td><td>${unit(r.cpu, "%")}<small>${bytes(r.memory)}</small></td><td>${bytes(r.disk)}<small>/ ${bytes(r.disk_total)}</small></td><td>${r.speed == null ? "—" : bytes(r.speed)+"/s"}<small>↓ ${bytes(r.rx_rate)}/s<br>↑ ${bytes(r.tx_rate)}/s</small></td><td>${unit(r.connections)}<small>TCP ${unit(r.tcp)} · UDP ${unit(r.udp)}<br>新增 TCP ${unit(r.new_tcp)}</small>${r.subnet_scan?.destinations ? `<small>同网段 · ${unit(r.subnet_scan.destinations)} IP / ${unit(r.subnet_scan.port)} 端口</small>` : ""}</td><td>${unit(r.src_count)} / ${unit(r.dst_count)}<small>${r.src || r.dst ? "查看已采集地址" : "仅数量或未采集"}</small></td><td>↓ ${bytes(r.rx)}<small>↑ ${bytes(r.tx)}</small></td><td class="control-cell">${controlPanel(n, r)}</td></tr>`).join("")}</tbody></table>`
+    ? `<table><thead><tr><th>容器 / 项目</th><th>CPU / 内存</th><th>系统盘</th><th>实时速率</th><th>连接</th><th>来源 / 去向 IP</th><th>累计收发</th><th>手动处置</th></tr></thead><tbody>${rows.map((r) => `<tr data-action="detail" data-id="${r.i}"><td>${btn(esc(r.name), "detail", r.i, "link")}<small class="dot ${r.status === "Running" ? "" : "off"}">${esc(r.project)} · ${esc(r.ips[0] || r.status)}</small>${instanceRisk(r,risk)}</td><td>${unit(r.cpu, "%")}<small>${bytes(r.memory)}</small></td><td>${bytes(r.disk)}<small>/ ${bytes(r.disk_total)}</small></td><td>${r.speed == null ? "—" : bytes(r.speed)+"/s"}<small>↓ ${bytes(r.rx_rate)}/s<br>↑ ${bytes(r.tx_rate)}/s</small></td><td>${unit(r.connections)}<small>TCP ${unit(r.tcp)} · UDP ${unit(r.udp)}<br>新增 TCP ${unit(r.new_tcp)}</small>${r.subnet_scan?.destinations ? `<small>同网段 · ${unit(r.subnet_scan.destinations)} IP / ${unit(r.subnet_scan.port)} 端口</small>` : ""}</td><td>${unit(r.src_count)} / ${unit(r.dst_count)}<small>${r.src || r.dst ? "查看已采集地址" : "仅数量或未采集"}</small></td><td>↓ ${bytes(r.rx)}<small>↑ ${bytes(r.tx)}</small></td><td class="control-cell">${controlPanel(n, r)}</td></tr>`).join("")}</tbody></table>`
     : empty("没有匹配的容器");
 }
 function historyTable(result) {
@@ -864,17 +884,24 @@ function agents() {
     ${commandBox("sudo iaudit uninstall-agent", "remove-command")}<small>重新绑定和卸载命令需要 Agent 0.3.0 及以上版本。旧版请先更新。</small></section>` : ""}`;
 }
 
+function matchingEvents() {
+  const q = eventQuery.trim().toLowerCase();
+  return (state.events || []).filter(e => (!severity || e.severity === severity) && (!eventKind || e.kind === eventKind) &&
+    (!eventNode || String(e.node) === eventNode) && (!q || [e.id,e.target,e.host,e.detail,alertKinds[e.kind]].join(" ").toLowerCase().includes(q)) &&
+    (!phase || phase === (e.end_reason === "disabled" ? "disabled" : e.end_reason === "identity_changed" ? "identity_changed" : e.ended ? "closed" : e.ack ? "acked" : "active")));
+}
+function eventRows(rows) {
+  return rows.map(e => `<article class="risk-row"><div class="risk-top">${tag(e.severity,e.severity === "高风险" ? "red" : "warn")}<b>${esc(alertKinds[e.kind] || e.kind)}</b><span class="spacer"></span><small>#${esc(e.id)}</small></div>
+    <div class="risk-target"><strong>${esc(e.host)}</strong><span>${esc(e.target || "宿主机")}</span></div><p>${esc(e.detail)}</p>
+    <div class="risk-foot"><small>首次 ${date(e.first)} · 最近 ${date(e.last)} · 累计 ${unit(e.hits)} 次${e.ended ? (e.end_reason === "disabled" ? " · 停用于 " : e.end_reason === "identity_changed" ? " · 身份变化结束于 " : " · 恢复于 ") + date(e.ended) : ""}</small><div class="risk-actions">${e.target ? btn("网络历史","history",e.id) : ""}${e.ended ? tag(e.end_reason === "disabled" ? "告警已停用" : e.end_reason === "identity_changed" ? "身份变化 · 未证实恢复" : "已恢复","gray") : e.ack ? tag("已确认") : btn("确认事件","ack",e.id)}</div></div></article>`).join("") || empty("没有符合条件的风险事件");
+}
 function events() {
-  const rows = state.events.filter(
-    (e) =>
-      (!severity || e.severity === severity) &&
-      (!eventKind || e.kind === eventKind) &&
-      (!phase || phase === (e.end_reason === "disabled" ? "disabled" : e.ended ? "closed" : e.ack ? "acked" : "active")),
-  );
-  return (
-    title(`待处理 ${state.unacked} 条 · 显示最近 500 条，待处理优先。确认后移除红点，继续监控至恢复。`, btn("告警设置", "policyPage")) +
-    `<section class="card"><div class="toolbar"><select id="severity" aria-label="风险等级">${options({ "": "全部等级", 中风险: "中风险", 高风险: "高风险" }, severity)}</select><select id="event-kind" aria-label="风险事件">${options({"": "全部风险事件", ...alertKinds}, eventKind)}</select><select id="phase" aria-label="处理状态">${options({ "": "全部状态", active: "待处理", acked: "已确认", closed: "已恢复", disabled: "已停用" }, phase)}</select><div class="spacer"></div><small>${rows.length} 条事件</small></div>${rows.map((e) => `<div class="row line">${tag(e.severity, e.severity === "高风险" ? "red" : "warn")}<div><b>${esc(alertKinds[e.kind] || e.kind)}</b><p>${esc(e.detail)}</p><small>#${e.id} · ${esc(e.host)} · ${esc(e.target || "宿主机")}</small><small>${date(e.first)} · 累计 ${e.hits} 次${e.ended ? (e.end_reason === "disabled" ? " · 停用于 " : " · 恢复于 ") + date(e.ended) : ""}</small></div><div class="spacer"></div>${e.target ? btn("网络历史", "history", e.id) : ""}${e.ended ? tag(e.end_reason === "disabled" ? "告警已停用" : "已恢复", "gray") : e.ack ? tag("已确认") : btn("确认事件", "ack", e.id)}</div>`).join("") || empty("没有符合条件的风险事件")}</section>`
-  );
+  const rows = matchingEvents(), nodes = {"":"全部节点"};
+  for (const e of state.events || []) if (e.node != null) nodes[e.node] = e.host;
+  for (const n of state.nodes || []) nodes[n.id] = n.name;
+  return title(`待处理 ${state.unacked} 条 · 显示最近 500 条，待处理优先。确认后移除红点，继续监控至恢复。`, btn("告警设置", "policyPage")) +
+    `<section class="card"><div class="instance-kpis"><div><small>全部未恢复</small><strong>${unit(state.active)}</strong></div><div><small>待处理</small><strong>${unit(state.unacked)}</strong></div><div><small>当前筛选</small><strong id="event-count">${rows.length}</strong></div></div>
+    <div class="toolbar risk-filters"><input id="event-search" aria-label="搜索事件" placeholder="搜索编号、实例或证据" value="${esc(eventQuery)}"><select id="event-node" aria-label="节点">${options(nodes,eventNode)}</select><select id="severity" aria-label="风险等级">${options({ "": "全部等级", 中风险: "中风险", 高风险: "高风险" }, severity)}</select><select id="event-kind" aria-label="风险事件">${options({"": "全部风险事件", ...alertKinds}, eventKind)}</select><select id="phase" aria-label="处理状态">${options({ "": "全部状态", active: "待处理", acked: "已确认", closed: "已恢复", identity_changed: "实例身份变化", disabled: "已停用" }, phase)}</select></div><div id="event-list">${eventRows(rows)}</div></section>`;
 }
 function inspectionReason(n, r, dashboard = state) {
   if (dashboard.demo) return "演示模式不执行进程取证。";
@@ -899,16 +926,24 @@ function review(i) {
     return;
   }
   const pre = i === "" ? Math.max(0, list.findIndex(t => !t.reason)) : list.findIndex(t => t.id === node().id && t.target === target(node().instances[i]));
+  const presets = Array.isArray(state.audit_presets) && state.audit_presets.length ? state.audit_presets : [{id:"comprehensive",label:"综合审计",description:"全面复核常见风险。"}];
   show(head("新建审计") + `<form id="review"><label>审计对象<select name="index">${options(list.map(x => x.label), String(Math.max(0, pre)))}</select></label>
     <label>分析范围<select name="level">${options(levels, "process")}</select></label>
+    <label>审计重点 / 提示词<select name="preset">${options(Object.fromEntries(presets.map(p => [p.id,p.label])), "comprehensive")}</select></label>
+    <div class="audit-focus"><b id="preset-title"></b><small id="preset-description"></small><details><summary>查看本次预设提示词</summary><p id="preset-prompt"></p></details></div>
     <div id="review-capability" class="note" role="status"></div><p id="review-privacy"></p><small>报告及规则信号仅作参考，不等于违规，不自动处置。可能产生 API 费用。</small>
     <div class="inspection-progress" role="status" aria-live="polite" hidden></div>
     ${state.services.ai ? '<button class="primary" type="submit">采集并生成报告</button>' : '<div class="note">请先在「系统设置 → OpenAI 兼容审计」启用并配置模型。</div>'}</form>`);
   const f = $("#review");
   f.auditTargets = list;
+  f.auditPresets = presets;
   const update = () => {
     const t = list[+f.elements.index.value], process = f.elements.level.value === "process";
     const reason = !dashboardReady ? "主控状态未更新，请刷新后重试。" : t.reason;
+    const preset = presets.find(p => p.id === f.elements.preset.value) || presets[0];
+    f.querySelector("#preset-title").textContent = preset.label;
+    f.querySelector("#preset-description").textContent = preset.description;
+    f.querySelector("#preset-prompt").textContent = preset.prompt || preset.description;
     const info = f.querySelector("#review-capability"), b = f.querySelector('button[type="submit"]');
     info.innerHTML = process ? reason ? `${esc(reason)}<br>请在被控本机执行 <code>sudo iaudit update</code> 更新 Agent，再按需执行 <code>sudo iaudit inspection-enable</code> 授权并等待上报。也可手动选择指标快照；不会自动降级。` : "支持进程取证 · 将先采集一次新快照，成功后才提交 AI 审计。" : "指标审计复用现有采样，不发起进程取证。";
     info.classList.toggle("inspection-unavailable", process && !!reason);
@@ -942,6 +977,7 @@ async function submitReview(f) {
   error.hidden = true;
   try {
     const payload = { id: t.id, target: t.target, level };
+    if (state.audit_presets?.length) payload.preset = f.elements.preset.value;
     if (level === "process") {
       if (t.reason || !dashboardReady) throw Error(t.reason || "主控状态未更新");
       paint("正在核对实例身份与取证授权", "关闭窗口将停止浏览器等待流程，不会撤销已下发的采集请求。", "waiting");
@@ -1085,22 +1121,24 @@ function paintEvidence(panel, e) {
     ${evidenceMetrics({ "采集时间": e.sampled ? date(e.sampled) : null, "耗时 (ms)": e.duration_ms, "进程总数": e.process_count, "已扫描": e.scanned, "已保存进程": Array.isArray(e.processes) ? processes.length : null, "证据版本": e.version })}
     <div class="evidence-limits"><b>覆盖范围与局限</b>${evidenceDetail({ "是否截断": e.truncated, "采集限制": explainEvidenceCodes(e.limitations), "未归属连接": e.unattributed, "网络覆盖": e.network_coverage === "partial" ? "部分覆盖 (partial)" : e.network_coverage === "complete" ? "完整覆盖 (complete)" : e.network_coverage })}<small>— 表示缺失或未上报，不等于 0。${e.truncated === true ? "采集结果已截断；未列出的进程和连接不可推断。" : "采集仅反映当时可观测范围。"}</small></div>
     <div class="evidence-signals"><h3>规则信号 <span class="badge gray">${signals.length} / ${ev(e.signals_total)}</span></h3>${e.signals_truncated ? '<p class="note">规则信号已截断，仅展示保存的部分。</p>' : ""}${signalList || `<p>${Array.isArray(e.signals) ? "未保存规则信号，不代表不存在风险。" : "此证据未提供规则信号。"}</p>`}</div>
-    <section class="evidence-processes"><h3>进程明细</h3><p>TCP 为套接字数，回环两端可能各计一次；方向目标数不可用时不以混合对端数替代。AI 成功仅表示模型返回了报告，结论仍须核对证据。表格可横向滚动。</p>
+    <section class="evidence-processes"><h3>进程明细</h3><p>TCP 为套接字数，回环两端可能各计一次；方向目标数不可用时不以混合对端数替代。CPU 为进程生命周期均值；SYN 重传不是失败登录次数，TCP/25 连接不证明垃圾邮件。AI 成功仅表示模型返回了报告，结论仍须核对证据。表格可横向滚动。</p>
       <div class="evidence-tools"><label>筛选进程<input type="search" data-process-filter placeholder="PID / 名称 / 端口 / 标记"></label><label>排序<select data-process-sort>${options({pid:"PID ↑",tcp_out:"TCP 出站 ↓",tcp_syn:"SYN ↓",peers:"对端数 ↓",public_peers:"公网对端数 ↓",listen:"监听端口数 ↓",comm:"名称 ↑"}, "pid")}</select></label></div><small data-process-count></small>
       <div class="scroll evidence-table" tabindex="0" aria-label="进程取证表，可横向滚动"><table><thead><tr>${["PID / PPID", "名称 / 可执行文件", "标记", "TCP 入 / 出 / SYN", "UDP", "对端 / 公网对端", "远端端口 / 样本", "监听端口 (协议 · 端口 · 范围)"].map(x => `<th>${x}</th>`).join("")}</tr></thead><tbody></tbody></table></div></section>`;
   const filter = panel.querySelector("[data-process-filter]"), sort = panel.querySelector("[data-process-sort]"), tbody = panel.querySelector("tbody");
+  const resources = p => p.process_resources ? `<small>CPU 生命周期均值：${p.process_resources.cpu_avg_millicores == null ? "—" : unit(p.process_resources.cpu_avg_millicores / 10, "%")} · RSS ${p.process_resources.rss_kib == null ? "—" : bytes(p.process_resources.rss_kib * 1024)}</small><small>进程年龄：${ev(p.process_resources.age_s)} 秒</small>` : "<small>进程资源：—</small>";
+  const activity = p => p.tcp_activity ? `<small>公网 IP 入/出/SYN：${ev(p.tcp_activity.in_public_peers)} / ${ev(p.tcp_activity.out_public_peers)} / ${ev(p.tcp_activity.syn_public_peers)}</small><small>回环套接字 入/出：${ev(p.tcp_activity.in_loopback_sockets)} / ${ev(p.tcp_activity.out_loopback_sockets)}</small><small>SYN 重传套接字：${ev(p.tcp_activity.syn_retransmit_sockets)}</small><small>公网 TCP/25 出向 / SYN（套接字 · IP）：${ev(p.tcp_activity.smtp25_out_public_sockets)} · ${ev(p.tcp_activity.smtp25_out_public_peers)} / ${ev(p.tcp_activity.smtp25_syn_public_sockets)} · ${ev(p.tcp_activity.smtp25_syn_public_peers)}</small>` : "<small>方向细分：—</small>";
   const scanClues = p => Array.isArray(p.tcp_syn_ipv4_24_port_clues) ? p.tcp_syn_ipv4_24_port_clues.map(x => x && typeof x === "object" ? `TCP/${evidenceValue(x.port)} · ${evidenceValue(x.destinations)} IP · ${evidenceValue(x.syn_sockets)} SYN` : "—") : null;
   const listens = p => Array.isArray(p.listen) ? p.listen.map(l => l && typeof l === "object" ? `${evidenceValue(l.proto)} ${evidenceValue(l.port)} · ${evidenceValue(l.scope)}` : evidenceValue(l)) : p.listen;
   const render = () => {
     const q = filter.value.toLowerCase().trim(), key = sort.value;
-    const rows = processes.filter(p => !q || [p.pid,p.ppid,p.comm,p.exe,p.flags,p.remote_ports,p.remote_ports_sample,scanClues(p),listens(p)].some(v => evidenceValue(v).toLowerCase().includes(q))).sort((a,b) => {
+    const rows = processes.filter(p => !q || [p.pid,p.ppid,p.comm,p.exe,p.flags,p.remote_ports,p.remote_ports_sample,scanClues(p),listens(p),p.tcp_activity ? "公网 SMTP TCP/25 SYN 重传 回环" : "",p.process_resources ? "CPU RSS 进程资源" : ""].some(v => evidenceValue(v).toLowerCase().includes(q))).sort((a,b) => {
       if (key === "comm") return String(a.comm || "").localeCompare(String(b.comm || ""));
       const num = p => key === "listen" ? (Array.isArray(p.listen) ? p.listen.length : -1) : typeof p[key] === "number" ? p[key] : -1;
       if (key === "pid") return (num(a) < 0 ? Infinity : num(a)) - (num(b) < 0 ? Infinity : num(b));
       return num(b) - num(a);
     });
     panel.querySelector("[data-process-count]").textContent = `显示 ${rows.length} / ${processes.length} 条已保存记录`;
-    tbody.innerHTML = rows.map(p => `<tr><td><b>${ev(p.pid)}</b><small>PPID ${ev(p.ppid)}</small></td><td><b>${ev(p.comm)}</b><small>${ev(p.exe)}</small></td><td>${ev(p.flags)}</td><td>${ev(p.tcp_in)} / ${ev(p.tcp_out)} / ${ev(p.tcp_syn)}<small>出向目标 IP / 端口：${ev(p.tcp_out_peers)} / ${ev(p.tcp_out_remote_ports)}</small><small>SYN 目标 IP / 端口：${ev(p.tcp_syn_peers)} / ${ev(p.tcp_syn_remote_ports)}</small><small>匿名 /24 定向：${scanClues(p)?.length ? ev(scanClues(p)) : scanClues(p) ? "未命中" : "—"}</small></td><td>${ev(p.udp)}</td><td>${ev(p.peers)} / ${ev(p.public_peers)}</td><td>${ev(p.remote_ports)}<small>${ev(p.remote_ports_sample)}</small></td><td>${ev(listens(p))}</td></tr>`).join("") || '<tr><td colspan="8">无可显示的进程记录。</td></tr>';
+    tbody.innerHTML = rows.map(p => `<tr><td><b>${ev(p.pid)}</b><small>PPID ${ev(p.ppid)}</small></td><td><b>${ev(p.comm)}</b><small>${ev(p.exe)}</small>${resources(p)}</td><td>${ev(p.flags)}</td><td>${ev(p.tcp_in)} / ${ev(p.tcp_out)} / ${ev(p.tcp_syn)}<small>出向目标 IP / 端口：${ev(p.tcp_out_peers)} / ${ev(p.tcp_out_remote_ports)}</small><small>SYN 目标 IP / 端口：${ev(p.tcp_syn_peers)} / ${ev(p.tcp_syn_remote_ports)}</small><small>匿名 /24 定向：${scanClues(p)?.length ? ev(scanClues(p)) : scanClues(p) ? "未命中" : "—"}</small>${activity(p)}</td><td>${ev(p.udp)}</td><td>${ev(p.peers)} / ${ev(p.public_peers)}</td><td>${ev(p.remote_ports)}<small>${ev(p.remote_ports_sample)}</small></td><td>${ev(listens(p))}</td></tr>`).join("") || '<tr><td colspan="8">无可显示的进程记录。</td></tr>';
   };
   filter.oninput = render;
   sort.onchange = render;
@@ -1292,6 +1330,7 @@ async function editIntegration(id) {
   }).join("");
   show(`<h2>${info.title}</h2><p>${info.guide}</p>
     <form id="integration" data-service="${id}" autocomplete="off">${inputs}
+    ${id === "tg" ? `<label>通知话术<select name="TG_TONE">${options({cat:"猫娘女仆 · 克制提醒",plain:"标准运维通知"},saved.TG_TONE || "cat")}</select><small>不会改变风险等级、证据、告警阈值或处置结果；更改话术不清空待发送通知。</small></label>` : ""}
     ${saved.has_secret ? "<small>更改服务地址或账户时，须重新输入密钥或密码。</small>" : ""}
     <small>${info.note}</small><div class="note" role="status" ${state.demo ? "" : "hidden"}>演示模式仅预览，请勿输入真实凭据。</div>
     <div class="integration-actions">
@@ -1418,7 +1457,7 @@ function settings() {
       )}</div><div class="row line"><p>套餐占用取可识别的 CPU、单网卡上下行配额占用中的最大值。</p><div class="spacer"></div><button class="primary">保存设置</button></div></form></section>
   <section class="card ai-card"><div class="ai-card-header row"><h2>OpenAI 兼容审计</h2><div class="spacer"></div><span class="ai-card-status badge gray">读取中</span>${icon("audit", 21)}</div><div id="ai-config"></div></section>
   <section class="card">${head("外部服务")}<div class="list">${Object.entries(integrations).map(([id, info]) =>
-    `<div class="line row service-row"><div><b>${info.title}</b><small>${info.summary}</small></div><div class="spacer"></div>${tag(state.services[id] ? "已配置" : "未配置", state.services[id] ? "" : "gray")}${btn(state.services[id] ? "编辑" : "配置", "integration", id)}</div>`
+    `<div class="line row service-row"><div><b>${info.title}</b><small>${info.summary}</small>${id === "tg" ? `<small>待发送 ${unit(state.tg_queue?.pending)} · 累计过期未送达 ${unit(c.tg_expired_count || 0)}${state.tg_queue?.oldest ? " · 最早 " + date(state.tg_queue.oldest) : ""}</small>` : ""}</div><div class="spacer"></div>${tag(state.services[id] ? "已配置" : "未配置", state.services[id] ? "" : "gray")}${btn(state.services[id] ? "编辑" : "配置", "integration", id)}</div>`
   ).join("")}</div></section>
   <section class="card">${head("数据管理")}<div class="row line"><div><b>上传一致性快照</b><small>上次成功：${c.backup_ts ? date(c.backup_ts) : "暂无记录"}</small></div><div class="spacer"></div>${state.services.dav ? btn("立即备份", "backup") : btn("配置 WebDAV", "integration", "dav")}</div><div class="row line"><div><b>恢复数据库</b><small>本地备份与 WebDAV 归档的恢复步骤、换机与回退。</small></div><div class="spacer"></div>${btn("恢复指引", "restoreGuide")}</div>
   <div class="row line"><div><b>历史数据管理</b><small>查看占用与记录数，按节点和时间范围预览后清理。</small></div><div class="spacer"></div>${btn("查看与清理", "purge")}</div></section>
@@ -1495,7 +1534,7 @@ document.addEventListener("click", async (e) => {
         return;
       case "select":
         selected = +id;
-        query = filter = "";
+        query = filter = riskFilter = "";
         go("nodes");
         return;
       case "abusePolicy":
@@ -1679,6 +1718,11 @@ document.addEventListener("input", (e) => {
   if (e.target.id === "search") {
     query = e.target.value;
     $("#instances").innerHTML = instances();
+  } else if (e.target.id === "event-search") {
+    eventQuery = e.target.value;
+    const rows = matchingEvents();
+    $("#event-list").innerHTML = eventRows(rows);
+    $("#event-count").textContent = rows.length;
   }
 });
 document.addEventListener("change", (e) => {
@@ -1694,6 +1738,8 @@ document.addEventListener("change", (e) => {
   if (id === "agent-select") selected = +value;
   else if (id === "event-kind") eventKind = value;
   else if (id === "filter") filter = value;
+  else if (id === "risk-filter") riskFilter = value;
+  else if (id === "event-node") eventNode = value;
   else if (id === "severity") severity = value;
   else if (id === "phase") phase = value;
   else return;

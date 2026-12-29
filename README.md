@@ -2,7 +2,7 @@
 
 独立于开通平台的 Incus 容器审计系统。主控采用 Docker Compose、PostgreSQL、Python API、Caddy 和独立的 Miuix 风格静态前端；每台被控可选择原生轻量 Agent 或 Docker Agent。容器内无需安装软件。
 
-当前版本：**v0.8.0**。新增 ip2region IPv4/IPv6 国内省市及运营商参考、CDN 网段标注和同 IPv4 /24 同目的端口被动风险观察。v0.7.1 修正双栈对端重复计数、采样窗口时间、重复/过期上报与流量汇总；补充按连接方向拆分的进程扫描证据及误报修正。v0.7.0 新增每被控独立自动滥用处置策略、窗口观察、封禁前 Incus 快照、可选 AI 复核和 Telegram 通知；默认关闭自动处置，保留按需进程取证及人工封禁/解封。实网验收范围见 [验收记录](docs/VALIDATION.md)。
+当前版本：**v0.9.0**。新增每次审计可选的七种提示词预设、进程风险证据扩展、风险与覆盖筛选、Telegram 猫娘/标准话术；加固通信与凭据、修正采样边界、实例身份和流量统计。v0.8.0 新增 ip2region IPv4/IPv6 国内省市及运营商参考、CDN 网段标注和同 IPv4 /24 同目的端口被动风险观察。v0.7.1 修正双栈对端重复计数、采样窗口时间、重复/过期上报与流量汇总；补充按连接方向拆分的进程扫描证据及误报修正。v0.7.0 新增每被控独立自动滥用处置策略、窗口观察、封禁前 Incus 快照、可选 AI 复核和 Telegram 通知；默认关闭自动处置，保留按需进程取证及人工封禁/解封。实网验收范围见 [验收记录](docs/VALIDATION.md)，持续加固任务见 [专项清单](docs/HARDENING.md)。
 
 ## 首次安装
 
@@ -187,3 +187,10 @@ python3 -m tools.smoke                   # 有权限读取 Incus 的 Linux 测�
 离线演示和单元测试使用独立临时 SQLite，不是生产数据源；演示不加载真实密钥，不应公网发布。开发连接真实 PostgreSQL 时安装 psycopg 3 及匹配版本的 pg_dump / pg_restore，配置 `PGHOST`、`PGDATABASE`、`PGUSER`、`PGPASSWORD` 和 `ADMIN_PASSWORD`，分别运行 `python3 controller.py`、`python3 tools/preview.py`。额外 PostgreSQL 测试要求专用空库 `ia_test` 和 `ia_restore` 并设置 `PGDATABASE=ia_test`。
 
 [功能清单](docs/PLAN.md) · [接口协议](docs/API.md) · [验收方法](docs/VALIDATION.md)
+
+
+### 审计重点与误判复核（v0.9.0）
+
+每次新建 AI 审计可独立选择并预览七种内置重点：综合、公共代理与隧道、扫描与爆破、攻击与异常外联、进程伪装、资源与流量、误判复核。采集级别与提示词分别设置。报告记录所选重点；无足够证据时应写明无法判断，不能根据模型输出自动封禁。参阅 [误判/漏判独立研究及验证矩阵](docs/FALSE_POSITIVES.md) 与 [跨会话加固计划](docs/HARDENING.md)。
+
+Telegram 配置页可选择「猫娘女仆 · 克制提醒」或「标准运维通知」，并查看待发/过期统计。通知中的风险线索不是违规结论；入站攻击受害者、CDN、备份和正常高并发服务均应有人工复核路径。主控安装/升级会在私有 `compose.env` 生成内部反代认证令牌，外部客户端不需要也不应获取该值。
