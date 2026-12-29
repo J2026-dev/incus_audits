@@ -1,0 +1,466 @@
+"""Offline process inspection protocol and privacy/identity boundaries."""
+import http.client
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from audit import control, inspection as i, storage, store as s
+from audit.database import dump_postgres
+from controller import Controller
+
+
+def evidence(ts=1000):
+    return dict(version=1, sampled=ts, duration_ms=20, process_count=2, scanned=1,
+                truncated=True, limitations=['process_limit'], unattributed=0, network_coverage='partial',
+                processes=[dict(pid=11, ppid=1, comm='proxy', exe='proxy', flags=['proxy_tool'],
+                                tcp_in=1, tcp_out=2, tcp_syn=0, udp=None, peers=2, public_peers=1,
+                                remote_ports=1, remote_ports_sample=[443],
+                                listen=[dict(proto='tcp', port=8080, scope='wildcard')])])
+
+
+class Validation(unittest.TestCase):
+    def test_exact_schema_and_private_fields(self):
+        valid = evidence()
+        self.assertEqual(json.loads(i.encode_evidence(valid)), valid)
+        for change in (dict(version=True), dict(version=2), dict(sampled=1.5), dict(duration_ms=-1),
+                       dict(scanned=0), dict(truncated=1), dict(limitations=['arbitrary']),
+                       dict(network_coverage='unknown'), dict(processes=[{}] * 1025), dict(argv=['secret']),
+                       dict(path='/etc/passwd'), dict(signals=[]), dict(unattributed=None)):
+            with self.subTest(change=list(change)), self.assertRaises(ValueError):
+                i.encode_evidence(dict(valid, **change))
+        for change in (dict(pid=True), dict(pid=0), dict(ppid=-1), dict(comm='a' * 65),
+                       dict(comm='10.0.0.1'), dict(comm='peer-10.0.0.1-a'), dict(comm='x y'),
+                       dict(comm='../x'), dict(exe='/usr/bin/proxy'), dict(exe='C:\\secret'),
+                       dict(exe='fe80::1'), dict(exe='x\n'), dict(flags=['arg']), dict(flags=['proxy_tool'] * 2),
+                       dict(public_peers=-1), dict(tcp_in=True), dict(remote_ports_sample=[0]),
+                       dict(remote_ports_sample=[65536]), dict(remote_ports_sample=[1] * 129),
+                       dict(listen=[dict(proto='icmp', port=7, scope='public')]),
+                       dict(listen=[dict(proto='tcp', port=7, scope='internet')]),
+                       dict(listen=[dict(proto='tcp', port=7, scope='public', ip='8.8.8.8')]),
+                       dict(cmdline='secret'), dict(argv=['secret']), dict(path='/private/file')):
+            with self.subTest(change=list(change)), self.assertRaises(ValueError):
+                i.encode_evidence(dict(valid, processes=[dict(valid['processes'][0], **change)]))
+        with self.assertRaises(ValueError):
+            i.encode_evidence(dict(valid, processes=valid['processes'] * 2, scanned=2))
+        redacted = dict(valid['processes'][0], comm='[redacted]', exe=None)
+        self.assertEqual(json.loads(i.encode_evidence(dict(valid, processes=[redacted])))['processes'][0], redacted)
+
+    def test_incomplete_counts_and_network_coverage(self):
+        partial = evidence()
+        for change in (dict(limitations=[], truncated=False), dict(limitations=['exe_unreadable'], truncated=False),
+                       dict(network_coverage='complete'), dict(scanned=i.MAX_PROCESSES + 1),
+                       dict(scanned=2, limitations=[], truncated=False)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                i.encode_evidence(dict(partial, **change))
+        complete = dict(partial, process_count=1, network_coverage='complete', limitations=[], truncated=False)
+        with self.assertRaises(ValueError):
+            i.encode_evidence(complete)  # UDP is unknown.
+        complete['processes'] = [dict(partial['processes'][0], udp=0)]
+        self.assertEqual(json.loads(i.encode_evidence(complete)), complete)
+        for change in (dict(unattributed=1), dict(limitations=['fd_unreadable'])):
+            with self.assertRaises(ValueError):
+                i.encode_evidence(dict(complete, **change))
+
+    def test_encoded_size_limit(self):
+        valid = evidence()
+        p = dict(valid['processes'][0], listen=[dict(proto='tcp', scope='public', port=n) for n in range(1, 129)])
+        valid.update(processes=[dict(p, pid=n) for n in range(1, 1025)], process_count=1024, scanned=1024)
+        with self.assertRaisesRegex(ValueError, '大小限制'):
+            i.encode_evidence(valid)
+
+
+class Protocol(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / 'test.db'
+        self.ts = 10000000
+        clock = patch('audit.store.now', side_effect=lambda: self.ts)
+        clock.start()
+        self.addCleanup(clock.stop)
+        s.init(self.path)
+        with s.connect(self.path, True) as db:
+            self.token = s.enroll(db, s.issue(db, 'node'))
+            self.other = s.enroll(db, s.issue(db, 'other'))
+        self.uid = str(uuid4())
+        self.instance = dict(project='p', name='ct', status='Running', uuid=self.uid,
+                             inspect_capable=True, ban_capable=True, ban=False)
+        self.request = dict(id=1, target='p/ct', uuid=self.uid)
+
+    def report(self, *instances, token=None, response=True):
+        with s.connect(self.path, True) as db:
+            return s.report(db, token or self.token, dict(instances=list(instances), sampled=self.ts,
+                            version='test', arch='test'), response=response)
+
+    def enqueue(self, **changes):
+        with s.connect(self.path, True) as db:
+            return i.enqueue(db, dict(self.request, **changes))
+
+    def status(self, ident):
+        with s.connect(self.path) as db:
+            return i.status(db, dict(id=ident))
+
+    def result(self, ident, *, token=None, **payload):
+        with s.connect(self.path, True) as db:
+            return i.result(db, token or self.token, dict(id=ident, **payload))
+
+    def load(self, ident, node=1, target='p/ct'):
+        with s.connect(self.path) as db:
+            return i.for_analysis(db, node, target, ident)
+
+    def jobs(self):
+        with s.connect(self.path) as db:
+            return s.records(db, 'SELECT * FROM inspection_jobs ORDER BY created,id')
+
+    def complete(self):
+        self.report(self.instance)
+        task = self.enqueue()
+        self.report(self.instance)
+        self.assertEqual(self.result(task['id'], ok=True, evidence=evidence(self.ts)), {'ok': True})
+        return task['id']
+
+    def test_eligibility_and_old_agents(self):
+        with self.assertRaises(ValueError):
+            self.enqueue()
+        old = dict(project='p', name='ct', status='Running')
+        for instance in (old, dict(old, inspect_capable=True), dict(self.instance, uuid='invalid'),
+                         dict(self.instance, status='Stopped'), dict(self.instance, inspect_capable=False),
+                         dict(old, uuid=self.uid)):
+            self.assertEqual(self.report(instance), {'interval': 15})
+            with self.assertRaises(ValueError):
+                self.enqueue()
+        with self.assertRaises(ValueError):
+            self.report(dict(self.instance, inspect_capable=1))
+        self.report(self.instance, dict(self.instance, name='duplicate'))
+        with self.assertRaises(ValueError):
+            self.enqueue()
+        self.report(self.instance)
+        for change in (dict(id=True), dict(id=2), dict(uuid=str(uuid4())), dict(uuid='not-uuid'),
+                       dict(uuid='00000000-0000-0000-0000-000000000000'), dict(target='p/CT'), dict(extra=1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.enqueue(**change)
+        self.ts += 61
+        with self.assertRaises(ValueError):
+            self.enqueue()
+        self.assertEqual(self.jobs(), [])
+
+    def test_lifecycle_dedup_and_current_identity(self):
+        second = dict(self.instance, name='other', uuid=str(uuid4()))
+        self.report(self.instance, second)
+        task = self.enqueue()
+        self.assertEqual(task, self.enqueue())
+        with self.assertRaises(ValueError):
+            self.enqueue(target='p/other', uuid=second['uuid'])
+        with self.assertRaises(ValueError):
+            self.result(task['id'], ok=True, evidence=evidence())
+        with self.assertRaises(ValueError):
+            self.load(task['id'])
+        self.assertEqual(self.report(self.instance, token=self.other), {'interval': 15})
+        self.assertEqual(self.report(self.instance, second, response=False), 15)
+        self.assertEqual(self.status(task['id'])['status'], 'pending')
+        job = dict(id=task['id'], project='p', name='ct', uuid=self.uid, expires=task['expires'])
+        for _ in range(i.MAX_DELIVERIES):
+            self.assertEqual(self.report(self.instance, second)['inspection'], job)
+        self.assertEqual(self.report(self.instance, second), {'interval': 15})
+        self.assertEqual(self.jobs()[0]['attempts'], i.MAX_DELIVERIES)
+        self.assertEqual(self.status(task['id'])['status'], 'sent')
+        for token in ('bad', self.other):
+            with self.assertRaises(s.Denied):
+                self.result(task['id'], token=token, ok=True, evidence=evidence())
+        for payload in (dict(ok=True, evidence=evidence(), error='failed'), dict(ok=False, error='/private/file'),
+                        dict(ok=True, evidence=dict(evidence(), ip='10.0.0.1')), dict(ok=1, evidence=evidence())):
+            with self.assertRaises(ValueError):
+                self.result(task['id'], **payload)
+        valid = evidence(self.ts)
+        self.assertEqual(self.result(task['id'], ok=True, evidence=valid), {'ok': True})
+        self.assertEqual(self.result(task['id'], ok=True, evidence=valid), {'ok': True})
+        with self.assertRaises(ValueError):
+            self.result(task['id'], ok=True, evidence=dict(valid, duration_ms=21))
+        self.assertEqual(self.status(task['id']), dict(id=task['id'], status='succeeded', error=None,
+                                                    expires=self.ts + i.RETENTION))
+        self.assertEqual(self.load(task['id']), valid)
+        self.assertEqual(self.load(task['id']), valid)
+        for node, target in ((2, 'p/ct'), (1, 'p/other')):
+            with self.assertRaises(ValueError):
+                self.load(task['id'], node, target)
+        self.ts += 61
+        with self.assertRaises(ValueError):
+            self.load(task['id'])
+        # Observed identity loss irreversibly invalidates evidence even if the old UUID reappears.
+        self.report(dict(self.instance, uuid=str(uuid4())))
+        self.report(self.instance)
+        self.assertEqual(self.status(task['id'])['status'], 'failed')
+        self.assertIsNone(self.jobs()[0]['evidence'])
+        with self.assertRaises(ValueError):
+            self.load(task['id'])
+
+    def test_capture_time_and_clock_skew(self):
+        self.report(self.instance)
+        task = self.enqueue()
+        self.ts += 15
+        self.report(self.instance)
+        delivered = self.ts
+        self.ts += 5
+        for invalid in (evidence(delivered - i.CLOCK_SKEW - 1), evidence(self.ts + i.CLOCK_SKEW + 1),
+                        dict(evidence(delivered), duration_ms=1000000)):
+            with self.assertRaisesRegex(ValueError, '采样时间'):
+                self.result(task['id'], ok=True, evidence=invalid)
+        self.assertEqual(self.status(task['id'])['status'], 'sent')
+        valid = evidence(delivered - i.CLOCK_SKEW)
+        self.assertEqual(self.result(task['id'], ok=True, evidence=valid), {'ok': True})
+        self.assertEqual(self.load(task['id']), valid)
+        task = self.enqueue()
+        self.report(self.instance)
+        self.assertEqual(self.result(task['id'], ok=True, evidence=evidence(self.ts + i.CLOCK_SKEW)), {'ok': True})
+
+    def test_control_priority_and_cancelled_job(self):
+        self.report(self.instance)
+        job = self.enqueue()
+        with s.connect(self.path, True) as db:
+            cmd = control.enqueue(db, dict(self.request, action='ban', confirm='p/ct'))
+        response = self.report(self.instance)
+        self.assertEqual(response['command']['id'], cmd['id'])
+        self.assertNotIn('inspection', response)
+        self.assertEqual(self.jobs()[0]['attempts'], 0)
+        with s.connect(self.path, True) as db:
+            control.result(db, self.token, dict(id=cmd['id'], ok=False, error='failed'))
+        self.assertEqual(self.report(self.instance)['inspection']['id'], job['id'])
+        self.assertEqual(self.report(dict(self.instance, status='Stopped')), {'interval': 15})
+        self.assertEqual(self.status(job['id'])['error'], 'not_running')
+        self.report(self.instance)
+        with self.assertRaises(ValueError):
+            self.result(job['id'], ok=True, evidence=evidence())
+        retry = self.enqueue()
+        self.report(self.instance)
+        self.assertEqual(self.result(retry['id'], ok=False, error='proc_unreadable'), {'ok': True})
+        self.assertEqual(self.result(retry['id'], ok=False, error='proc_unreadable'), {'ok': True})
+        self.assertEqual(self.status(retry['id'])['status'], 'failed')
+        for code in ('invalid_task', 'invalid_inspection'):
+            bad = self.enqueue()
+            self.report(self.instance)
+            self.assertEqual(self.result(bad['id'], ok=False, error=code), {'ok': True})
+            self.assertEqual(self.status(bad['id'])['error'], code)
+        with self.assertRaises(ValueError):
+            self.load(retry['id'])
+
+    def test_expiry_cleanup_and_report_retention(self):
+        ident = self.complete()
+        self.ts += i.RETENTION
+        self.report(self.instance)
+        with self.assertRaises(ValueError):
+            self.load(ident)
+        self.assertEqual(self.jobs(), [])
+        task = self.enqueue()
+        self.report(self.instance)
+        self.ts = task['expires']
+        self.assertEqual(self.status(task['id'])['status'], 'expired')
+        self.report(self.instance)
+        with self.assertRaises(ValueError):
+            self.result(task['id'], ok=True, evidence=evidence())
+        self.assertNotEqual(self.enqueue()['id'], task['id'])
+        self.ts += i.RETENTION
+        with s.connect(self.path, True) as db:
+            s.maintain(db)
+            self.assertFalse(db.execute('SELECT 1 FROM inspection_jobs WHERE id=?', (task['id'],)).fetchone())
+            db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence) VALUES(?,?,?,?,?,?,?)',
+                       (self.ts - 31 * 86400, 'node', 'p/ct', 'process', 'old', 1, '{}'))
+            s.maintain(db)
+            self.assertFalse(db.execute('SELECT 1 FROM reports').fetchone())
+
+    def test_rebind_revoke_and_purge(self):
+        first = self.complete()
+        self.report(self.instance, token=self.other)
+        second = self.enqueue(id=2)
+        with s.connect(self.path, True) as db:
+            db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence) VALUES(?,?,?,?,?,?,?)',
+                       (self.ts, 'node', 'p/ct', 'process', 'body', 1, json.dumps(evidence())))
+            scope = dict(node=1, start=self.ts - 1, end=self.ts + 1)
+            info = storage.preview(db, scope)
+            storage.purge(db, dict(scope, counts=info['counts'], confirm='清除历史'))
+            self.assertFalse(db.execute('SELECT 1 FROM reports').fetchone())
+        self.assertEqual([r['id'] for r in self.jobs()], [second['id']])
+        with self.assertRaises(ValueError):
+            self.load(first)
+        first = self.complete()
+        with s.connect(self.path, True) as db:
+            code = s.rebind(db, dict(id=1, confirm='node'))
+        self.assertEqual([r['node'] for r in self.jobs()], [2])
+        with self.assertRaises(s.Denied):
+            self.result(first, ok=True, evidence=evidence())
+        between = self.enqueue()
+        with s.connect(self.path, True) as db:
+            self.token = s.enroll(db, code)
+        with self.assertRaises(s.Denied):
+            self.result(between['id'], ok=True, evidence=evidence())
+        self.complete()
+        with s.connect(self.path, True) as db:
+            s.update_node(db, dict(id=1, confirm='node'))
+        self.assertEqual([r['node'] for r in self.jobs()], [2])
+
+    def test_report_evidence_and_dashboard(self):
+        ident = self.complete()
+        captured = dict(self.load(ident), signals=[dict(code='proxy_tool')])
+        with s.connect(self.path, True) as db:
+            db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence) VALUES(?,?,?,?,?,?,?)',
+                       (self.ts, 'node', 'p/ct', 'process', 'body', 1, json.dumps(captured)))
+            db.execute('INSERT INTO reports(ts,host,target,level,body,node) VALUES(?,?,?,?,?,?)',
+                       (self.ts, 'node', 'p/ct', 'basic', 'body', 1))
+        with s.connect(self.path) as db:
+            reports = s.dashboard(db)['reports']
+            self.assertEqual([r['has_evidence'] for r in reports], [0, 1])
+            self.assertFalse(any('evidence' in r for r in reports))
+            self.assertEqual(i.report_evidence(db, dict(id=1)), {'evidence': captured})
+            self.assertEqual(i.report_evidence(db, dict(id=2)), {'evidence': None})
+            with self.assertRaises(ValueError):
+                i.report_evidence(db, dict(id=3))
+
+
+class MigrationAndArchive(unittest.TestCase):
+    def test_upgrade_old_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'old.db'
+            with s.connect(path, True) as db:
+                db.execute('CREATE TABLE reports(id INTEGER PRIMARY KEY,ts INTEGER,host TEXT,target TEXT,level TEXT,body TEXT)')
+                db.execute("INSERT INTO reports VALUES(1,1,'n','p/ct','basic','old')")
+            s.init(path)
+            s.init(path)
+            with s.connect(path) as db:
+                self.assertEqual(i.report_evidence(db, dict(id=1)), {'evidence': None})
+                self.assertEqual(s.dashboard(db)['reports'][0]['has_evidence'], 0)
+                self.assertTrue(db.execute('SELECT * FROM inspection_jobs').description)
+
+    def test_postgres_archive_excludes_jobs_not_schema(self):
+        with patch('audit.database.subprocess.run') as run:
+            dump_postgres(Path('test.dump'))
+        args = run.call_args_list[0].args[0]
+        self.assertIn('--exclude-table-data=public.inspection_jobs', args)
+        self.assertNotIn('--exclude-table=public.inspection_jobs', args)
+
+
+class API(unittest.TestCase):
+    def test_demo_does_not_dispatch_or_analyze(self):
+        env = dict(AI_API_KEY='test-secret', AI_BASE_URL='https://example.invalid/v1', AI_MODEL='test')
+        with tempfile.TemporaryDirectory() as tmp, Controller(Path(tmp) / 'demo.db', 'test', 0, env, demo=True) as api:
+            self.assertFalse(api.services.enabled['ai'])
+            serve = threading.Thread(target=api.serve_forever, daemon=True)
+            serve.start()
+            uid = str(uuid4())
+            with s.connect(api.path, True) as db:
+                token = s.enroll(db, s.issue(db, 'node'))
+            payload = dict(instances=[dict(project='p', name='ct', status='Running', uuid=uid,
+                                           inspect_capable=True)], sampled=s.now(), version='test', arch='test')
+            headers = {'Content-Type': 'application/json', 'X-Audit': '1'}
+
+            def post(route, expected, data, agent=False):
+                conn = http.client.HTTPConnection('127.0.0.1', api.server_port, timeout=5)
+                try:
+                    h = dict(headers, Authorization='Bearer ' + token) if agent else headers
+                    conn.request('POST', '/api/v1/' + route, json.dumps(data), h)
+                    res = conn.getresponse()
+                    result = json.load(res)
+                    self.assertEqual(res.status, expected, result)
+                    if res.getheader('Set-Cookie'):
+                        headers['Cookie'] = res.getheader('Set-Cookie').split(';')[0]
+                    return result
+                finally:
+                    conn.close()
+
+            try:
+                post('login', 200, dict(password='test'))
+                post('report', 200, payload, agent=True)
+                create = dict(id=1, target='p/ct', uuid=uid)
+                post('inspection', 400, create)
+                # Even a job pre-seeded into a demo DB must not be dispatched or accepted.
+                with s.connect(api.path, True) as db:
+                    job = i.enqueue(db, create)
+                self.assertEqual(post('report', 200, payload, agent=True), {'interval': 15})
+                post('inspection/result', 401, dict(id=job['id'], ok=True, evidence=evidence(s.now())), agent=True)
+                with patch.object(api.services, 'analyze') as analyze:
+                    post('audit', 400, dict(id=1, target='p/ct', level='snapshot'))
+                    post('audit', 400, dict(id=1, target='p/ct', level='process', inspection=job['id']))
+                    analyze.assert_not_called()
+            finally:
+                api.shutdown()
+                serve.join(timeout=5)
+
+    def test_agent_admin_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp, Controller(Path(tmp) / 'api.db', 'test', 0, {}) as api:
+            serve = threading.Thread(target=api.serve_forever, daemon=True)
+            serve.start()
+            cookie = None
+
+            def request(route, expected, payload=None, *, admin=False, token=None, audit=True, raw=None, cross=False, declared_size=None):
+                nonlocal cookie
+                headers = {'Content-Type': 'application/json'}
+                if admin and cookie:
+                    headers['Cookie'] = cookie
+                if admin and audit:
+                    headers['X-Audit'] = '1'
+                if token:
+                    headers['Authorization'] = 'Bearer ' + token
+                if cross:
+                    headers['Sec-Fetch-Site'] = 'cross-site'
+                if declared_size is not None:
+                    headers['Content-Length'] = str(declared_size)
+                conn = http.client.HTTPConnection('127.0.0.1', api.server_port, timeout=5)
+                try:
+                    conn.request('GET' if payload is None and raw is None else 'POST', '/api/v1/' + route,
+                                 raw if raw is not None else None if payload is None else json.dumps(payload), headers)
+                    response = conn.getresponse()
+                    body = json.load(response)
+                    self.assertEqual(response.status, expected, body)
+                    if response.getheader('Set-Cookie'):
+                        cookie = response.getheader('Set-Cookie').split(';')[0]
+                    return body
+                finally:
+                    conn.close()
+
+            try:
+                uid = str(uuid4())
+                create = dict(id=1, target='p/ct', uuid=uid)
+                request('inspection', 401, create, admin=True)
+                request('login', 200, {'password': 'test'}, admin=True)
+                tokens = [request('enroll', 200, {}, token=request('pair', 200, {'name': name}, admin=True)['code'])['token']
+                          for name in ('one', 'two')]
+                payload = dict(instances=[dict(project='p', name='ct', status='Running', uuid=uid,
+                                               inspect_capable=True)], sampled=s.now(), version='test', arch='test')
+                request('report', 200, payload, token=tokens[0])
+                request('inspection', 401, create, token=tokens[0])
+                request('inspection', 401, create, admin=True, audit=False)
+                request('inspection', 401, create, admin=True, cross=True)
+                job = request('inspection', 200, create, admin=True)
+                request('inspection/status', 401, dict(id=job['id']), token=tokens[0])
+                request('inspection/status', 401, dict(id=job['id']), admin=True, audit=False)
+                self.assertEqual(request('inspection/status', 200, dict(id=job['id']), admin=True), job)
+                self.assertEqual(request('report', 200, payload, token=tokens[1]), {'interval': 15})
+                self.assertEqual(request('report', 200, payload, token=tokens[0])['inspection'],
+                                 dict(id=job['id'], project='p', name='ct', uuid=uid, expires=job['expires']))
+                ack = dict(id=job['id'], ok=True, evidence=evidence(s.now()))
+                request('inspection/result', 401, ack, admin=True)
+                request('inspection/result', 401, ack, token=tokens[1])
+                request('inspection/result', 400, token=tokens[0], raw='{"id":"x","id":"y"}')
+                # Reject oversized declared lengths before reading/allocating the body.
+                request('inspection/result', 400, token=tokens[0], raw='', declared_size=i.MAX_RESULT_BYTES + 1)
+                request('inspection/result', 200, ack, token=tokens[0])
+                self.assertEqual(request('inspection/status', 200, dict(id=job['id']), admin=True)['status'], 'succeeded')
+                with s.connect(api.path, True) as db:
+                    db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence) VALUES(?,?,?,?,?,?,?)',
+                               (s.now(), 'one', 'p/ct', 'process', 'report', 1, json.dumps(evidence())))
+                request('audit/evidence', 401, dict(id=1), token=tokens[0])
+                request('audit/evidence', 401, dict(id=1), admin=True, audit=False)
+                self.assertEqual(request('audit/evidence', 200, dict(id=1), admin=True), dict(evidence=evidence()))
+                dashboard = request('dashboard', 200, admin=True)
+                self.assertTrue(dashboard['reports'][0]['has_evidence'])
+                self.assertNotIn('evidence', dashboard['reports'][0])
+                self.assertNotIn('processes', json.dumps(dashboard['reports']))
+            finally:
+                api.shutdown()
+                serve.join(timeout=5)
+
+
+if __name__ == '__main__':
+    unittest.main()

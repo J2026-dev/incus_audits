@@ -1,0 +1,5 @@
+# Explicit local opt-in only. Base Compose drops all capabilities and retains
+# host PID, read-only mounts, no-new-privileges and all other isolation.
+services:
+  agent:
+    cap_add: [SYS_PTRACE]

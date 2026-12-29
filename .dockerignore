@@ -1,6 +1,7 @@
 **
 !controller.py
 !agent.py
+!agent_inspection.py
 !audit/
 audit/**
 !audit/*.py

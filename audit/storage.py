@@ -46,6 +46,14 @@ def purge(db, data):
     for table, _, where, args in scope(db, data):
         deleted = db.execute(f'DELETE FROM {table} WHERE {where}', args).rowcount
         require(deleted == number(counts[table]), '历史数据已变化，请重新预览后再清理')
+    # Transient evidence is not part of historical preview counts, but must not
+    # survive deletion of the matching node/time range. Include in-flight jobs.
+    where = 'created<? AND (finished IS NULL OR finished>=?)'
+    args = [data['end'], data['start']]
+    if data['node']:
+        where += ' AND node=?'
+        args.append(data['node'])
+    db.execute(f'DELETE FROM inspection_jobs WHERE {where}', args)
     label = f"节点 #{data['node']}" if data['node'] else '全部节点'
     log(db, f"清除历史 · {label} · [{data['start']}, {data['end']}) · {sum(counts.values())} 条")
     return dict(deleted=counts)

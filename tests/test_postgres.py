@@ -18,14 +18,14 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from audit import control, storage, store as s
+from audit import control, inspection, storage, store as s
 from audit.database import dump_postgres
 from audit.services import evidence, telegram_command
 
 
-EPHEMERAL = ('pairing', 'outbox', 'commands')
+EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs')
 TABLES = ('pairing', 'nodes', 'host_snapshot', 'samples', 'hourly', 'events',
-          'reports', 'logs', 'kv', 'outbox', 'commands')
+          'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs')
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy' / 'iaudit'
 
 
@@ -165,6 +165,7 @@ class PostgreSQL(unittest.TestCase):
         with s.connect(None, True) as db:
             self.assertEqual(s.dashboard(db)['nodes'], [], 'requires a fresh database')
             db.execute('ALTER TABLE reports DROP COLUMN node')
+            db.execute('ALTER TABLE reports DROP COLUMN evidence')
             db.execute('ALTER TABLE outbox DROP COLUMN kind')
             db.execute('ALTER TABLE events DROP COLUMN end_reason')
         s.init(None)
@@ -386,8 +387,22 @@ class PostgreSQL(unittest.TestCase):
 
     def test_backup_and_restore_never_replay_commands(self):
         self.seed_control()
+        self.instance['inspect_capable'] = True
         other = dict(self.instance, name='ct2', uuid=str(uuid4()))
         self.report(self.instance, other)
+        inspection_request = dict(id=1, target='p/ct', uuid=self.instance['uuid'])
+        capture = dict(version=1,sampled=self.ts,duration_ms=20,process_count=1,scanned=1,truncated=False,
+                       limitations=[],unattributed=0,network_coverage='complete',processes=[dict(
+                           pid=1,ppid=0,comm='init',exe='init',flags=[],tcp_in=0,tcp_out=0,tcp_syn=0,udp=0,
+                           peers=0,public_peers=0,remote_ports=0,remote_ports_sample=[],listen=[])])
+        with s.connect(None, True) as db:
+            inspected = inspection.enqueue(db, inspection_request)
+        self.assertEqual(self.report(self.instance, other)['inspection']['id'], inspected['id'])
+        with s.connect(None, True) as db:
+            inspection.result(db,self.token,dict(id=inspected['id'],ok=True,evidence=capture))
+            self.assertEqual(inspection.for_analysis(db,1,'p/ct',inspected['id']),capture)
+            db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence) VALUES(?,?,?,?,?,?,?)',
+                       (self.ts,'node','p/ct','process','ok',1,json.dumps(capture)))
         done = self.enqueue()
         self.report(self.instance, other)
         self.ack(done['id'])
@@ -397,6 +412,7 @@ class PostgreSQL(unittest.TestCase):
         with s.connect(None, True) as db:
             s.issue(db, 'pending')
             db.execute('INSERT INTO outbox(ts,body,kind) VALUES(?,?,?)', (self.ts, 'pending alert', 'disk'))
+            pending_inspection = inspection.enqueue(db, inspection_request)
             for table in EPHEMERAL:
                 self.assertGreater(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 0)
         source = self.tasks()
@@ -404,6 +420,7 @@ class PostgreSQL(unittest.TestCase):
         self.assertIsNotNone(source[1]['delivered'])
         self.assertIsNone(source[2]['delivered'])
         old_ids = {done['id'], sent['id'], queued['id']}
+        old_inspections = {inspected['id'],pending_inspection['id']}
 
         with tempfile.TemporaryDirectory() as folder:
             archives = {kind: Path(folder) / (kind + '.dump') for kind in ('api', 'cli', 'full', 'legacy')}
@@ -421,12 +438,13 @@ class PostgreSQL(unittest.TestCase):
             subprocess.run([*raw_dump, '-f', str(archives['full'])], check=True, timeout=60)
             with s.connect(None, True) as db:
                 db.execute('DROP TABLE commands')
+                db.execute('DROP TABLE inspection_jobs')
             subprocess.run([*raw_dump, '-f', str(archives['legacy'])], check=True, timeout=60)
 
             restore_args = disposable_db_args(deploy_args('pg_restore', '--clean'), 'ia_restore')
             cleanup = deploy_args('psql', 'public.commands')
             cleanup_sql = cleanup[cleanup.index('-c') + 1]
-            previous = None
+            previous = previous_inspection = None
             for kind, archive in archives.items():
                 with self.subTest(archive=kind):
                     # The current role owns both disposable databases. This reproduces
@@ -438,19 +456,28 @@ class PostgreSQL(unittest.TestCase):
                             self.assertGreater(db.execute('SELECT count(*) FROM samples').fetchone()[0], 0)
                             self.assertGreater(db.execute('SELECT count(*) FROM logs').fetchone()[0], 0)
                             restored_ids = {r['id'] for r in db.execute('SELECT id FROM commands')}
+                            restored_inspections = {r['id'] for r in db.execute('SELECT id FROM inspection_jobs')}
+                            self.assertEqual(json.loads(db.execute('SELECT evidence FROM reports').fetchone()[0]),capture)
                             if kind in ('api', 'cli'):
                                 for table in EPHEMERAL:
                                     self.assertEqual(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 0)
                             elif kind == 'full':
                                 self.assertEqual(restored_ids, old_ids)
+                                self.assertEqual(restored_inspections,old_inspections)
                             else:
                                 # --clean only drops objects in the dump; a pre-control
                                 # archive leaves destination-only commands intact.
                                 self.assertEqual(restored_ids, {previous})
+                                self.assertEqual(restored_inspections,{previous_inspection})
                         with s.connect(None, True) as db:
                             db.execute(cleanup_sql)
                         s.init(None)  # exactly what a restarted controller does
                         self.assertEqual(self.tasks(), [])
+                        with s.connect(None) as db:
+                            self.assertEqual(db.execute('SELECT count(*) FROM inspection_jobs').fetchone()[0],0)
+                            for job in old_inspections | ({previous_inspection} if previous_inspection else set()):
+                                with self.assertRaises(ValueError):
+                                    inspection.for_analysis(db,1,'p/ct',job)
                         self.assertEqual(self.report(self.instance, other), {'interval': 15})
                         self.assertNotIn('control', self.current())
                         for ident in old_ids | ({previous} if previous else set()):
@@ -461,6 +488,8 @@ class PostgreSQL(unittest.TestCase):
                         new = self.enqueue()
                         previous = new['id']
                         self.assertEqual(self.report(self.instance, other)['command']['id'], previous)
+                        with s.connect(None, True) as db:
+                            previous_inspection=inspection.enqueue(db,inspection_request)['id']
 
 
 if __name__ == '__main__':

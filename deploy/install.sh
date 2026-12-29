@@ -91,7 +91,7 @@ if [[ $src != "$base" ]]; then
         install -m 644 frontend/{index.html,style.css,app.js,api.js} "$base/frontend/"
         install -m 644 deploy/{Caddyfile,init-db.sh} "$base/deploy/"
     else
-        install -m 644 agent.py "$base/"
+        install -m 644 agent.py agent_inspection.py "$base/"
         install -m 644 deploy/incus-audits-agent.service "$base/deploy/"
     fi
 fi
@@ -124,8 +124,13 @@ if [[ $mode != controller ]]; then
         if [[ $allow_control == y || $allow_control == Y ]]; then
             python3 -B agent.py --config "$conf/sampler/agent.json" --enable-control
         fi
+        read -rp '允许主控按需读取本机容器进程及聚合连接取证（不上传原始参数、路径、环境变量或对端 IP）？默认关闭。[y/N] ' allow_inspection
+        if [[ $allow_inspection == y || $allow_inspection == Y ]]; then
+            if [[ $mode == docker ]]; then echo '启用取证将额外授予 Agent SYS_PTRACE；系统限制可能仍导致部分取证不可用。'; fi
+            python3 -B agent.py --config "$conf/sampler/agent.json" --enable-inspection
+        fi
     else
-        echo '保留已配对的主控地址及令牌。已有被控可用 sudo iaudit control-enable 授权手动处置。'
+        echo '保留已配对的主控地址、令牌和本机授权。可用 sudo iaudit control-enable 或 inspection-enable 按需授权。'
     fi
 fi
 printf '%s\n' "$mode" > "$conf/mode"

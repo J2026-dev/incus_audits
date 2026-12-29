@@ -13,13 +13,14 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from . import integrations, store as s
+from . import integrations, inspection, process_analysis, store as s
 from .database import dump_postgres
 
-LEVELS = {'snapshot': 0, 'hour': 3600, 'day': 86400}
+LEVELS = {'process': 0, 'snapshot': 0, 'hour': 3600, 'day': 86400}
 AI_SAFETY_PROMPT = ('仅根据匿名容器指标用中文给出风险等级、证据、局限和不影响业务的排查建议。'
                     'CPU 为单核百分比，容量与流量为字节，rate 为字节/秒，TCP 为已建立连接数，UDP 为套接字数。'
-                    '不得凭资源使用量断定违规。缺失不等于零。短期分析关注突增，全天分析关注持续性与周期。')
+                    '不得凭资源使用量断定违规。缺失不等于零。window_seconds=0 表示最近已采样指标而非零秒观测。'
+                    '短期分析关注突增，全天分析关注持续性与周期；输出易读的中文 Markdown。')
 
 
 def dav_headers(env):
@@ -62,7 +63,7 @@ def evidence(db, node_id, target, level):
     row = next((r for r in json.loads(node['snapshot']) if r['project'] + '/' + r['name'] == target), None)
     s.require(row and row['status'] == 'Running', '仅支持运行中的容器')
     metrics = {k: row[k] for k in s.METRICS if row.get(k) is not None}
-    s.require(metrics, '暂未取得指标')
+    s.require(metrics or level == 'process', '暂未取得指标')
     window = LEVELS[level]
     payload = {'current': metrics, 'window_seconds': window}
     if window:
@@ -212,21 +213,43 @@ class Services:
         s.require(self.ai_lock.acquire(False), '正在生成其他审计报告，请稍后再试')
         try:
             level, target = data['level'], s.text(data['target'], 257)
+            captured = None
             with s.connect(self.path) as db:
                 host, payload = evidence(db, data['id'], target, level)
-            prompt = AI_SAFETY_PROMPT
+                if level == 'process':
+                    s.require(set(data) == {'id', 'target', 'level', 'inspection'}, '进程快照需要本次取证任务')
+                    captured = process_analysis.derived_evidence(inspection.for_analysis(
+                        db, data['id'], target, data['inspection']))
+                    payload['process_snapshot'] = process_analysis.model_evidence(captured)
+            prompt = process_analysis.PROCESS_PROMPT if captured is not None else AI_SAFETY_PROMPT
             if env.get('AI_SYSTEM_PROMPT'):
                 prompt += '\n\n以下为附加审计指令，仅在不与上述安全要求冲突时执行：\n' + env['AI_SYSTEM_PROMPT']
             body = {'model': env['AI_MODEL'], 'messages': [dict(role='system', content=prompt),
-                    dict(role='user', content=json.dumps(payload))]}
-            result = request(env['AI_BASE_URL'].rstrip('/') + '/chat/completions', body,
-                             {'Authorization': 'Bearer ' + env['AI_API_KEY']})
-            content = result['choices'][0]['message']['content']
-            s.require(isinstance(content, str) and content.strip(), '模型未返回文本')
+                    dict(role='user', content=json.dumps(payload, ensure_ascii=False, separators=(',', ':')))]}
+            try:
+                result = request(env['AI_BASE_URL'].rstrip('/') + '/chat/completions', body,
+                                 {'Authorization': 'Bearer ' + env['AI_API_KEY']})
+                content = result['choices'][0]['message']['content']
+                s.require(isinstance(content, str) and content.strip(), '模型未返回文本')
+                # Do not persist a provider echo of the configured credential.
+                content = content.replace(env['AI_API_KEY'], '[密钥已隐藏]')
+                if captured is not None:
+                    captured['ai_status'] = 'succeeded'
+            except Exception:
+                if captured is None:
+                    raise
+                # The observed evidence remains valuable even if external analysis times out,
+                # is rate-limited or returns an unusable response. Never pretend AI succeeded.
+                captured['ai_status'] = 'failed'
+                content = ('## AI 分析未完成\n模型请求失败或未返回文本，未生成 AI 风险判断。'
+                           '\n\n**本次采集到的独立进程与网络证据已保存。** '
+                           '请查看下方证据并检查模型配置或服务额度；需要时重新生成一次进程快照。')
             with s.connect(self.path, True) as db:
-                db.execute('INSERT INTO reports(ts,host,target,level,body,node) VALUES(?,?,?,?,?,?)',
-                           (s.now(), host, target, level, content[:16000], data['id']))
-                s.log(db, f'AI 审计 · {host} · {target} · {level}')
+                db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence) VALUES(?,?,?,?,?,?,?)',
+                           (s.now(), host, target, level, content[:16000], data['id'],
+                            json.dumps(captured, ensure_ascii=False, separators=(',', ':')) if captured is not None else None))
+                s.log(db, f'AI 审计 · {host} · {target} · {level}' +
+                      (' · 已保存证据，AI失败' if captured is not None and captured['ai_status'] == 'failed' else ''))
         finally:
             self.ai_lock.release()
 
@@ -252,8 +275,9 @@ class Services:
                         dest.execute('DELETE FROM pairing')
                         dest.execute('DELETE FROM outbox')
                         # A restored snapshot must never replay queued container operations.
-                        if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='commands'").fetchone():
-                            dest.execute('DELETE FROM commands')
+                        for table in ('commands', 'inspection_jobs'):
+                            if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                                dest.execute('DELETE FROM ' + table)
                         dest.commit()
                         if dest.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                             raise OSError('Snapshot check failed')

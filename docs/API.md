@@ -20,7 +20,10 @@
 | POST `/node` | `{"id":1,"interval":15}` 修改采集周期（5–300），`{"id":1,"name":"new-name"}` 重命名，或 `{"id":1,"confirm":"node-01"}` 撤销 |
 | POST `/ack` | `{"id":7}` 确认未恢复且尚未确认的事件 |
 | POST `/control` | `{"id":1,"target":"default/ct-01","uuid":"12345678-1234-4123-8123-123456789abc","action":"ban","confirm":"default/ct-01"}` → `{id,action,status,error,expires}`；`action` 仅 `ban` / `unban`，异步任务，详见下文。 |
-| POST `/audit` | `{"id":1,"target":"default/ct-01","level":"snapshot"}`，级别为 `snapshot`、`hour` 或 `day`。同步返回，成功后刷新 reports |
+| POST `/audit` | 指标快照/趋势 `{"id":1,"target":"default/ct-01","level":"snapshot"}`（`snapshot`、`hour` 或 `day`）；进程快照须传 `level:"process",inspection:"任务 UUID"`。同步返回，刷新 reports。 |
+| POST `/inspection` | 管理员创建按需进程取证任务：`{"id":1,"target":"default/ct-01","uuid":"实例 UUID"}` → `{id,status,expires,error}`。 |
+| POST `/inspection/status` | `{"id":"取证任务 UUID"}` → 任务摘要；状态 `pending/sent/succeeded/failed/expired`。 |
+| POST `/audit/evidence` | `{"id":1}`（报告 ID） → `{"evidence":{...}}`，指标报告的 evidence 为 null。 |
 | POST `/settings` | 如 `{"tcp":1500,"raw_hours":24}`，只更新传入的整数项。`alert_` 后拼 `cpu,memory_pct,disk,processes,tcp,mbps,quota_pct,offline,src_count,dst_count,rate_limit` 中的类型；值为 `0` 关闭告警、`1` 仅站内、`2` 站内及 Telegram。`alert_memory_pct,alert_src_count,alert_dst_count,alert_rate_limit` 默认 0，其他默认 2。支持的字段与范围以 `audit/store.py` 的 RULES 为准 |
 | POST `/backup` | `{}` → `{"name":"incus-audits-....dump"}`，同步上传 |
 | POST `/storage` | `{"node":1,"start":0,"end":null}` → 只读预览。节点 0 为全部，时间为 `[start,end)`，null 结束时间由服务端填充。返回数据库总字节 `size`、实际 `end`、首尾时间 `first,last` 和 `counts:{samples,hourly,events,reports}`。只选完整小时、结束时间匹配的事件；无编号的旧报告仅参与全部节点清理。 |
@@ -30,10 +33,10 @@
 
 - `ts`、`version`、`demo`：服务器时间、主控版本、是否演示；`services: {ai,dav,tg}` 表示本机服务是否已启用且配置齐全（AI 还要求开关为真），不证明实网可用。
 - `pending[]`：待用配对码的 `name,expires`，不含明文或摘要。
-- `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances,host`。`seen` 为接收时间，`sampled` 为采样时间，未上报可为 null。离线节点保留最后一次快照，不应加入当前实时总速率。实例可含 `uuid,ban,ban_capable`（见被控协议）及最近同节点/目标/UUID 的 `control` 任务摘要。
+- `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances,host`。`seen` 为接收时间，`sampled` 为采样时间，未上报可为 null。离线节点保留最后一次快照，不应加入当前实时总速率。实例可含 `uuid,ban,ban_capable,inspect_capable`（见被控协议）及最近同节点/目标/UUID 的 `control` 任务摘要。
 - `trend[]`：最近 168 个 UTC 小时中有数据的桶 `hour,peak,rx,tx`。缺桶不要补零。`active` 为未恢复事件总数，`unacked` 为全库未恢复且尚未确认的数量（导航红点）。
 - `events[]`：活动优先、最多 500 条，字段 `id,node,host,target,kind,severity,detail,first,last,hits,ack,ended`。`ack`、`ended` 为时间或 null。`end_reason` 为 `disabled` 表示因策略停用而结束，不代表指标恢复。
-- `reports[]`：最近 30 条 `id,ts,node,host,target,level,body`，模型响应不可信，作为纯文本渲染。`logs[]` 为最近 30 条 `{ts,action}`。
+- `reports[]`：最近 30 条 `id,ts,node,host,target,level,body,has_evidence`，模型响应不可信，前端仅安全转义和有限 Markdown 渲染；大证据对象由独立接口按需读取。`logs[]` 为最近 30 条 `{ts,action}`。
 - `settings` 包含阈值与保留期；`backup_ts`、`mute` 等运行状态只读。客户端忽略未知字段。
 
 ## AI 配置（v0.5.0）
@@ -41,7 +44,23 @@
 - `save` 持久化配置并返回 `{"enabled":true}`（实际为当前可用配置状态）；省略 `AI_ENABLED` 时保存默认开启，开启须具备 HTTPS 地址、模型 ID、API Key。关闭可保存未配置完整的草稿。仅保存开关时保留已有非密钥字段；空密钥仅在规范化后的 Base URL 相同（包括路径）时复用，模型变化不必重填。更换地址且开启或测试时须重新提供密钥。无开关的旧完整配置视为启用。
 - `disable` 传 `{"service":"ai","action":"disable","confirm":"ai"}`，设置开关为 false 而保留 AI 地址、模型、密钥、提示词；TG/DAV 则清除对应配置。TG/DAV 密钥留空仅用于未更改其他配置字段的服务。
 - `models` 示例：`{"service":"ai","action":"models","fields":{"AI_BASE_URL":"https://example.com/v1","AI_API_KEY":"..."}}`。服务端使用 Bearer 密钥向 `<Base URL>/models` 发 GET，返回 `{"models":["example"]}`（有效 ID 去重排序、最多 1000 个，无 provider 原始响应）；不要求模型字段。`test` 要求模型 ID、地址、密钥，POST `<Base URL>/chat/completions` 发送固定测试提示并返回 `{message}`。二者均不修改已保存配置，不发送审计指标，也不受已保存 AI 开关限制；仅 HTTPS，无带账户、查询参数或锚点的地址，不跟随重定向。演示模式拒绝配置和外网调用。
-- `AI_SYSTEM_PROMPT` 可空，最多 2000 字符，可含换行/制表符；保存时去首尾空白。正常 `/audit` 中追加在内置安全系统提示之后，不能替换内置要求；不影响模型列表与测试。管理员不得填写敏感数据。`/audit` 仅在启用且配置齐全时针对在线节点的运行容器执行，发送匿名数值与分桶统计，不发名称、UUID、IP、端口明细和日志；返回报告仅供文本展示，无自动执行权限。
+- `AI_SYSTEM_PROMPT` 可空，最多 2000 字符，可含换行/制表符；保存时去首尾空白。正常 `/audit` 中追加在内置安全系统提示之后，不能替换内置要求；不影响模型列表与测试。管理员不得填写敏感数据。`/audit` 仅在启用且配置齐全时针对在线节点的运行容器执行，指标快照/趋势发送匿名数值与分桶统计；进程快照另发送本次脱敏进程字段、端口及网络统计（见下文）。不发送节点/实例名称、UUID、原始 IP、业务文件或原始命令行；报告无自动执行权限。
+
+## 进程与网络取证（v0.6.0）
+
+所有管理员接口要求会话 Cookie 和 `X-Audit: 1`。取证独立于控制授权：只有本地显式启用 `allow_inspection:true` 后，受支持的运行中容器才上报 `inspect_capable:true`，并具有唯一 `uuid`。请求绑定节点、项目/名称与实例 UUID，在线和身份需匹配；每节点最多一个待执行取证任务。控制任务优先下发，取证只随认证上报响应中的 `inspection` 下发，最多三次投递，过期不继续采集。
+
+```json
+{"interval":15,"inspection":{"id":"取证任务UUID","project":"default","name":"ct-01","uuid":"实例UUID","expires":1800000300}}
+```
+
+Agent 只执行只读、范围验证的取证；`POST /inspection/result` 要求同一节点 Bearer 令牌，体为 `{id,ok:true,evidence}` 或 `{id,ok:false,error}`。不接受未知字段、原始参数、任意路径或对端 IP；错误只能是固定码。结果有大小和数量限制。`evidence` V1：
+
+- `sampled,duration_ms,process_count,scanned,truncated,limitations,unattributed,network_coverage`，缺失/受限不等于零。
+- `processes[]`：`pid,ppid,comm,exe,flags,tcp_in,tcp_out,tcp_syn,udp,peers,public_peers,remote_ports,remote_ports_sample,listen`；进程名称和执行对象仅为脱敏 basename/标签，禁止上传路径、原始 argv、环境、流量内容。未知数值为 null。监听记录 `{proto,port,scope}`（绑定范围 loopback/wildcard/private/public/link/other）。
+- `flags` 为固定的代理/隧道/扫描工具及参数模式、名称不符、可执行文件删除/内存对象/不可读取等线索，并非违规判定。
+
+完成后管理员使用 `level:"process"` 与相同节点、实例、任务 ID 调用 `/audit`。主控重新核对身份、在线状态与证据有效期，得出固定规则线索并将必要的进程和统计字段送往模型。报告保留原始脱敏证据和本地 `signals`、`signals_total`、`signals_truncated`、`ai_status`；模型失败也可保留已采集证据及失败说明。`/audit/evidence` 按报告读取，不在仪表盘全量下发。临时取证结果约 30 分钟有效；重新绑定、撤销、范围数据清理、身份变化会使任务失效。备份排除 `inspection_jobs` 数据，恢复与控制任务表一同清除；已保存报告证据随历史及归档保存。
 
 ## 人工控制任务（v0.5.0）
 

@@ -1,6 +1,6 @@
 """Metric storage, enrollment, rollups and incident lifecycle."""
 from .database import connect, initialize
-from . import control
+from . import control, inspection
 import hashlib
 import ipaddress
 import json
@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS hourly(hour INTEGER,node INTEGER,peak INTEGER,rx INTE
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,node INTEGER,host TEXT,target TEXT,
  kind TEXT, severity TEXT, detail TEXT, first INTEGER, last INTEGER, hits INTEGER DEFAULT 1, ack INTEGER, ended INTEGER, end_reason TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS active ON events(node,target,kind) WHERE ended IS NULL;
-CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY,ts INTEGER,host TEXT,target TEXT,level TEXT,body TEXT,node INTEGER);
+CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY,ts INTEGER,host TEXT,target TEXT,level TEXT,body TEXT,node INTEGER,evidence TEXT);
 CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY,ts INTEGER,action TEXT);
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value INTEGER);
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY,ts INTEGER,body TEXT,kind TEXT);
@@ -34,6 +34,14 @@ CREATE INDEX IF NOT EXISTS commands_identity ON commands(node,target,uuid,seq);
 CREATE INDEX IF NOT EXISTS commands_expiry ON commands(expires) WHERE status='pending';
 CREATE UNIQUE INDEX IF NOT EXISTS commands_pending_target ON commands(node,target) WHERE status='pending';
 CREATE UNIQUE INDEX IF NOT EXISTS commands_pending_uuid ON commands(node,uuid) WHERE status='pending';
+CREATE TABLE IF NOT EXISTS inspection_jobs(id TEXT PRIMARY KEY NOT NULL,node INTEGER NOT NULL,
+ target TEXT NOT NULL,uuid TEXT NOT NULL,status TEXT NOT NULL,error TEXT,evidence TEXT,
+ created INTEGER NOT NULL,expires INTEGER NOT NULL,delivered INTEGER,finished INTEGER,
+ attempts INTEGER NOT NULL DEFAULT 0);
+CREATE UNIQUE INDEX IF NOT EXISTS inspection_pending_node ON inspection_jobs(node) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS inspection_node_status ON inspection_jobs(node,status);
+CREATE INDEX IF NOT EXISTS inspection_expiry ON inspection_jobs(expires) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS inspection_finished ON inspection_jobs(finished);
 '''
 # default, minimum, maximum
 RULES = {'quota_pct': (90, 1, 100), 'cpu': (180, 1, 100000), 'disk': (85, 1, 100), 'tcp': (1000, 1, 10000000),
@@ -82,7 +90,7 @@ def init(path):
     with connect(path, True) as db:
         # Upgrade existing installations and restored pre-policy snapshots in place.
         for table, column, dtype in [('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
-                                     ('reports', 'node', 'BIGINT')]:
+                                     ('reports', 'node', 'BIGINT'), ('reports', 'evidence', 'TEXT')]:
             columns = db.execute(f'SELECT * FROM {table} LIMIT 0').description
             if column not in {c[0] for c in columns}:
                 db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {dtype}')
@@ -137,6 +145,7 @@ def rebind(db, data):
     node = db.execute('SELECT name FROM nodes WHERE id=?', (ident,)).fetchone()
     require(node and node[0] == data.get('confirm'), '请输入完整节点名称确认重新绑定')
     control.clear_node(db, ident)
+    inspection.clear_node(db, ident)
     return pairing_code(db, node[0])
 
 
@@ -157,6 +166,7 @@ def enroll(db, code):
     existing = db.execute('SELECT id FROM nodes WHERE name=?', (row[0],)).fetchone()
     if existing:
         control.clear_node(db, existing[0])
+        inspection.clear_node(db, existing[0])
         db.execute("UPDATE nodes SET hash=?,created=?,seen=NULL,sampled=NULL,snapshot='[]',arch=NULL,version=NULL WHERE id=?",
                    (digest(token), now(), existing[0]))
         db.execute('DELETE FROM host_snapshot WHERE node=?', (existing[0],))
@@ -191,6 +201,7 @@ def update_node(db, data):
         db.execute('DELETE FROM host_snapshot WHERE node=?', (ident,))
         db.execute('DELETE FROM pairing WHERE name=?', (row[0],))
         control.clear_node(db, ident)
+        inspection.clear_node(db, ident)
         db.execute('DELETE FROM nodes WHERE id=?', (ident,))
         db.execute('UPDATE events SET ended=? WHERE node=? AND ended IS NULL', (now(), ident))
         log(db, '撤销节点 · ' + row[0])
@@ -201,6 +212,7 @@ def clean(raw):
     row = {key: text(raw[key], 128) for key in ('project', 'name', 'status')}
     require('/' not in row['project'] + row['name'])
     control.clean(raw, row)
+    inspection.clean(raw, row)
     info = raw.get('info', {})
     require(isinstance(info, dict))
     keys = ('image', 'pool', 'quota', 'cpu_limit', 'cpu_allowance', 'rx_limit', 'tx_limit', 'memory_limit', 'network')
@@ -294,7 +306,7 @@ def clean_host(raw):
     return result
 
 
-def report(db, token, data, *, response=False):
+def report(db, token, data, *, response=False, deliver_inspection=True):
     node = db.execute('SELECT * FROM nodes WHERE hash=?', (digest(token),)).fetchone()
     if not node:
         raise Denied
@@ -347,10 +359,13 @@ def report(db, token, data, *, response=False):
       rx=coalesce(hourly.rx+excluded.rx,hourly.rx,excluded.rx), tx=coalesce(hourly.tx+excluded.tx,hourly.tx,excluded.tx)''',
                (ts - ts % 3600, ident, total('tcp'), total('rx_bytes'), total('tx_bytes')))
     command = control.dispatch(db, ident, rows, deliver=response)
+    job = inspection.dispatch(db, ident, rows, deliver=response and deliver_inspection and command is None)
     if response:
         result = {'interval': node['interval']}
         if command:
             result['command'] = command
+        elif job:
+            result['inspection'] = job
         return result
     return node['interval']
 
@@ -364,6 +379,7 @@ def acknowledge(db, ident, source='Web'):
 def maintain(db):
     ts, cfg = now(), settings(db)
     control.maintain(db, ts)
+    inspection.maintain(db, ts)
     for node in db.execute('SELECT id,name,created,seen,interval FROM nodes'):
         if not online(node, ts) and ts - node['created'] > 60:
             transition(db, node, '', 'offline', '未收到节点心跳', '高风险', ts, cfg)
@@ -388,6 +404,8 @@ def dashboard(db):
     for node in nodes:
         node.update(online=online(node, ts), instances=json.loads(node.pop('snapshot')),
                     host=json.loads(node.pop('metrics') or '{}'))
+        for instance in node['instances']:
+            instance.setdefault('inspect_capable', False)
     control.enrich(db, nodes, ts)
     counts = db.execute('SELECT count(*) AS active, count(*)-count(ack) AS unacked FROM events WHERE ended IS NULL').fetchone()
     return dict(nodes=nodes, ts=ts, settings=settings(db),
@@ -397,7 +415,8 @@ def dashboard(db):
                 events=records(db, 'SELECT * FROM events ORDER BY (ended IS NULL AND ack IS NULL) DESC, '
                                    'ended IS NULL DESC,last DESC LIMIT 500'),
                 active=counts['active'], unacked=counts['unacked'],
-                reports=records(db, 'SELECT * FROM reports ORDER BY ts DESC,id DESC LIMIT 30'),
+                reports=records(db, 'SELECT id,ts,host,target,level,body,node,(evidence IS NOT NULL) AS has_evidence '
+                                   'FROM reports ORDER BY ts DESC,id DESC LIMIT 30'),
                 logs=records(db, 'SELECT ts,action FROM logs ORDER BY id DESC LIMIT 30'))
 
 

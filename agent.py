@@ -1,4 +1,4 @@
-"""Incus sampler with locally opt-in manual control. Entire agent distribution."""
+"""Incus sampler with independently opted-in control and read-only inspection."""
 import argparse
 from collections import Counter
 import ipaddress
@@ -16,7 +16,9 @@ import time
 import tempfile
 from urllib.parse import urlencode, urlsplit
 
-VERSION = '0.5.0'
+from agent_inspection import InspectionError, collect as collect_inspection
+
+VERSION = '0.6.0'
 RETRY_SECONDS = 30
 SOCKET = os.getenv('IA_INCUS_SOCKET', '/var/lib/incus/unix.socket')
 
@@ -538,6 +540,77 @@ def control_result(sock, command, allow_control, rows):
         result['error'] = 'incus_unavailable'
     return result
 
+def inspection_member(info):
+    env = info.get('environment') or {}
+    if info.get('auth') != 'trusted' or env.get('server') != 'incus':
+        raise InspectionError('not_local')
+    if env.get('server_clustered') is False:
+        return None
+    if env.get('server_clustered') is True and valid_name(env.get('server_name')):
+        return env['server_name']
+    raise InspectionError('not_local')
+
+
+def inspection_result(sock, task, allow_inspection, rows, proc_root):
+    """Only inspect a reported, currently running local container by immutable UUID."""
+    if not isinstance(task, dict) or not valid_id(task.get('id')):
+        return None
+    result = {'id': task['id'], 'ok': False}
+
+    def expiry():
+        if time.time() >= task['expires']:
+            raise InspectionError('expired')
+
+    try:
+        if allow_inspection is not True:
+            raise InspectionError('inspection_disabled')
+        if (not valid_name(task.get('project')) or not valid_name(task.get('name')) or
+                not valid_uuid(task.get('uuid')) or type(task.get('expires')) is not int):
+            raise InspectionError('invalid_inspection')
+        expiry()
+        matches = [row for row in rows if isinstance(row, dict) and row.get('uuid') == task['uuid']]
+        if (len(matches) != 1 or (matches[0].get('project'), matches[0].get('name')) !=
+                (task['project'], task['name']) or matches[0].get('status') != 'Running' or
+                matches[0].get('inspect_capable') is not True):
+            raise InspectionError('not_reported')
+        member = inspection_member(incus_get('/1.0', sock))
+        query = {'project': task['project']}
+        if member is not None:
+            query['target'] = member
+        base = '/1.0/instances/' + task['name']
+
+        def current():
+            expiry()
+            item = incus_get(base + '?' + urlencode(query), sock)
+            if (item.get('name') != task['name'] or item.get('project') != task['project'] or
+                    instance_uuid(item) != task['uuid']):
+                raise InspectionError('identity_mismatch')
+            if member is not None and item.get('location') != member:
+                raise InspectionError('not_local')
+            if item.get('type') != 'container' or item.get('status') != 'Running':
+                raise InspectionError('not_running')
+            state = incus_get(base + '/state?' + urlencode(query), sock)
+            pid = state.get('pid')
+            if state.get('status') != 'Running' or type(pid) is not int or pid <= 1:
+                raise InspectionError('not_running')
+            return pid, item.get('last_used_at'), state.get('started_at'), state.get('processes')
+
+        before = current()
+        expiry()
+        evidence = collect_inspection(before[0], before[3], proc_root)
+        if before[:3] != current()[:3]:
+            raise InspectionError('identity_changed')
+        expiry()
+        result.update(ok=True, evidence=evidence)
+    except InspectionError as exc:
+        result['error'] = str(exc)
+    except IncusHTTPError as exc:
+        result['error'] = 'not_found' if exc.status == 404 else 'incus_unavailable'
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException):
+        result['error'] = 'incus_unavailable'
+    return result
+
+
 class Sampler:
     def __init__(self, sock=SOCKET, connections=True, proc_root=Path('/proc')):
         self.proc_root = proc_root
@@ -545,6 +618,7 @@ class Sampler:
         self.previous = {}
         self.record_peers = False
         self.allow_control = self.control_available = False
+        self.allow_inspection = self.inspection_available = False
 
     def collect(self):
         info = incus_get('/1.0', self.sock)
@@ -554,6 +628,11 @@ class Sampler:
         try:
             self.control_available = control_member(info) == member
         except (ControlError, AttributeError, TypeError):
+            pass
+        self.inspection_available = False
+        try:
+            self.inspection_available = inspection_member(info) == member
+        except (InspectionError, AttributeError, TypeError):
             pass
         entries = incus_get('/1.0/instances?all-projects=true&recursion=2', self.sock)
         return self.measure(entries, member, time.monotonic())
@@ -568,6 +647,9 @@ class Sampler:
             status = state.get('status') or item.get('status') or 'Unknown'
             row = dict(name=name, project=project, status=status, ips=[])
             row.update(ban_fields(item, member, self.allow_control and self.control_available))
+            row['inspect_capable'] = bool(self.allow_inspection is True and self.inspection_available and
+                                          status == 'Running' and instance_uuid(item) is not None and
+                                          valid_name(name) and valid_name(project))
             root, row['info'] = inventory(item)
             rows.append(row)
             if status != 'Running' or not state:
@@ -629,12 +711,14 @@ def post(url, path, token, data):
         conn.close()
 
 
-def set_control_config(path, enabled):
+def set_local_authorization(path, key, enabled):
     """Host-only maintenance of an existing paired config, via atomic rename."""
     config = json.loads(path.read_text(encoding='utf-8'))
     if not isinstance(config, dict) or not all(isinstance(config.get(k), str) and config[k] for k in ('url', 'token')):
         raise ValueError('Expected an existing paired agent configuration')
-    config['allow_control'] = enabled is True
+    if key not in ('allow_control', 'allow_inspection'):
+        raise ValueError('Unknown authorization')
+    config[key] = enabled is True
     tmp = tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False)
     try:
         with tmp:
@@ -646,6 +730,14 @@ def set_control_config(path, enabled):
         Path(tmp.name).unlink(missing_ok=True)
 
 
+def set_control_config(path, enabled):
+    set_local_authorization(path, 'allow_control', enabled)
+
+
+def set_inspection_config(path, enabled):
+    set_local_authorization(path, 'allow_inspection', enabled)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=Path, default=Path('/etc/incus-audits/agent.json'))
@@ -654,6 +746,8 @@ def main():
     control_flags = parser.add_mutually_exclusive_group()
     control_flags.add_argument('--enable-control', action='store_true')
     control_flags.add_argument('--disable-control', action='store_true')
+    control_flags.add_argument('--enable-inspection', action='store_true')
+    control_flags.add_argument('--disable-inspection', action='store_true')
     parser.add_argument('--record-peers', action='store_true')
     parser.add_argument('--socket', default=SOCKET)
     parser.add_argument('--detect-socket', nargs='+')
@@ -662,10 +756,13 @@ def main():
     parser.add_argument('--probe', action='store_true')
     parser.add_argument('--once', action='store_true')
     args = parser.parse_args()
-    if args.enable_control or args.disable_control:
+    if args.enable_control or args.disable_control or args.enable_inspection or args.disable_inspection:
         if args.pair or args.rebind or args.detect_socket or args.probe or args.once:
-            parser.error('Control configuration changes cannot be combined with other modes')
-        set_control_config(args.config, args.enable_control)
+            parser.error('Authorization changes cannot be combined with other modes')
+        if args.enable_inspection or args.disable_inspection:
+            set_inspection_config(args.config, args.enable_inspection)
+        else:
+            set_control_config(args.config, args.enable_control)
         return
     if args.detect_socket:
         print(detect_socket(args.detect_socket))
@@ -690,7 +787,7 @@ def main():
         code = getpass.getpass('配对码: ').strip()
         result = post(args.pair, '/api/v1/enroll', code, {})
         with args.config.open('x') as f:
-            json.dump(dict(url=args.pair, token=result['token'], record_peers=args.record_peers, allow_control=False), f)
+            json.dump(dict(url=args.pair, token=result['token'], record_peers=args.record_peers, allow_control=False, allow_inspection=False), f)
         return
     sampler = Sampler(args.socket, not args.no_connections, args.proc_root)
     host = HostSampler(args.proc_root, os.getenv('IA_DISK_ANCHOR', '/'))
@@ -710,6 +807,7 @@ def main():
 
 def run(sampler, host, config, once=False):
     sampler.allow_control = config.get('allow_control') is True
+    sampler.allow_inspection = config.get('allow_inspection') is True
     while True:
         try:
             rows = sampler.collect()
@@ -720,9 +818,23 @@ def run(sampler, host, config, once=False):
             # command. Disabled agents acknowledge denial without touching Incus.
             if not isinstance(result, dict):
                 raise ValueError('Invalid report response')
-            acknowledgement = control_result(sampler.sock, result.get('command'), sampler.allow_control, rows)
-            if acknowledgement is not None:
-                post(config['url'], '/api/v1/control/result', config['token'], acknowledgement)
+            # Inspect before any potentially mutating control action. A failure
+            # posting one response must not prevent the other task from running.
+            task_error = None
+            for path, handler in (
+                ('/api/v1/inspection/result', lambda: inspection_result(
+                    sampler.sock, result.get('inspection'), sampler.allow_inspection, rows, sampler.proc_root)),
+                ('/api/v1/control/result', lambda: control_result(
+                    sampler.sock, result.get('command'), sampler.allow_control, rows)),
+            ):
+                try:
+                    acknowledgement = handler()
+                    if acknowledgement is not None:
+                        post(config['url'], path, config['token'], acknowledgement)
+                except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
+                    task_error = exc
+            if task_error is not None:
+                raise task_error
             if once:
                 print(f'Reported {len(rows)} containers')
                 return

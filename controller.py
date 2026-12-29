@@ -14,7 +14,7 @@ import threading
 from audit import store as s
 from audit.services import Services
 from audit.geoip import GeoDB
-from audit import VERSION, auth, control, integrations, storage
+from audit import VERSION, auth, control, inspection, integrations, storage
 
 
 class Controller(ThreadingHTTPServer):
@@ -28,7 +28,7 @@ class Controller(ThreadingHTTPServer):
         self.failures = deque(maxlen=20)
         self.sessions = {}
         s.init(path)
-        self.services = Services(path, env)
+        self.services = Services(path, {} if demo else env)
         self.geo = GeoDB((env or {}).get('GEOIP_DIR'))
         super().__init__((bind, port), Handler)
 
@@ -98,12 +98,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(dict(state, services=app.services.enabled, version=VERSION, demo=app.demo))
             return self.send({}, 404)
         size = int(self.headers.get('Content-Length', 0))
-        limit = 8 * 1024 * 1024 if path == '/api/v1/report' else 32768 if path == '/api/v1/integrations' else 8192
+        limits = {'/api/v1/report': 8 * 1024 * 1024, '/api/v1/integrations': 32768,
+                  '/api/v1/inspection/result': inspection.MAX_RESULT_BYTES}
+        limit = limits.get(path, 8192)
         s.require(0 < size <= limit and self.headers.get_content_type() == 'application/json')
-        data = json.loads(self.rfile.read(size))
+        if path in ('/api/v1/inspection', '/api/v1/inspection/status', '/api/v1/inspection/result',
+                    '/api/v1/audit/evidence'):
+            def unique_fields(pairs):
+                value = dict(pairs)
+                s.require(len(value) == len(pairs))
+                return value
+            data = json.loads(self.rfile.read(size), object_pairs_hook=unique_fields)
+        else:
+            data = json.loads(self.rfile.read(size))
         s.require(isinstance(data, dict))
         result = {}
-        if path in ('/api/v1/enroll', '/api/v1/report', '/api/v1/control/result'):
+        if path in ('/api/v1/enroll', '/api/v1/report', '/api/v1/control/result', '/api/v1/inspection/result'):
             auth = self.headers.get('Authorization', '')
             if not auth.startswith('Bearer '):
                 raise s.Denied
@@ -111,9 +121,13 @@ class Handler(BaseHTTPRequestHandler):
                 if path == '/api/v1/enroll':
                     result['token'] = s.enroll(db, auth[7:])
                 elif path == '/api/v1/report':
-                    result = s.report(db, auth[7:], data, response=True)
-                else:
+                    result = s.report(db, auth[7:], data, response=True, deliver_inspection=not app.demo)
+                elif path == '/api/v1/control/result':
                     result = control.result(db, auth[7:], data)
+                else:
+                    if app.demo:
+                        raise s.Denied
+                    result = inspection.result(db, auth[7:], data)
             return self.send(result)
         if self.headers.get('X-Audit') != '1' or self.headers.get('Sec-Fetch-Site', 'same-origin') == 'cross-site':
             raise s.Denied
@@ -127,6 +141,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/v1/integrations':
             s.require(not app.demo, '演示模式不保存凭据，也不会连接外部服务')
             return self.send(app.services.configure(data))
+        if path in ('/api/v1/inspection/status', '/api/v1/audit/evidence'):
+            with s.connect(app.path) as db:
+                result = (inspection.status(db, data) if path == '/api/v1/inspection/status'
+                          else inspection.report_evidence(db, data))
+            return self.send(result)
         if path == '/api/v1/storage':
             with s.connect(app.path) as db:
                 result = storage.preview(db, data)
@@ -138,6 +157,7 @@ class Handler(BaseHTTPRequestHandler):
                          for group in groups.values() for ip in group}
             return self.send(dict(history, **app.geo.lookup(addresses)))
         if path == '/api/v1/audit':
+            s.require(not app.demo, '演示模式不执行 AI 审计')
             app.services.analyze(data)
         elif path == '/api/v1/backup':
             result['name'] = app.services.backup()
@@ -158,6 +178,9 @@ class Handler(BaseHTTPRequestHandler):
                     s.acknowledge(db, data['id'])
                 elif path == '/api/v1/settings':
                     s.configure(db, data)
+                elif path == '/api/v1/inspection':
+                    s.require(not app.demo, '演示模式不执行进程取证')
+                    result = inspection.enqueue(db, data)
                 elif path == '/api/v1/control':
                     result = control.enqueue(db, data)
                 elif path == '/api/v1/purge':
