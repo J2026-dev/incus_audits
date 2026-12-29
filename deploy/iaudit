@@ -38,11 +38,14 @@ if [[ $cmd == menu ]]; then
         echo '8 修改配置   9 本地备份   10 WebDAV 备份   11 修改管理员密码   12 恢复备份'
     else
         echo '13 授权手动封禁/解封   14 停止封禁授权   15 授权只读取证   16 停止取证授权'
+        echo '17 授权自动封禁   18 停止自动封禁授权'
     fi
     read -rp '请选择 [1]: ' choice
     case $choice in
         1|'') cmd=status;; 2) cmd=start;; 3) cmd=stop;; 4) cmd=restart;; 5) cmd=logs;;
-        6) cmd=update;; 7) cmd=probe;; 8) cmd=config;; 9) cmd=backup;; 10) cmd=dav;; 11) cmd=passwd;; 12) cmd=restore;; 13) cmd=control-enable;; 14) cmd=control-disable;; 15) cmd=inspection-enable;; 16) cmd=inspection-disable;; *) exit 1;;
+        6) cmd=update;; 7) cmd=probe;; 8) cmd=config;; 9) cmd=backup;; 10) cmd=dav;; 11) cmd=passwd;; 12) cmd=restore;;
+        13) cmd=control-enable;; 14) cmd=control-disable;; 15) cmd=inspection-enable;; 16) cmd=inspection-disable;;
+        17) cmd=auto-ban-enable;; 18) cmd=auto-ban-disable;; *) exit 1;;
     esac
 fi
 if [[ $cmd == logs && $mode != controller ]]; then
@@ -72,15 +75,26 @@ case $cmd in
                 *) "${dc[@]}" "$cmd";;
             esac
         fi;;
-    control-enable|control-disable|inspection-enable|inspection-disable)
+    control-enable|control-disable|auto-ban-enable|auto-ban-disable|inspection-enable|inspection-disable)
         [[ $mode == docker || $mode == native ]] || { echo '该命令仅限被控'; exit 1; }
         if [[ $cmd == control-enable ]]; then
             read -rp '授予主控管理员停止、禁止启动及解封本机受支持容器的权限？输入 ENABLE 确认：' confirm
             [[ $confirm == ENABLE ]] || exit 1
             flag=--enable-control
         elif [[ $cmd == control-disable ]]; then
-            echo '停止授权不会自动解除已封禁容器，请先处理受管封禁。'
+            echo '停止手动授权也会撤销自动封禁授权，不会自动解除已封禁容器，请先处理受管封禁。'
             flag=--disable-control
+        elif [[ $cmd == auto-ban-enable ]]; then
+            if ! python3 -B -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("allow_control") is not True)' "$conf/sampler/agent.json"; then
+                echo '自动封禁需要本机手动封禁授权，请先执行 sudo iaudit control-enable。' >&2
+                exit 1
+            fi
+            read -rp '允许主控按滥用策略自动封禁本机容器（无需逐次确认，可能导致停机）？输入 ENABLE 确认：' confirm
+            [[ $confirm == ENABLE ]] || exit 1
+            flag=--enable-auto-ban
+        elif [[ $cmd == auto-ban-disable ]]; then
+            echo '撤销自动封禁授权不会自动解封，也不会撤销手动封禁授权。'
+            flag=--disable-auto-ban
         elif [[ $cmd == inspection-enable ]]; then
             if [[ $mode == docker ]]; then
                 echo 'Docker Agent 将额外获得 SYS_PTRACE，保留 host PID、no-new-privileges 及其他限制。'
@@ -183,7 +197,7 @@ PY
                 dest=/var/backups/incus-audits
                 install -m 700 -d "$dest"
                 path=$(mktemp "$dest/ia-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX.dump")
-                "${dc[@]}" exec -T postgres pg_dump -U postgres -d incusaudits -Fc --no-owner --no-acl --exclude-table-data=public.pairing --exclude-table-data=public.outbox --exclude-table-data=public.commands --exclude-table-data=public.inspection_jobs > "$path"
+                "${dc[@]}" exec -T postgres pg_dump -U postgres -d incusaudits -Fc --no-owner --no-acl --exclude-table-data=public.pairing --exclude-table-data=public.outbox --exclude-table-data=public.commands --exclude-table-data=public.inspection_jobs --exclude-table-data=public.abuse_observations > "$path"
                 "${dc[@]}" exec -T postgres pg_restore --list < "$path" >/dev/null
                 echo "备份已验证：$path";;
             dav)
@@ -204,14 +218,17 @@ PY
                 trap 'echo "恢复未完成：API 保持停止，请检查数据库并重新恢复可信备份。" >&2' EXIT
                 "$0" backup
                 "${dc[@]}" exec -T postgres pg_restore -U postgres --role=auditor --no-owner --no-acl --clean --if-exists --single-transaction --exit-on-error -d incusaudits < "$file"
-                "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d incusaudits -c 'DROP TABLE IF EXISTS public.commands, public.inspection_jobs' >/dev/null
+                # Reset live state and disarm policies in one statement, even if the dump predates them.
+                # Keep case history; the API recreates the dropped tables on startup.
+                "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d incusaudits -c 'DO $$ BEGIN DROP TABLE IF EXISTS public.commands, public.inspection_jobs, public.abuse_observations; IF to_regclass($rel$public.abuse_policies$rel$) IS NOT NULL THEN UPDATE public.abuse_policies SET enabled=0; END IF; END; $$;' >/dev/null
                 "${dc[@]}" start api
-                trap - EXIT;;
+                trap - EXIT
+                echo '恢复完成。自动封禁策略已停用，请核对后按需重新启用。';;
         esac;;
     *)
         echo 'iaudit status | start | stop | restart | logs | update | probe'
-        echo '仅被控: iaudit rebind | uninstall-agent | control-enable | control-disable | inspection-enable | inspection-disable'
-        echo 'control-enable / inspection-enable 需本机输入 ENABLE 确认；control-disable 不会自动解封。'
+        echo '仅被控: iaudit rebind | uninstall-agent | control-enable | control-disable | auto-ban-enable | auto-ban-disable | inspection-enable | inspection-disable'
+        echo '启用授权需本机输入 ENABLE 确认；自动封禁需先授权手动封禁。撤销授权不会自动解封。'
         echo '仅主控: iaudit config | passwd | backup | dav | restore [/绝对路径.dump]'
         exit 1;;
 esac

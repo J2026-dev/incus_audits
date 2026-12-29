@@ -20,20 +20,21 @@
 | POST `/node` | `{"id":1,"interval":15}` 修改采集周期（5–300），`{"id":1,"name":"new-name"}` 重命名，或 `{"id":1,"confirm":"node-01"}` 撤销 |
 | POST `/ack` | `{"id":7}` 确认未恢复且尚未确认的事件 |
 | POST `/control` | `{"id":1,"target":"default/ct-01","uuid":"12345678-1234-4123-8123-123456789abc","action":"ban","confirm":"default/ct-01"}` → `{id,action,status,error,expires}`；`action` 仅 `ban` / `unban`，异步任务，详见下文。 |
+| POST `/abuse/policy` | 管理员保存独立节点自动滥用策略：`{"id":1,"policy":{...},"confirm":"node-01"}` → `{policy}`，启用必须输入完整节点名称。见下文。 |
 | POST `/audit` | 指标快照/趋势 `{"id":1,"target":"default/ct-01","level":"snapshot"}`（`snapshot`、`hour` 或 `day`）；进程快照须传 `level:"process",inspection:"任务 UUID"`。同步返回，刷新 reports。 |
 | POST `/inspection` | 管理员创建按需进程取证任务：`{"id":1,"target":"default/ct-01","uuid":"实例 UUID"}` → `{id,status,expires,error}`。 |
 | POST `/inspection/status` | `{"id":"取证任务 UUID"}` → 任务摘要；状态 `pending/sent/succeeded/failed/expired`。 |
 | POST `/audit/evidence` | `{"id":1}`（报告 ID） → `{"evidence":{...}}`，指标报告的 evidence 为 null。 |
 | POST `/settings` | 如 `{"tcp":1500,"raw_hours":24}`，只更新传入的整数项。`alert_` 后拼 `cpu,memory_pct,disk,processes,tcp,mbps,quota_pct,offline,src_count,dst_count,rate_limit` 中的类型；值为 `0` 关闭告警、`1` 仅站内、`2` 站内及 Telegram。`alert_memory_pct,alert_src_count,alert_dst_count,alert_rate_limit` 默认 0，其他默认 2。支持的字段与范围以 `audit/store.py` 的 RULES 为准 |
 | POST `/backup` | `{}` → `{"name":"incus-audits-....dump"}`，同步上传 |
-| POST `/storage` | `{"node":1,"start":0,"end":null}` → 只读预览。节点 0 为全部，时间为 `[start,end)`，null 结束时间由服务端填充。返回数据库总字节 `size`、实际 `end`、首尾时间 `first,last` 和 `counts:{samples,hourly,events,reports}`。只选完整小时、结束时间匹配的事件；无编号的旧报告仅参与全部节点清理。 |
-| POST `/purge` | 传入预览的 `node,start,end`（均为整数）、`counts` 和 `confirm:"清除历史"`。事务内删除记录并核对各类数量，不匹配则回滚。保留当前快照、活动告警、操作日志、通知队列、配置和备份。 |
+| POST `/storage` | `{"node":1,"start":0,"end":null}` → 只读预览。节点 0 为全部，时间为 `[start,end)`，null 结束时间由服务端填充。返回数据库总字节 `size`、实际 `end`、首尾时间 `first,last` 和 `counts:{samples,hourly,events,reports,abuse_cases}`。只选完整小时、结束时间匹配的事件；无编号的旧报告仅参与全部节点清理。 |
+| POST `/purge` | 传入预览的 `node,start,end`（均为整数）、`counts` 和 `confirm:"清除历史"`。事务内删除记录并核对各类数量，不匹配则回滚。保留当前快照、活动告警、操作日志、配置和备份；重置自动观察窗口、取消未下发自动任务，不删除 Incus 快照。 |
 
 `dashboard` 顶层键：
 
 - `ts`、`version`、`demo`：服务器时间、主控版本、是否演示；`services: {ai,dav,tg}` 表示本机服务是否已启用且配置齐全（AI 还要求开关为真），不证明实网可用。
 - `pending[]`：待用配对码的 `name,expires`，不含明文或摘要。
-- `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances,host`。`seen` 为接收时间，`sampled` 为采样时间，未上报可为 null。离线节点保留最后一次快照，不应加入当前实时总速率。实例可含 `uuid,ban,ban_capable,inspect_capable`（见被控协议）及最近同节点/目标/UUID 的 `control` 任务摘要。
+- `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances,host`。`seen` 为接收时间，`sampled` 为采样时间，未上报可为 null。离线节点保留最后一次快照，不应加入当前实时总速率。实例可含 `uuid,ban,ban_capable,inspect_capable,auto_ban_capable,new_tcp,sample_span`（见被控协议）及最近同节点/目标/UUID 的 `control` 任务摘要。每个节点另含 `abuse_policy` 和最新 10 条 `abuse_cases`。
 - `trend[]`：最近 168 个 UTC 小时中有数据的桶 `hour,peak,rx,tx`。缺桶不要补零。`active` 为未恢复事件总数，`unacked` 为全库未恢复且尚未确认的数量（导航红点）。
 - `events[]`：活动优先、最多 500 条，字段 `id,node,host,target,kind,severity,detail,first,last,hits,ack,ended`。`ack`、`ended` 为时间或 null。`end_reason` 为 `disabled` 表示因策略停用而结束，不代表指标恢复。
 - `reports[]`：最近 30 条 `id,ts,node,host,target,level,body,has_evidence`，模型响应不可信，前端仅安全转义和有限 Markdown 渲染；大证据对象由独立接口按需读取。`logs[]` 为最近 30 条 `{ts,action}`。
@@ -68,7 +69,28 @@ Agent 只执行只读、范围验证的取证；`POST /inspection/result` 要求
 
 任务摘要 `status` 为 `pending`（待下发）、`sent`（已下发）、`succeeded`、`failed`、`expired`；内部身份/能力/状态变化取消的任务对外显示 `failed`。`error` 为空或受限错误码。完成以 Agent 结果为准，不从快照推断，后续快照负责更新 `ban`。超期停止下发，已下发任务允许在 `expires + 300` 秒之前接收迟到结果；已结束任务仅允许相同结果重复确认，取消不能复活。节点重新绑定流程或撤销会清除该节点任务，但不能撤回已到达 Agent 的操作；未被清除的已结束任务保留 30 天。
 
-任务只来自管理员显式操作，不来自告警、AI、TG。主控数据库本地/WebDAV 备份排除 `commands` 数据，恢复成功后删除历史任务表并由 API 启动时重建；仅恢复和删除均成功才启动 API。停 API 后备份、恢复或任务清除失败均保持 API 停止，不在 EXIT 时自动重启，防止旧归档包含或目标库残留的任务被重放。保留历史日志/快照不等于恢复可执行任务。既有 Incus 封禁状态不由数据库恢复回滚。
+手动任务只来自管理员显式操作，不来自告警、AI、TG；自动任务另受独立策略约束。主控数据库本地/WebDAV 备份排除 `commands` 数据，恢复成功后删除历史任务表并由 API 启动时重建；仅恢复和删除均成功才启动 API。停 API 后备份、恢复或任务清除失败均保持 API 停止，不在 EXIT 时自动重启，防止旧归档包含或目标库残留的任务被重放。保留历史日志/快照不等于恢复可执行任务。既有 Incus 封禁状态不由数据库恢复回滚。
+
+## 自动滥用处置（v0.7.0）
+
+`policy` 为完整对象，所有开关为布尔；规则窗口整数 1–1440 分钟，流量阈值 1–1000000 GB，其余数值阈值 1–10000000、观察次数阈值 1–10000。默认值：
+
+```json
+{"enabled":false,"auto_ai":false,"telegram":true,"telegram_details":true,"rules":{
+  "traffic":{"enabled":true,"window_minutes":60,"threshold_gb":50},
+  "new_tcp":{"enabled":true,"window_minutes":30,"threshold":500,"observations":15},
+  "tcp":{"enabled":true,"window_minutes":30,"threshold":800,"observations":15},
+  "src":{"enabled":true,"window_minutes":30,"threshold":100,"observations":30},
+  "dst":{"enabled":true,"window_minutes":30,"threshold":100,"observations":30}}}
+```
+
+仅接受新鲜、身份唯一、正在运行且 `auto_ban_capable:true` 的样本。同一节点采样时间严格推进且观察去重；流量和 `new_tcp` 仅纳入完整落在窗口内的 `sample_span`，其他计数用窗口内瞬时观测。流量阈值为 |Σrx−Σtx| 严格超过十进制 GB；`new_tcp` ≥ 阈值，其余连接/IP > 阈值；命中次数严格 > `observations`，最新有效样本仍须命中。旧 Agent/缺测不触发。策略保存重置观察，单节点仅一个待执行控制任务触发自动处置，每实例决策冷却 30 分钟。`/control` 不接受客户端直接请求 `auto_ban`。
+
+自动任务由认证上报下发 `action:"auto_ban",inspect:true|false`（其他字段同手动命令，TTL 至少 600 秒）。Agent 需本机 `allow_control` 及 `allow_auto_ban`；创建并验证 `iaudit-auto-<任务 UUID>` 非有状态快照、无到期时间，之后尝试停止。`/control/result` 自动任务可另含 `snapshot`（确切名称）、`evidence`（可选封禁前合法取证 schema）、`inspection_error`（固定错误码）；成功必须确认快照名称。结果请求上限 1 MiB + 4096 字节；手动结果字段保持不变。已下发的任务无法撤回，停用策略将阻止重发，但保留期限内回执通道。没有成功确认时不得声称已封禁。
+
+`abuse_cases[]` 字段 `id,target,created,finished,status,error,snapshot,reasons,ai_status,ai_report,inspection_error`。状态另支持 `cancelled`；每条原因含 `rule,window_minutes,threshold,observations,hits,value,first,last`，流量原因另含 `rx_bytes,tx_bytes`，`value` 为差值 GB，其他为命中峰值；`hits` 为成功采样次数或命中次数。`ai_status` 为 `disabled,pending,running,succeeded,failed,unavailable`。可选自动 AI 报告 `level:"auto_abuse"`，可 via `/audit/evidence` 读取已保存 `review_scope,abuse_context,inspection_error,ai_status` 和可用的实测进程证据；无合法进程证据则明确仅指标复核。AI 不参与封禁决策。
+
+归档排除 `abuse_observations` 数据，保留策略/案例历史，官方恢复流程关闭自动策略、清空临时观察与任务表；历史队列及 AI 请求不重放。节点撤销、重新绑定、历史清理和策略变化均关联观察或任务清理。演示模式不能启动自动封禁。
 
 ## 被控协议
 
@@ -93,7 +115,7 @@ Agent 只执行只读、范围验证的取证；`POST /inspection/result` 要求
 
 上报可附带 `host`（缺省 `{}`）：`mode` 为 `native` 或 `docker`，`record_peers` 为布尔值，数值字段有 `cpu`（整机 0–100）、`cores,uptime,load1,load5,load15,memory,memory_total,swap,swap_total,disk,disk_total,rx_rate,tx_rate,tcp`。仅保留最新整机快照，不叠加至实例流量。常驻 Agent 采集或上报失败后等待 30 秒再采集和上报一次，成功后按主控周期执行；不持久化积压数据。
 
-`project,name,status` 必填；未知数值可省略或为 null，禁止用 0 代替未知。`rx/tx` 为网卡累计，`*_bytes` 为本周期增量。`info` 只允许镜像、存储池、配额、CPU、内存和网卡展示字段。主控可补充 `cpu_pct`、`rx_pct`、`tx_pct` 作为套餐占用率。`processes` 为进程数，`tcp` 为 ESTABLISHED，`tcp_total` 不含监听，`syn` 为握手状态合计，`time_wait` 为等待关闭计时的数量。`listen` 为最多 128 个 TCP 监听端口，`listen_count` 是实际端口数。`src_count`、`dst_count` 为估计来源/去向的不同 IP 数量。仅在被控显式开启时提交 `src`、`dst`（各最多 16 个 IP 到并发数的映射），不提交原始连接表、载荷、密码或完整配置。
+`project,name,status` 必填；未知数值可省略或为 null，禁止用 0 代替未知。`rx/tx` 为网卡累计，`*_bytes` 为本周期增量。`info` 只允许镜像、存储池、配额、CPU、内存和网卡展示字段。主控可补充 `cpu_pct`、`rx_pct`、`tx_pct` 作为套餐占用率。`processes` 为进程数，`tcp` 为 ESTABLISHED，`new_tcp` 是连续有效采样中新增可观察的 ESTABLISHED 套接字数（不是全部真实短连接）；`sample_span` 为本次增量跨度秒数（向上取整，1–600），`tcp_total` 不含监听，`syn` 为握手状态合计，`time_wait` 为等待关闭计时的数量。`listen` 为最多 128 个 TCP 监听端口，`listen_count` 是实际端口数。`src_count`、`dst_count` 为估计来源/去向的不同 IP 数量。仅在被控显式开启时提交 `src`、`dst`（各最多 16 个 IP 到并发数的映射），不提交原始连接表、载荷、密码或完整配置。
 
 ### 被控控制能力与结果
 

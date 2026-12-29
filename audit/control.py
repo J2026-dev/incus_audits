@@ -18,6 +18,8 @@ ERROR_CODES = frozenset({
     'ownership_conflict', 'external_protection', 'unknown_start_time', 'state_conflict',
     'stop_not_confirmed', 'release_not_confirmed', 'resume_skipped', 'resume_not_confirmed',
     'config_changed', 'incus_rejected', 'incus_unavailable',
+    'auto_ban_disabled', 'snapshot_failed', 'snapshot_conflict', 'snapshot_unconfirmed',
+    'snapshot_unsupported', 'snapshot_missing', 'snapshot_cleanup_failed', 'policy_changed', 'node_rebound', 'cancelled', 'history_purged',
 })
 
 
@@ -100,8 +102,9 @@ def enqueue(db, data):
     return dict(id=ident, action=action, status='pending', error=None, expires=expires)
 
 
-def dispatch(db, node, rows, *, deliver=True):
+def dispatch(db, node, rows, *, deliver=True, auto_fresh=False, allow_auto=True):
     """Revalidate against this report before sending; keep the same ID until an acknowledgement."""
+    from . import abuse
     ts = s.now()
     expire(db, ts)
     by_target = {target_of(r): r for r in rows}
@@ -111,38 +114,69 @@ def dispatch(db, node, rows, *, deliver=True):
         if uuid:
             counts[uuid] = counts.get(uuid, 0) + 1
     command = None
-    for task in db.execute("SELECT * FROM commands WHERE node=? AND status='pending' ORDER BY seq", (node,)).fetchall():
+    for task in db.execute("SELECT * FROM commands WHERE node=? AND status='pending' "
+                           "ORDER BY CASE WHEN action='auto_ban' THEN 1 ELSE 0 END,seq", (node,)).fetchall():
+        automatic = task['action'] == 'auto_ban'
+        extra = {}
+        if automatic:
+            # A policy may have been disabled after delivery. Do not resend such
+            # a command, but leave its result channel open until expiry.
+            if not allow_auto or not auto_fresh:
+                continue
+            extra = abuse.dispatch_info(db, task)
+            if extra is None:
+                if task['delivered'] is None:
+                    db.execute("UPDATE commands SET status='cancelled',error='policy_changed',finished=? WHERE id=?", (ts, task['id']))
+                continue
         instance = by_target.get(task['target'])
         error = None
         if not instance or instance.get('uuid') != task['uuid'] or counts.get(task['uuid']) != 1:
             error = 'identity_changed'
-        elif instance.get('ban_capable') is not True:
+        elif instance.get('ban_capable') is not True or (automatic and instance.get('auto_ban_capable') is not True):
             error = 'not_capable'
-        elif task['delivered'] is None and instance['ban'] == (task['action'] == 'ban'):
+        elif task['delivered'] is None and (instance['ban'] == (task['action'] in ('ban','auto_ban')) or
+                                             (automatic and instance['status'] != 'Running')):
             error = 'state_changed'
         if error:
-            db.execute("UPDATE commands SET status='cancelled',error=?,finished=? WHERE id=?", (error, ts, task['id']))
+            if automatic and task['delivered'] is not None:
+                # The Agent could already have taken a snapshot or stopped the
+                # instance; do not retry, but allow its in-flight result.
+                db.execute('UPDATE abuse_cases SET dispatch_allowed=0 WHERE id=?', (task['id'],))
+            else:
+                db.execute("UPDATE commands SET status='cancelled',error=?,finished=? WHERE id=?", (error, ts, task['id']))
         elif deliver and command is None:
             # A delivered task might already have changed the state; repeat the same command
             # rather than infer success from the snapshot or issue a different command ID.
             db.execute('UPDATE commands SET delivered=coalesce(delivered,?) WHERE id=?', (ts, task['id']))
             command = dict(id=task['id'], project=instance['project'], name=instance['name'],
-                           uuid=task['uuid'], action=task['action'], expires=task['expires'])
+                           uuid=task['uuid'], action=task['action'], expires=task['expires'], **extra)
+            if automatic:
+                abuse.sent(db, task['id'])
+    if allow_auto:
+        abuse.reconcile(db, ts, node)
     return command
 
 
-def result(db, token, data):
+def result(db, token, data, *, allow_auto=True):
     """Agent acknowledgement. Only the current enrollment and a delivered task can match."""
     node = db.execute('SELECT id,name FROM nodes WHERE hash=?', (s.digest(token),)).fetchone()
     if not node:
         raise s.Denied
-    s.require({'id', 'ok'} <= data.keys() <= {'id', 'ok', 'error'} and type(data['ok']) is bool)
+    s.require({'id', 'ok'} <= data.keys() and type(data['ok']) is bool)
     ident = identity(data['id'])
     s.require(ident)
     task = db.execute('SELECT * FROM commands WHERE id=? AND node=?', (ident, node['id'])).fetchone()
     if not task:
         raise s.Denied  # do not expose whether another node owns the ID
     s.require(task['delivered'] is not None, '操作尚未下发')
+    from . import abuse
+    automatic = task['action'] == 'auto_ban'
+    if automatic and not allow_auto:
+        raise s.Denied
+    if not automatic:
+        s.require(set(data) <= {'id','ok','error'})
+    else:
+        s.require(set(data) <= {'id','ok','error','snapshot','evidence','inspection_error'})
     raw = data.get('error')
     if raw is not None:
         s.require(isinstance(raw, str) and len(raw) <= 128 and (not raw or raw.isprintable()))
@@ -157,8 +191,14 @@ def result(db, token, data):
     ts = s.now()
     s.require(task['status'] in ('pending', 'expired') and ts < task['expires'] + ACK_GRACE,
               '操作已取消或超过结果接收期限')
+    details = abuse.validate_result(db, task, data, ts) if automatic else None
     db.execute('UPDATE commands SET status=?,error=?,finished=? WHERE id=?', (status, error, ts, ident))
-    s.log(db, f"手动操作{'成功' if data['ok'] else '失败'} · {node['name']} · {task['target']} · {task['action']}")
+    if automatic:
+        abuse.finish(db, task, node['name'], status, error, ts, details)
+    else:
+        if task['action'] == 'unban' and data['ok']:
+            abuse.reset_observations(db, task['node'], task['uuid'])
+        s.log(db, f"手动操作{'成功' if data['ok'] else '失败'} · {node['name']} · {task['target']} · {task['action']}")
     return {'ok': True}
 
 

@@ -1,9 +1,10 @@
 """Admin-only read-only preview and matching transactional deletion of historical rows."""
 from .database import Postgres
+from . import abuse
 from .store import log, now, number, require
 
 # The timestamp defines membership. A trend covers an entire hour, not one instant.
-HISTORY = {'samples': 'ts', 'hourly': 'hour', 'events': 'ended', 'reports': 'ts'}
+HISTORY = {'samples': 'ts', 'hourly': 'hour', 'events': 'ended', 'reports': 'ts', 'abuse_cases': 'finished'}
 
 
 def scope(db, data):
@@ -17,6 +18,12 @@ def scope(db, data):
         if node:
             where += ' AND node=?'
             args.append(node)
+        if table == 'abuse_cases':
+            # An expired but delivered task can still acknowledge until the
+            # grace deadline; don't erase its outcome correlation prematurely.
+            where += " AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.id=abuse_cases.id AND c.status='expired' "
+            where += 'AND c.delivered IS NOT NULL AND c.expires+300>?)'
+            args.append(now())
         yield table, field, where, args
 
 
@@ -54,6 +61,14 @@ def purge(db, data):
         where += ' AND node=?'
         args.append(data['node'])
     db.execute(f'DELETE FROM inspection_jobs WHERE {where}', args)
+    # Do not let a previously collected abuse window trigger a new action
+    # after the administrator cleans related history. Already delivered work
+    # cannot be recalled; retain its ability to send an acknowledgement.
+    node = data['node'] or None
+    abuse.cancel_waiting(db, node, 'history_purged')
+    abuse.reset_observations(db, node)
+    db.execute('UPDATE abuse_policies SET updated=?' + (' WHERE node=?' if node else ''),
+               (now(), node) if node else (now(),))
     label = f"节点 #{data['node']}" if data['node'] else '全部节点'
     log(db, f"清除历史 · {label} · [{data['start']}, {data['end']}) · {sum(counts.values())} 条")
     return dict(deleted=counts)

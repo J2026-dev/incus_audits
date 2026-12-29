@@ -1,12 +1,13 @@
 """Incus sampler with independently opted-in control and read-only inspection."""
 import argparse
-from collections import Counter
+from collections import Counter, OrderedDict
 import ipaddress
 import sys
 import getpass
 import http.client
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import platform
@@ -18,7 +19,11 @@ from urllib.parse import urlencode, urlsplit
 
 from agent_inspection import InspectionError, collect as collect_inspection
 
-VERSION = '0.6.0'
+VERSION = '0.7.0'
+TCP_ID_LIMIT = 10000
+TCP_BASELINE_LIMIT = 100000
+RESULT_CACHE_LIMIT = 4
+MAX_SAMPLE_SPAN = 600
 RETRY_SECONDS = 30
 SOCKET = os.getenv('IA_INCUS_SOCKET', '/var/lib/incus/unix.socket')
 
@@ -95,21 +100,26 @@ def socket_count(pid, proto, root=Path('/proc')):
     return total
 
 
-def tcp_profile(pid, root=Path('/proc'), record_peers=False):
+def tcp_profile(pid, root=Path('/proc'), record_peers=False, identities=None):
     """Read namespace-local TCP tables once. Listener matching is directional estimation."""
     if type(pid) is not int or pid <= 0:
         return {}
     folder = root / str(pid) / 'net'
     listeners, established = set(), []
+    observed = set() if identities is not None else None
+    families = set()
     counts = dict(tcp=0, syn=0, time_wait=0, tcp_total=0)
     for suffix in ('', '6'):
         try:
             with (folder / ('tcp' + suffix)).open('rb') as f:
-                next(f, None)
+                if next(f, None) is None:
+                    return {}
+                families.add(suffix)
                 for i, line in enumerate(f):
                     if i >= 50000:
                         return {}
-                    local, remote, state = line.split(None, 4)[1:4]
+                    fields = line.split()
+                    local, remote, state = fields[1:4]
                     port = int(local.split(b':')[1], 16)
                     if state == b'0A':
                         listeners.add(port)
@@ -117,6 +127,16 @@ def tcp_profile(pid, root=Path('/proc'), record_peers=False):
                     counts['tcp_total'] += 1
                     if state == b'01':
                         established.append((port, remote.split(b':')[0]))
+                        if observed is not None:
+                            # Socket inode distinguishes reused endpoint tuples. Invalid
+                            # identities invalidate only the abuse metric, not TCP count.
+                            inode = fields[9] if len(fields) > 9 else b''
+                            identity = (suffix, local, remote, inode)
+                            if (not inode.isdigit() or int(inode) <= 0 or identity in observed or
+                                    len(observed) >= TCP_ID_LIMIT):
+                                observed = None
+                            else:
+                                observed.add(identity)
                     elif state in (b'02', b'03', b'0C'):
                         counts['syn'] += 1
                     elif state == b'06':
@@ -142,6 +162,8 @@ def tcp_profile(pid, root=Path('/proc'), record_peers=False):
                 address = ipaddress.ip_address(packed)
                 ip = str(getattr(address, 'ipv4_mapped', None) or address)
                 counts[key][ip] = counts[key].get(ip, 0) + n
+    if identities is not None and observed is not None:
+        identities.append((observed, families))
     return counts
 
 
@@ -248,6 +270,8 @@ class HostSampler:
 # No controller-supplied paths, config keys, timeouts, or Incus operation URLs.
 PROTECTION = 'security.protection.start'
 MARKER = 'user.incus-audits.ban'
+SNAPSHOT_MARKER = 'user.incus-audits.auto-snapshot'
+SNAPSHOT_NO_EXPIRY = '0001-01-01T00:00:00Z'
 CONTROL_EXTENSION = 'instance_protection_start'
 STOP_SECONDS = 20
 WAIT_SECONDS = 35
@@ -346,6 +370,13 @@ def eligible(item, member):
             isinstance(item.get('expanded_config'), dict) and item.get('status') in ('Running', 'Stopped'))
 
 
+def auto_network_eligible(item):
+    # Standard Incus containers normally have their own network namespace.
+    # An arbitrary raw LXC override can share/change that namespace: never
+    # automatically punish a container based on those ambiguous metrics.
+    return not (local_config(item).get('raw.lxc') or expanded_config(item).get('raw.lxc'))
+
+
 def ban_fields(item, member, enabled):
     marker = managed_marker(item)
     started = item.get('last_used_at')
@@ -392,7 +423,7 @@ class InstanceControl:
             raise ControlError('identity_mismatch')
         if self.member is not None and item.get('location') != self.member:
             raise ControlError('not_local')
-        if not eligible(item, self.member):
+        if not eligible(item, self.member) or (self.command['action'] == 'auto_ban' and not auto_network_eligible(item)):
             raise ControlError('ineligible')
         # An absent or wildcard If-Match would turn this into an unguarded write.
         if not isinstance(etag, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}|"[A-Za-z0-9_-]{1,128}"', etag):
@@ -402,6 +433,9 @@ class InstanceControl:
     def write(self, method, suffix, data, etag):
         self.check_expiry()
         body, _ = incus_request(method, self.path(suffix), self.sock, data, etag)
+        self.wait_operation(body, suffix)
+
+    def wait_operation(self, body, suffix):
         if body.get('type') == 'sync' and body.get('status_code') == 200:
             if suffix:  # Runtime changes use an asynchronous operation.
                 raise ControlError('invalid_operation')
@@ -434,6 +468,9 @@ class InstanceControl:
 
     def ban(self):
         item, etag = self.read()
+        if (self.command['action'] == 'auto_ban' and
+                (SNAPSHOT_MARKER in expanded_config(item) or SNAPSHOT_MARKER in local_config(item))):
+            raise ControlError('snapshot_conflict')
         marker = managed_marker(item)
         if marker is None:
             if not marker_absent(item):
@@ -474,6 +511,104 @@ class InstanceControl:
         if item['status'] != 'Stopped':
             raise ControlError('stop_not_confirmed')
 
+    def snapshot_owner(self, item):
+        expected = marker_json(dict(task=self.command['id'], uuid=self.command['uuid']))
+        cfg, expanded = local_config(item), expanded_config(item)
+        if SNAPSHOT_MARKER not in cfg and SNAPSHOT_MARKER not in expanded:
+            return False
+        if cfg.get(SNAPSHOT_MARKER) != expected or expanded.get(SNAPSHOT_MARKER) != expected:
+            raise ControlError('snapshot_conflict')
+        return True
+
+    def get_snapshot(self, name):
+        try:
+            return incus_get(self.path('/snapshots/' + name), self.sock)
+        except IncusHTTPError as exc:
+            if exc.status != 404:
+                raise
+            return None
+
+    def owned_snapshot(self, snapshot, name):
+        # Incus copies local config into snapshots; no parent description or
+        # unrelated metadata is modified. Only our exact marker proves ownership.
+        if (not isinstance(snapshot, dict) or snapshot.get('name') != name or
+                snapshot.get('stateful') is not False or
+                snapshot.get('expires_at') != SNAPSHOT_NO_EXPIRY or
+                not self.snapshot_owner(snapshot)):
+            raise ControlError('snapshot_conflict')
+
+    def cleanup_snapshot_marker(self):
+        item, etag = self.read()
+        if not self.snapshot_owner(item):
+            return
+        self.patch({SNAPSHOT_MARKER: ''}, etag)
+        item, _ = self.read()
+        if self.snapshot_owner(item):
+            raise ControlError('snapshot_cleanup_failed')
+
+    def auto_snapshot(self, result):
+        self.check_expiry()
+        item, etag = self.read()
+        marker = managed_marker(item)
+        if marker is not None:
+            self.require_owned(item, marker)
+            if marker['task'] != self.command['id']:
+                raise ControlError('ownership_conflict')
+        elif not marker_absent(item) or not externally_unprotected(item):
+            raise ControlError('ownership_conflict')
+        if not ban_fields(item, self.member, True)['ban_capable']:
+            raise ControlError('ineligible')
+        name = 'iaudit-auto-' + self.command['id']
+        prepared = self.snapshot_owner(item)
+        snapshot = self.get_snapshot(name)
+        if snapshot is not None:
+            self.owned_snapshot(snapshot, name)
+            result['snapshot'] = name
+            if prepared:
+                self.cleanup_snapshot_marker()
+            return
+        # Never take an after-the-fact snapshot of a previously banned instance.
+        # A leftover preparation marker without a snapshot may also mean an
+        # earlier POST is still running. Do not start or clean up a second attempt.
+        if marker is not None or prepared:
+            raise ControlError('snapshot_missing')
+        safe_cleanup = True
+        try:
+            item, etag = self.read()
+            if self.snapshot_owner(item) or not marker_absent(item) or not externally_unprotected(item):
+                raise ControlError('snapshot_conflict')
+            self.patch({SNAPSHOT_MARKER: marker_json(dict(task=self.command['id'], uuid=self.command['uuid']))}, etag)
+            item, etag = self.read()
+            if not self.snapshot_owner(item) or not marker_absent(item) or not externally_unprotected(item):
+                raise ControlError('snapshot_conflict')
+            # Incus snapshot POST, like state PUT, may not enforce If-Match.
+            # Identity and ownership are read immediately before the mutation.
+            self.check_expiry()
+            safe_cleanup = False  # An ambiguous operation may still copy the marker.
+            try:
+                body, _ = incus_request('POST', self.path('/snapshots'), self.sock,
+                                        dict(name=name, stateful=False, expires_at=SNAPSHOT_NO_EXPIRY), etag)
+            except IncusHTTPError as exc:
+                # A definitive request rejection means no operation was started.
+                safe_cleanup = 400 <= exc.status < 500 and exc.status != 408
+                raise
+            try:
+                self.wait_operation(body, '/snapshots')
+            except ControlError as exc:
+                safe_cleanup = str(exc) == 'operation_failed'
+                raise
+            safe_cleanup = True
+            snapshot = self.get_snapshot(name)
+            if snapshot is None:
+                raise ControlError('snapshot_missing')
+            self.owned_snapshot(snapshot, name)
+            result['snapshot'] = name
+        finally:
+            # Never remove a marker on ambiguous operation completion, expiry,
+            # or lost identity. An unexpired replay can verify an owned snapshot.
+            if safe_cleanup:
+                self.cleanup_snapshot_marker()
+
     def unban(self):
         item, etag = self.read()
         marker = managed_marker(item)
@@ -509,7 +644,8 @@ class InstanceControl:
                 raise ControlError('resume_not_confirmed') from None
 
 
-def control_result(sock, command, allow_control, rows):
+def control_result(sock, command, allow_control, rows, allow_auto_ban=False,
+                   allow_inspection=False, proc_root=Path('/proc')):
     """Return an acknowledgement for a valid task ID, even when control is denied."""
     if not isinstance(command, dict) or not valid_id(command.get('id')):
         return None
@@ -517,17 +653,37 @@ def control_result(sock, command, allow_control, rows):
     try:
         if allow_control is not True:
             raise ControlError('control_disabled')
-        if (command.get('action') not in ('ban', 'unban') or not valid_name(command.get('project')) or
+        auto = command.get('action') == 'auto_ban'
+        if auto and allow_auto_ban is not True:
+            raise ControlError('auto_ban_disabled')
+        if (command.get('action') not in ('ban', 'unban', 'auto_ban') or not valid_name(command.get('project')) or
                 not valid_name(command.get('name')) or not valid_uuid(command.get('uuid')) or
                 type(command.get('expires')) is not int):
+            raise ControlError('invalid_command')
+        if auto and (not valid_uuid(command['id']) or type(command.get('inspect')) is not bool):
             raise ControlError('invalid_command')
         if time.time() >= command['expires']:
             raise ControlError('expired')
         matches = [row for row in rows if isinstance(row, dict) and row.get('uuid') == command['uuid']]
         if len(matches) != 1 or (matches[0].get('project'), matches[0].get('name')) != (command['project'], command['name']):
             raise ControlError('not_reported')
+        if auto and matches[0].get('auto_ban_capable') is not True:
+            raise ControlError('ineligible')
         control = InstanceControl(sock, command)
-        if command['action'] == 'ban':
+        if auto:
+            control.auto_snapshot(result)
+            if command['inspect']:
+                try:
+                    evidence = inspection_result(sock, command, allow_inspection, rows, proc_root)
+                    if evidence and evidence.get('ok') is True:
+                        result['evidence'] = evidence['evidence']
+                    else:
+                        result['inspection_error'] = evidence.get('error', 'inspection_failed') if evidence else 'inspection_failed'
+                except Exception:
+                    result['inspection_error'] = 'inspection_failed'
+            control.check_expiry()
+            control.ban()
+        elif command['action'] == 'ban':
             control.ban()
         else:
             control.unban()
@@ -619,6 +775,8 @@ class Sampler:
         self.record_peers = False
         self.allow_control = self.control_available = False
         self.allow_inspection = self.inspection_available = False
+        self.allow_auto_ban = False
+        self.tcp_previous = {}
 
     def collect(self):
         info = incus_get('/1.0', self.sock)
@@ -638,8 +796,24 @@ class Sampler:
         return self.measure(entries, member, time.monotonic())
 
     def measure(self, entries, member, now):
-        rows, baseline = [], {}
-        for item in entries:
+        rows, baseline, tcp_baseline = [], {}, {}
+        tcp_budget = TCP_BASELINE_LIMIT
+        local_entries = [item for item in entries if item.get('type') == 'container' and
+                         (not member or item.get('location') == member)]
+        pid_counts, net_counts, net_ids = Counter(), Counter(), {}
+        host_net = None
+        if self.allow_auto_ban:
+            try: host_net = os.readlink(self.proc_root / '1' / 'ns' / 'net')
+            except OSError: pass
+            for item in local_entries:
+                pid = (item.get('state') or {}).get('pid')
+                if type(pid) is not int or pid <= 1: continue
+                pid_counts[pid] += 1
+                try:
+                    net_ids[pid] = os.readlink(self.proc_root / str(pid) / 'ns' / 'net')
+                    net_counts[net_ids[pid]] += 1
+                except OSError: pass
+        for item in local_entries:
             if item['type'] != 'container' or (member and item.get('location') != member):
                 continue
             state = item.get('state') or {}
@@ -647,6 +821,12 @@ class Sampler:
             status = state.get('status') or item.get('status') or 'Unknown'
             row = dict(name=name, project=project, status=status, ips=[])
             row.update(ban_fields(item, member, self.allow_control and self.control_available))
+            pid = state.get('pid')
+            net = net_ids.get(pid)
+            isolated = (status != 'Running' or (type(pid) is int and pid > 1 and pid_counts[pid] == 1 and
+                        (net is None or (net != host_net and net_counts[net] == 1))))
+            row['auto_ban_capable'] = bool(self.allow_auto_ban is True and row['ban_capable'] and
+                                            isolated and auto_network_eligible(item))
             row['inspect_capable'] = bool(self.allow_inspection is True and self.inspection_available and
                                           status == 'Running' and instance_uuid(item) is not None and
                                           valid_name(name) and valid_name(project))
@@ -660,20 +840,35 @@ class Sampler:
             disk = disks.get(root) or {}
             row.update(processes=available(state.get('processes')), memory=available(memory.get('usage')), memory_total=size_bytes(row['info'].get('memory_limit')) or available(memory.get('total')) or None,
                        disk=available(disk.get('usage')), disk_total=size_bytes(row['info'].get('quota')) or available(disk.get('total')) or None)
+            identities = []
             if self.connections:
-                row.update(tcp_profile(pid, self.proc_root, self.record_peers))
+                row.update(tcp_profile(pid, self.proc_root, self.record_peers, identities))
                 row['udp'] = socket_count(pid, 'udp', self.proc_root)
             interfaces = {k: v for k, v in (state.get('network') or {}).items()
                           if k != 'lo' and v.get('type') != 'loopback'}
             row['ips'] = [a['address'] for v in interfaces.values() for a in v.get('addresses') or []
                           if a.get('scope') not in ('local', 'link')][:32]
             cpu = available((state.get('cpu') or {}).get('usage'))
-            key = (project, name, pid, state.get('started_at'))
+            started = state.get('started_at') or item.get('last_used_at')
+            uuid = instance_uuid(item)
+            key = (project, name, pid, started, uuid)
+            incarnation_known = (uuid is not None and type(pid) is int and pid > 0 and
+                                 isinstance(started, str) and bool(started))
             at, last_cpu, last_net = self.previous.get(key, (now, None, {}))
             elapsed = now - at
             used = delta(cpu, last_cpu)
             if used is not None and elapsed > 0:
                 row['cpu'] = round(used / elapsed / 1e7, 2)
+            span_valid = incarnation_known and 0 < elapsed <= MAX_SAMPLE_SPAN
+            if incarnation_known and identities:
+                current, families = identities[0]
+                cost = max(1, len(current))
+                if cost <= tcp_budget:
+                    tcp_budget -= cost
+                    previous = self.tcp_previous.get(key)
+                    if span_valid and previous is not None and previous[0] == at and previous[2] == families:
+                        row['new_tcp'] = len(current - previous[1])
+                    tcp_baseline[key] = (now, current, families)
             net = {}
             for direction, counter in [('rx', 'bytes_received'), ('tx', 'bytes_sent')]:
                 values = {k: available((v.get('counters') or {}).get(counter)) for k, v in interfaces.items()}
@@ -686,8 +881,11 @@ class Sampler:
                 if elapsed > 0 and values.keys() == old.keys() and None not in changes:
                     row[direction + '_bytes'] = sum(changes)
                     row[direction + '_rate'] = round(sum(changes) / elapsed, 2)
+            if span_valid and any(metric in row for metric in ('rx_bytes', 'tx_bytes', 'new_tcp')):
+                row['sample_span'] = math.ceil(elapsed)
             baseline[key] = (now, cpu, net)
         self.previous = baseline
+        self.tcp_previous = tcp_baseline
         return rows
 
 
@@ -716,9 +914,13 @@ def set_local_authorization(path, key, enabled):
     config = json.loads(path.read_text(encoding='utf-8'))
     if not isinstance(config, dict) or not all(isinstance(config.get(k), str) and config[k] for k in ('url', 'token')):
         raise ValueError('Expected an existing paired agent configuration')
-    if key not in ('allow_control', 'allow_inspection'):
+    if key not in ('allow_control', 'allow_inspection', 'allow_auto_ban'):
         raise ValueError('Unknown authorization')
+    if key == 'allow_auto_ban' and enabled is True and config.get('allow_control') is not True:
+        raise ValueError('Automatic bans require local control authorization')
     config[key] = enabled is True
+    if key == 'allow_control' and enabled is not True and 'allow_auto_ban' in config:
+        config['allow_auto_ban'] = False
     tmp = tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False)
     try:
         with tmp:
@@ -738,6 +940,10 @@ def set_inspection_config(path, enabled):
     set_local_authorization(path, 'allow_inspection', enabled)
 
 
+def set_auto_ban_config(path, enabled):
+    set_local_authorization(path, 'allow_auto_ban', enabled)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=Path, default=Path('/etc/incus-audits/agent.json'))
@@ -748,6 +954,8 @@ def main():
     control_flags.add_argument('--disable-control', action='store_true')
     control_flags.add_argument('--enable-inspection', action='store_true')
     control_flags.add_argument('--disable-inspection', action='store_true')
+    control_flags.add_argument('--enable-auto-ban', action='store_true')
+    control_flags.add_argument('--disable-auto-ban', action='store_true')
     parser.add_argument('--record-peers', action='store_true')
     parser.add_argument('--socket', default=SOCKET)
     parser.add_argument('--detect-socket', nargs='+')
@@ -756,10 +964,13 @@ def main():
     parser.add_argument('--probe', action='store_true')
     parser.add_argument('--once', action='store_true')
     args = parser.parse_args()
-    if args.enable_control or args.disable_control or args.enable_inspection or args.disable_inspection:
+    if (args.enable_control or args.disable_control or args.enable_inspection or args.disable_inspection or
+            args.enable_auto_ban or args.disable_auto_ban):
         if args.pair or args.rebind or args.detect_socket or args.probe or args.once:
             parser.error('Authorization changes cannot be combined with other modes')
-        if args.enable_inspection or args.disable_inspection:
+        if args.enable_auto_ban or args.disable_auto_ban:
+            set_auto_ban_config(args.config, args.enable_auto_ban)
+        elif args.enable_inspection or args.disable_inspection:
             set_inspection_config(args.config, args.enable_inspection)
         else:
             set_control_config(args.config, args.enable_control)
@@ -787,7 +998,7 @@ def main():
         code = getpass.getpass('配对码: ').strip()
         result = post(args.pair, '/api/v1/enroll', code, {})
         with args.config.open('x') as f:
-            json.dump(dict(url=args.pair, token=result['token'], record_peers=args.record_peers, allow_control=False, allow_inspection=False), f)
+            json.dump(dict(url=args.pair, token=result['token'], record_peers=args.record_peers, allow_control=False, allow_inspection=False, allow_auto_ban=False), f)
         return
     sampler = Sampler(args.socket, not args.no_connections, args.proc_root)
     host = HostSampler(args.proc_root, os.getenv('IA_DISK_ANCHOR', '/'))
@@ -805,9 +1016,34 @@ def main():
     run(sampler, host, config, args.once)
 
 
+def cached_control_result(cache, sampler, command, rows):
+    if not isinstance(command, dict) or command.get('action') != 'auto_ban':
+        return control_result(sampler.sock, command, sampler.allow_control, rows)
+    ident = command.get('id')
+    if not valid_uuid(ident):
+        return control_result(sampler.sock, command, sampler.allow_control, rows, sampler.allow_auto_ban,
+                              sampler.allow_inspection, sampler.proc_root)
+    canonical = {key: command.get(key) for key in ('id', 'project', 'name', 'uuid', 'action', 'expires', 'inspect')}
+    if ident in cache:
+        prior, acknowledgement = cache[ident]
+        if prior != canonical or any(type(prior[k]) is not type(v) for k, v in canonical.items()):
+            return {'id': ident, 'ok': False, 'error': 'invalid_command'}
+        return acknowledgement
+    acknowledgement = control_result(sampler.sock, command, sampler.allow_control, rows,
+                                     sampler.allow_auto_ban, sampler.allow_inspection, sampler.proc_root)
+    if acknowledgement is not None and all(type(v) in (str, int, bool) and
+            (not isinstance(v, str) or len(v) <= 255) for v in canonical.values()):
+        cache[ident] = (canonical, acknowledgement)
+        if len(cache) > RESULT_CACHE_LIMIT:
+            cache.popitem(last=False)
+    return acknowledgement
+
+
 def run(sampler, host, config, once=False):
     sampler.allow_control = config.get('allow_control') is True
     sampler.allow_inspection = config.get('allow_inspection') is True
+    sampler.allow_auto_ban = config.get('allow_auto_ban') is True and sampler.allow_control
+    cache = OrderedDict()
     while True:
         try:
             rows = sampler.collect()
@@ -824,13 +1060,15 @@ def run(sampler, host, config, once=False):
             for path, handler in (
                 ('/api/v1/inspection/result', lambda: inspection_result(
                     sampler.sock, result.get('inspection'), sampler.allow_inspection, rows, sampler.proc_root)),
-                ('/api/v1/control/result', lambda: control_result(
-                    sampler.sock, result.get('command'), sampler.allow_control, rows)),
+                ('/api/v1/control/result', lambda: cached_control_result(
+                    cache, sampler, result.get('command'), rows)),
             ):
                 try:
                     acknowledgement = handler()
                     if acknowledgement is not None:
                         post(config['url'], path, config['token'], acknowledgement)
+                        if path == '/api/v1/control/result':
+                            cache.pop(acknowledgement['id'], None)  # release potentially large process evidence
                 except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
                     task_error = exc
             if task_error is not None:
@@ -843,6 +1081,9 @@ def run(sampler, host, config, once=False):
             if once:
                 raise
             wait = RETRY_SECONDS
+            # A lost or failed sample breaks the consecutive-observation baseline.
+            sampler.previous.clear()
+            sampler.tcp_previous.clear()
             logging.warning('Sample/report failed (%s); retrying in %ds', type(e).__name__, wait)
         time.sleep(wait)
 

@@ -123,6 +123,10 @@ if [[ $mode != controller ]]; then
         read -rp '允许主控管理员手动封禁/解封本机容器？使用 Incus 启动保护并尝试安全停机，默认只读。[y/N] ' allow_control
         if [[ $allow_control == y || $allow_control == Y ]]; then
             python3 -B agent.py --config "$conf/sampler/agent.json" --enable-control
+            read -rp '另行允许主控按滥用策略自动封禁本机容器（无需逐次确认，可能导致停机）？默认关闭，输入 ENABLE 开启：' allow_auto_ban
+            if [[ $allow_auto_ban == ENABLE ]]; then
+                python3 -B agent.py --config "$conf/sampler/agent.json" --enable-auto-ban
+            fi
         fi
         read -rp '允许主控按需读取本机容器进程及聚合连接取证（不上传原始参数、路径、环境变量或对端 IP）？默认关闭。[y/N] ' allow_inspection
         if [[ $allow_inspection == y || $allow_inspection == Y ]]; then
@@ -130,7 +134,7 @@ if [[ $mode != controller ]]; then
             python3 -B agent.py --config "$conf/sampler/agent.json" --enable-inspection
         fi
     else
-        echo '保留已配对的主控地址、令牌和本机授权。可用 sudo iaudit control-enable 或 inspection-enable 按需授权。'
+        echo '保留已配对的主控地址、令牌和本机授权。可用 sudo iaudit control-enable 或 inspection-enable 按需授权。自动封禁默认关闭，需在手动授权后另行执行 sudo iaudit auto-ban-enable。'
     fi
 fi
 printf '%s\n' "$mode" > "$conf/mode"

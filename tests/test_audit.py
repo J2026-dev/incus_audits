@@ -247,7 +247,7 @@ class Store(unittest.TestCase):
                 db.execute('INSERT INTO events(node,ended) VALUES(?,NULL)', (node,))
             db.execute('INSERT INTO reports(ts) VALUES(4000)')
             counts = storage.preview(db, scope)['counts']
-            self.assertEqual(counts, dict(samples=2,hourly=1,events=1,reports=1))
+            self.assertEqual(counts, dict(samples=2,hourly=1,events=1,reports=1,abuse_cases=0))
             self.assertEqual(storage.preview(db, dict(scope, start=3601))['counts']['hourly'], 0)
             for invalid in [dict(node=9),dict(start=7200),dict(node=False),dict(end=s.now()+7200)]:
                 with self.assertRaises(ValueError):

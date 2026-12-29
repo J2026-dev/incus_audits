@@ -54,6 +54,7 @@ const mobile = {
   settings: "设置",
 };
 const levels = { process: "进程快照", snapshot: "指标快照（旧版）", hour: "1 小时趋势", day: "24 小时复核" };
+const reportLevel = level => level === "auto_abuse" ? "自动滥用处置" : levels[level] || level;
 const fields = {
   quota_pct: "套餐占用率 (%)",
   cpu: "CPU 单核使用率 (%)",
@@ -166,7 +167,9 @@ async function refresh() {
   } catch (e) {
     if (state) {
       dashboardReady = false;
-      document.querySelectorAll("[data-action=containerControl]").forEach(b => { b.disabled = true; b.title = "主控连接中断"; });
+      document.querySelectorAll("[data-action=containerControl], [data-action=abusePolicy]").forEach(b => { b.disabled = true; b.title = "主控连接中断"; });
+      if ($("[data-abuse-local]")) $("[data-abuse-local]").textContent = "数据过期，本机能力待核实";
+      if ($("[data-abuse-health]")) $("[data-abuse-health]").textContent = "待核实";
       $("#health").textContent = "主控连接中断";
       $("#stamp").textContent = "数据已过期";
     } else if ($("#login").hidden) {
@@ -363,8 +366,8 @@ function nodes() {
   <div id="sort-bar" role="group" aria-label="实例排序">${sortButtons()}</div><div class="scroll" id="instances">${instances()}</div></section></div>`
   );
 }
-const controlLabels = { pending: "待下发", sent: "已下发", succeeded: "执行成功", failed: "执行失败", expired: "已过期" };
-const controlActions = { ban: "封禁", unban: "解封" };
+const controlLabels = { pending: "待下发", sent: "已下发", succeeded: "执行成功", failed: "执行失败", expired: "已过期", cancelled: "已取消" };
+const controlActions = { ban: "封禁", unban: "解封", auto_ban: "自动封禁" };
 const controlAction = r => r.ban === true ? "unban" : "ban";
 function controlReason(n, r) {
   if (state.demo) return "演示模式不执行手动处置";
@@ -376,7 +379,7 @@ function controlReason(n, r) {
       r.uuid === "00000000-0000-0000-0000-000000000000" || typeof r.project !== "string" || !r.project ||
       typeof r.name !== "string" || !r.name || typeof r.ban !== "boolean") return "实例身份或受管封禁状态不可用";
   if (n.instances.filter(item => item.uuid === r.uuid).length !== 1) return "实例标识不唯一";
-  if (r.control && !["succeeded", "failed", "expired"].includes(r.control.status))
+  if (r.control && !["succeeded", "failed", "expired", "cancelled"].includes(r.control.status))
     return "已有未结束的控制请求，请等待节点确认";
   return "";
 }
@@ -385,12 +388,12 @@ function controlPanel(n, r, detailed = false) {
   const identity = esc(JSON.stringify(controlIdentity(n, r)));
   const managed = r.ban === true ? tag("受管封禁", "warn") : r.ban === false ? tag("未受管封禁", "gray") : tag("封禁状态未知", "gray");
   const outcome = c ? tag(`${controlActions[c.action] || "控制"} · ${controlLabels[c.status] || "状态未知"}`,
-    c.status === "succeeded" ? "" : ["failed", "expired"].includes(c.status) ? "warn" : "gray") : "";
+    c.status === "succeeded" ? "" : ["failed", "expired", "cancelled"].includes(c.status) ? "warn" : "gray") : "";
   return `<div class="container-control ${detailed ? "control-detail" : ""}">
-    ${detailed ? "<b>手动容器处置</b><small>仅显示 Agent 报告的受管封禁状态，下发请求不代表执行成功。</small>" : ""}
+    ${detailed ? `<b>容器处置</b><small>仅显示 Agent 报告的受管封禁状态，下发请求不代表执行成功。</small><small>本机自动封禁能力：${r.auto_ban_capable === true ? "已报告支持" : r.auto_ban_capable === false ? "未启用或不支持" : "未上报"} · 自动封禁后仍可手动解封。</small>` : ""}
     <div class="control-badges">${managed}${outcome}</div>
     ${c?.error ? `<small class="control-error">${esc(c.error)}</small>` : ""}
-    ${c?.status === "succeeded" && typeof r.ban === "boolean" && r.ban !== (c.action === "ban") ?
+    ${c?.status === "succeeded" && typeof r.ban === "boolean" && ["ban", "unban", "auto_ban"].includes(c.action) && r.ban !== (c.action !== "unban") ?
       '<small>最近请求已确认成功，但当前实例上报状态与请求结果不同，请刷新核对。</small>' : ""}
     ${detailed && c?.id ? `<small>请求 ID：${esc(c.id)}</small>` : ""}
     ${c?.expires ? `<small>请求有效期至 ${esc(date(c.expires))}</small>` : ""}
@@ -481,7 +484,7 @@ function instances() {
       return descending ? y - x : x - y;
     });
   return rows.length
-    ? `<table><thead><tr><th>容器 / 项目</th><th>CPU / 内存</th><th>系统盘</th><th>实时速率</th><th>连接</th><th>来源 / 去向 IP</th><th>累计收发</th><th>手动处置</th></tr></thead><tbody>${rows.map((r) => `<tr data-action="detail" data-id="${r.i}"><td>${btn(esc(r.name), "detail", r.i, "link")}<small class="dot ${r.status === "Running" ? "" : "off"}">${esc(r.project)} · ${esc(r.ips[0] || r.status)}</small></td><td>${unit(r.cpu, "%")}<small>${bytes(r.memory)}</small></td><td>${bytes(r.disk)}<small>/ ${bytes(r.disk_total)}</small></td><td>${r.speed == null ? "—" : bytes(r.speed)+"/s"}<small>↓ ${bytes(r.rx_rate)}/s<br>↑ ${bytes(r.tx_rate)}/s</small></td><td>${unit(r.connections)}<small>TCP ${unit(r.tcp)} · UDP ${unit(r.udp)}</small></td><td>${unit(r.src_count)} / ${unit(r.dst_count)}<small>${r.src || r.dst ? "查看已采集地址" : "仅数量或未采集"}</small></td><td>↓ ${bytes(r.rx)}<small>↑ ${bytes(r.tx)}</small></td><td class="control-cell">${controlPanel(n, r)}</td></tr>`).join("")}</tbody></table>`
+    ? `<table><thead><tr><th>容器 / 项目</th><th>CPU / 内存</th><th>系统盘</th><th>实时速率</th><th>连接</th><th>来源 / 去向 IP</th><th>累计收发</th><th>手动处置</th></tr></thead><tbody>${rows.map((r) => `<tr data-action="detail" data-id="${r.i}"><td>${btn(esc(r.name), "detail", r.i, "link")}<small class="dot ${r.status === "Running" ? "" : "off"}">${esc(r.project)} · ${esc(r.ips[0] || r.status)}</small></td><td>${unit(r.cpu, "%")}<small>${bytes(r.memory)}</small></td><td>${bytes(r.disk)}<small>/ ${bytes(r.disk_total)}</small></td><td>${r.speed == null ? "—" : bytes(r.speed)+"/s"}<small>↓ ${bytes(r.rx_rate)}/s<br>↑ ${bytes(r.tx_rate)}/s</small></td><td>${unit(r.connections)}<small>TCP ${unit(r.tcp)} · UDP ${unit(r.udp)}<br>新增 TCP ${unit(r.new_tcp)}</small></td><td>${unit(r.src_count)} / ${unit(r.dst_count)}<small>${r.src || r.dst ? "查看已采集地址" : "仅数量或未采集"}</small></td><td>↓ ${bytes(r.rx)}<small>↑ ${bytes(r.tx)}</small></td><td class="control-cell">${controlPanel(n, r)}</td></tr>`).join("")}</tbody></table>`
     : empty("没有匹配的容器");
 }
 function historyTable(result) {
@@ -583,7 +586,7 @@ function profile(n, r, archived = false) {
     "当前总速率":rate(sumPair(r.rx_rate, r.tx_rate)), "下行速率":rate(r.rx_rate), "上行速率":rate(r.tx_rate), CPU:unit(r.cpu,"%"),
     "累计接收":bytes(r.rx), "累计发送":bytes(r.tx), 内存:bytes(r.memory), 磁盘:bytes(r.disk),
     进程:unit(r.processes), "TCP 非监听":unit(r.tcp_total), "UDP 套接字":unit(r.udp), ESTABLISHED:unit(r.tcp),
-    TIME_WAIT:unit(r.time_wait), SYN:unit(r.syn), "来源 IP":unit(r.src_count), "去向 IP":unit(r.dst_count),
+    "新增 TCP（本次采样）":unit(r.new_tcp), TIME_WAIT:unit(r.time_wait), SYN:unit(r.syn), "来源 IP":unit(r.src_count), "去向 IP":unit(r.dst_count),
   };
   if (!archived) $("#net-metrics").innerHTML = Object.entries(metrics).map(([k,v]) => `<div><small>${k}</small><b>${v}</b></div>`).join("");
   let sequence = 0;
@@ -649,6 +652,133 @@ function detail(i) {
 function commandBox(text, key) {
   return `<div class="command-box"><code id="${key}">${text}</code>${btn("复制", "copy", key)}</div>`;
 }
+// The controller policy and the Agent's explicit local permission are separate gates.
+const abuseRules = {
+  traffic: { label: "上下行流量差", window_minutes: 60, threshold_gb: 50, description: "窗口内 |累计下行增量 − 累计上行增量| 严格 > 阈值（十进制 GB，1 GB = 10⁹ 字节）。" },
+  new_tcp: { label: "新增 TCP 连接", window_minutes: 30, threshold: 500, observations: 15, description: "每次采样中新观测到的 TCP 连接数 ≥ 阈值（不是 SYN 数）；仅统计完整落在窗口内的采样跨度，且命中次数严格 > 观察次数时触发。" },
+  tcp: { label: "已建立 TCP 连接", window_minutes: 30, threshold: 800, observations: 15, description: "每次采样连接数严格 > 阈值，且窗口内命中次数严格 > 观察次数。" },
+  src: { label: "不同来源 IP", window_minutes: 30, threshold: 100, observations: 30, description: "每次采样来源 IP 数严格 > 阈值，且窗口内命中次数严格 > 观察次数。" },
+  dst: { label: "不同去向 IP", window_minutes: 30, threshold: 100, observations: 30, description: "每次采样去向 IP 数严格 > 阈值，且窗口内命中次数严格 > 观察次数。" },
+};
+function abuseHealth(n) {
+  const running = n.instances.filter(r => r.status === "Running"), capable = running.filter(r => r.auto_ban_capable === true).length;
+  const unknown = running.filter(r => typeof r.auto_ban_capable !== "boolean").length;
+  const local = n.online && dashboardReady ? running.length ? capable ? `${capable} / ${running.length} 个运行实例已报告支持` : unknown === running.length ? "本机能力未上报" : "无运行实例报告支持" : "暂无运行实例，无法确认本机能力" : "节点离线或数据过期，本机能力待核实";
+  return {local, capable, running: running.length, unknown};
+}
+const abuseCaseLabels = { pending: "待处理", queued: "待下发", sent: "已下发", running: "处理中", processing: "处理中", succeeded: "自动封禁成功", banned: "自动封禁成功", failed: "处置失败", expired: "已过期", cancelled: "已取消", skipped: "已跳过", snapshot_failed: "快照失败", stop_failed: "停止失败" };
+const abuseAILabels = { pending: "等待 AI", queued: "等待 AI", running: "AI 分析中", sent: "取证已下发", inspecting: "正在取证", succeeded: "AI 已完成", completed: "AI 已完成", failed: "AI 分析失败", expired: "AI 已过期", cancelled: "AI 已取消", skipped: "未执行 AI", disabled: "未启用 AI", inspection_failed: "取证失败", not_requested: "未请求 AI", unavailable: "AI 不可用" };
+const knownStatus = (labels, value) => Object.hasOwn(labels, value) ? labels[value] : value || "未记录";
+const abuseTime = t => t ? date(t) : "—";
+const decimalGB = n => typeof n === "number" ? `${unit(n / 1e9, " GB")}（${n.toLocaleString()} B）` : "—";
+function abuseReason(reason) {
+  const rule = Object.hasOwn(abuseRules, reason.rule) ? abuseRules[reason.rule] : null, traffic = reason.rule === "traffic";
+  const threshold = `${reason.rule === "new_tcp" ? "≥" : ">"} ${reason.threshold ?? "—"}${traffic ? " GB" : ""}`;
+  return `<article class="abuse-reason"><b>${esc(rule?.label || reason.rule || "规则")}</b>${evidenceDetail({
+    "窗口（分钟）": reason.window_minutes, "阈值": threshold, "触发记录值": reason.value == null ? null : `${reason.value}${traffic ? " GB" : ""}`,
+    ...(traffic ? {"有效流量样本": reason.observations, "样本命中记录": reason.hits} : {"观察次数阈值（严格 >）": reason.observations, "窗口内命中次数": reason.hits}),
+    ...(reason.first || reason.last ? {"首个样本": abuseTime(reason.first), "末次样本": abuseTime(reason.last)} : {}),
+    ...(reason.rx_bytes != null || reason.tx_bytes != null ? {"窗口接收": decimalGB(reason.rx_bytes), "窗口发送": decimalGB(reason.tx_bytes)} : {})
+  })}</article>`;
+}
+function abuseCase(c) {
+  const reportId = typeof c.ai_report === "object" ? c.ai_report?.id : c.ai_report;
+  const report = reportId != null && state.reports?.find(r => String(r.id) === String(reportId));
+  const numericId = /^[1-9]\d*$/.test(String(reportId ?? "")) && Number.isSafeInteger(Number(reportId));
+  const reportBody = report?.body || (typeof c.ai_report === "object" ? c.ai_report?.body : !numericId && typeof c.ai_report === "string" ? c.ai_report : "");
+  const snapshot = c.snapshot || "—";
+  const failed = ["failed", "expired", "snapshot_failed", "stop_failed", "cancelled"].includes(c.status);
+  const succeeded = ["succeeded", "banned"].includes(c.status);
+  return `<details class="abuse-case"><summary><span><b>${esc(c.target || "未知实例")}</b><small>${esc(abuseTime(c.created))} · #${esc(c.id)}</small></span><span class="abuse-badges">${tag(knownStatus(abuseCaseLabels, c.status), failed ? "warn" : succeeded ? "" : "gray")}${tag(knownStatus(abuseAILabels, c.ai_status), ["failed", "inspection_failed", "unavailable"].includes(c.ai_status) ? "warn" : "gray")}</span></summary>
+    <div class="abuse-case-body">${evidenceDetail({"记录 ID": c.id, "目标": c.target, "创建时间": abuseTime(c.created), "完成时间": abuseTime(c.finished), "处置状态": knownStatus(abuseCaseLabels, c.status), "处置错误": c.error, "封禁前快照": snapshot, "AI 状态": knownStatus(abuseAILabels, c.ai_status), "取证错误": c.inspection_error, ...(numericId ? {"AI 报告 ID": reportId} : {})})}
+    ${c.error ? `<p class="note abuse-error">处置错误：${esc(c.error)}</p>` : ""}
+    ${c.inspection_error ? `<p class="note abuse-error">取证未完成：${esc(c.inspection_error)}</p>` : ""}
+    ${["failed", "inspection_failed"].includes(c.ai_status) ? '<p class="note abuse-error">AI 或取证未完成。规则命中记录仍可核查；如已保存进程证据，可继续读取，不代表 AI 已成功或无风险。</p>' : ""}
+    <div><b>触发原因 · ${Array.isArray(c.reasons) ? c.reasons.length : 0}</b><div class="abuse-reasons">${Array.isArray(c.reasons) && c.reasons.length ? c.reasons.map(abuseReason).join("") : "<p>未记录触发详情。</p>"}</div></div>
+    ${reportBody ? `<div class="report-ai"><div class="report-section-title"><h3>AI 报告 · 仅供参考</h3></div><div class="markdown">${markdown(reportBody)}</div></div>` : ""}
+    ${numericId ? `<section class="report-evidence"><div class="report-section-title"><h3>关联报告的封禁前证据</h3></div>${btn("读取已保存证据", "loadEvidence", reportId)}<div class="evidence-body" aria-live="polite"></div></section>` : ""}
+    <small>此记录仅表示当时的处置结果；当前状态请在实例详情核对，已受管封禁仍可手动解封。</small></div></details>`;
+}
+function abusePanel(n) {
+  const policy = n.abuse_policy, h = abuseHealth(n), cases = n.abuse_cases;
+  const ruleCount = Object.keys(abuseRules).filter(k => policy?.rules?.[k]?.enabled === true).length;
+  const health = !dashboardReady || !n.online ? "待核实" : policy?.enabled !== true ? "策略未启用" : !ruleCount ? "无启用规则" : h.capable ? "部分或全部实例具备能力" : "本机能力不足或未知";
+  return `<section class="card abuse-panel"><div class="row agent-heading"><div><h2>自动滥用处置 · ${esc(n.name)}</h2><small>按节点独立配置，默认关闭；仅在策略和 Agent 本机许可均满足时才可自动封禁。</small></div><div class="spacer"></div><button type="button" data-action="abusePolicy" data-id="${esc(n.id)}" ${!policy || state.demo || !dashboardReady ? "disabled" : ""}>编辑策略</button></div>
+    <div class="abuse-health"><div><small>主控策略</small>${tag(!policy ? "未提供" : policy.enabled === true ? "已启用" : "已关闭", policy?.enabled === true ? "warn" : "gray")}<small>${ruleCount} / 5 条规则启用</small></div><div><small>本机自动封禁能力</small><b data-abuse-local>${esc(h.local)}</b><small>${h.unknown ? `${h.unknown} 个运行实例能力未知 · ` : ""}须在宿主机显式许可</small></div><div><small>健康状态</small><b data-abuse-health>${esc(health)}</b><small>${n.online ? "节点在线" : "节点离线或未上报"} · 上报于 ${esc(date(n.seen))}</small></div><div><small>后续分析与通知</small><b>${!policy ? "—" : `AI ${policy.auto_ai ? state.services.ai ? "开" : "未配置服务" : "关"} · Telegram ${policy.telegram ? state.services.tg ? "开" : "未配置服务" : "关"}`}</b><small>${policy?.telegram && policy.telegram_details ? "发送详细信息" : "不发送详细信息"}</small></div></div>
+    <p class="note">网页不能开启本机许可。需在此节点宿主机显式执行 <code class="abuse-inline-code">sudo iaudit auto-ban-enable</code>。自动封禁先创建快照，再停止实例；快照创建失败则不得自动封禁。</p>
+    ${!policy ? '<p>当前主控未提供自动处置策略，无法编辑。</p>' : state.demo ? '<p>演示模式仅供查看，不可保存。</p>' : ""}
+    <div class="abuse-history"><div class="row"><h2>最近 10 条处置记录</h2><div class="spacer"></div>${tag(Array.isArray(cases) ? `${Math.min(cases.length, 10)} 条` : "未提供", "gray")}</div>
+    ${Array.isArray(cases) && cases.length ? cases.slice().sort((a,b) => (b.created || 0) - (a.created || 0)).slice(0,10).map(abuseCase).join("") : `<p>${Array.isArray(cases) ? "暂无自动处置记录。" : "当前主控未提供处置记录。"}</p>`}</div></section>`;
+}
+function abuseSwitch(name, label, checked, description = "") {
+  return `<label class="abuse-switch"><span><b>${esc(label)}</b>${description ? `<small>${esc(description)}</small>` : ""}</span><input type="checkbox" role="switch" name="${esc(name)}" ${checked === true ? "checked" : ""}></label>`;
+}
+function abuseNumber(name, label, value, max) {
+  return `<label>${esc(label)}<input name="${name}" type="number" inputmode="numeric" min="1" max="${max}" step="1" value="${esc(value)}" required></label>`;
+}
+function editAbusePolicy(n) {
+  if (state.demo || !dashboardReady || !n.abuse_policy) throw Error("当前无法安全编辑策略，请刷新主控状态。");
+  const p = n.abuse_policy;
+  showDetail("自动滥用处置策略", n.name, `<form id="abuse-policy-form">
+    ${abuseSwitch("enabled", "启用主控自动封禁策略", p.enabled, "默认关闭；启用后保存必须输入完整节点名称。")}
+    <div class="note">危险操作：规则达到阈值可能影响正常业务。必须另在宿主机显式执行 <code class="abuse-inline-code">sudo iaudit auto-ban-enable</code> 才具备本机许可；网页不能替代此操作。自动封禁先创建快照，再停止实例；快照失败则不封禁。保存任何策略都会重置观察窗口。</div>
+    <div class="abuse-rule-grid">${Object.entries(abuseRules).map(([key, rule]) => {
+      const current = p.rules?.[key] || {};
+      const field = key === "traffic" ? "threshold_gb" : "threshold";
+      return `<section class="abuse-rule">${abuseSwitch(`${key}_enabled`, rule.label, current.enabled ?? true)}<p>${esc(rule.description)}</p><div class="abuse-rule-fields">${abuseNumber(`${key}_window_minutes`, "窗口（1–1440 分钟）", current.window_minutes ?? rule.window_minutes, 1440)}${abuseNumber(`${key}_${field}`, key === "traffic" ? "阈值（GB）" : "阈值（个）", current[field] ?? rule[field], key === "traffic" ? 1000000 : 10000000)}${key === "traffic" ? "" : abuseNumber(`${key}_observations`, "观察次数阈值", current.observations ?? rule.observations, 10000)}</div></section>`;
+    }).join("")}</div>
+    <section class="abuse-rule">${abuseSwitch("auto_ai", "自动 AI 审计", p.auto_ai, "尝试进程取证并生成 AI 报告；AI 结论不决定封禁。")}${abuseSwitch("telegram", "Telegram 通知", p.telegram ?? true)}${abuseSwitch("telegram_details", "Telegram 详细信息", p.telegram_details ?? true, "仅在 Telegram 通知开启时生效。")}</section>
+    <p>保存后以主控与 Agent 的最新状态为准。禁用策略不会自动解封已处置的容器。</p>
+    <label id="abuse-confirm">请输入完整节点名称 <strong>${esc(n.name)}</strong> 确认启用<input name="confirm" autocomplete="off" spellcheck="false" placeholder="${esc(n.name)}"></label><button type="submit" class="primary">保存策略</button></form>`);
+  const f = $("#abuse-policy-form"), enabled = f.elements.enabled, confirm = f.elements.confirm, b = f.querySelector('button[type="submit"]');
+  f.abuseNode = { id: n.id, name: n.name };
+  function sync() {
+    $("#abuse-confirm").hidden = !enabled.checked;
+    confirm.required = enabled.checked;
+    if (!enabled.checked) confirm.value = "";
+    b.disabled = enabled.checked && confirm.value !== n.name;
+    b.classList.toggle("danger", enabled.checked);
+    b.classList.toggle("primary", !enabled.checked);
+    b.textContent = enabled.checked ? "确认并保存启用策略" : "保存关闭的策略";
+  }
+  enabled.onchange = confirm.oninput = sync;
+  sync();
+}
+async function submitAbusePolicy(f) {
+  if (f.busy) return;
+  const {id, name} = f.abuseNode, el = f.elements, b = f.querySelector('button[type="submit"]');
+  if (state.demo || !dashboardReady) return failure(Error("主控状态未更新，未保存策略。"));
+  if (!f.reportValidity()) return;
+  const policy = { enabled: el.enabled.checked, rules: {}, auto_ai: el.auto_ai.checked, telegram: el.telegram.checked, telegram_details: el.telegram_details.checked };
+  const confirm = policy.enabled ? el.confirm.value : "";
+  if (policy.enabled && confirm !== name) return failure(Error("必须输入完整且完全一致的节点名称。"));
+  for (const key of Object.keys(abuseRules)) {
+    const field = key === "traffic" ? "threshold_gb" : "threshold";
+    const rule = {enabled: el[`${key}_enabled`].checked, window_minutes: el[`${key}_window_minutes`].valueAsNumber, [field]: el[`${key}_${field}`].valueAsNumber};
+    if (key !== "traffic") rule.observations = el[`${key}_observations`].valueAsNumber;
+    if (!Number.isSafeInteger(rule.window_minutes) || rule.window_minutes < 1 || rule.window_minutes > 1440 || !Number.isSafeInteger(rule[field]) || rule[field] < 1 || rule[field] > (key === "traffic" ? 1000000 : 10000000) || (key !== "traffic" && (!Number.isSafeInteger(rule.observations) || rule.observations < 1 || rule.observations > 10000))) return failure(Error("窗口、阈值和观察次数必须为有效整数。"));
+    policy.rules[key] = rule;
+  }
+  if (policy.enabled && !Object.values(policy.rules).some(rule => rule.enabled)) return failure(Error("启用自动封禁时至少需要开启一条规则。"));
+  f.busy = true;
+  $("#modal .error").hidden = true;
+  const controls = [...el], old = b.textContent;
+  controls.forEach(x => x.disabled = true);
+  b.textContent = "保存中…";
+  try {
+    await api("abuse/policy", {id, policy, confirm});
+    if (f.isConnected) modal.close();
+    toast("策略已保存 · 观察窗口已重置");
+    await refresh();
+  } catch (err) {
+    if (f.isConnected) failure(err);
+    else toast(err.message);
+  } finally {
+    f.busy = false;
+    controls.forEach(x => x.disabled = false);
+    b.textContent = old;
+  }
+}
 function agents() {
   const n = node(), total = state.nodes.length, online = state.nodes.filter(x => x.online).length;
   const running = n?.instances.filter(r => r.status === "Running") || [];
@@ -666,7 +796,7 @@ function agents() {
     <div><small>上次收到报告</small><b>${n.seen ? unit(Math.max(0,state.ts-n.seen), " 秒前") : "等待首次上报"}</b><small>${date(n.seen)}</small></div></div>
     <div class="row agent-heading"><div><b>验证 Agent 连接</b><small>以最近认证上报为准。Agent 0.4.0 起失败后每 30 秒重试，成功后恢复原周期。</small></div><div class="spacer"></div>${btn("采集周期", "interval", n.id)}${btn("验证连接", "verify", n.id, "primary")}</div>
     </section>` : "";
-  return title("被控主动上报，主控不在宿主机执行远程命令。", btn(icon("plus") + "添加节点", "pair", "", "primary")) + summary +
+  return title("被控主动上报，主控不在宿主机执行远程命令。", btn(icon("plus") + "添加节点", "pair", "", "primary")) + summary + (n ? abusePanel(n) : "") +
     `<div class="agent-steps">
       <section class="card"><small class="step">01 · 安装或重新绑定</small><h2>在被控宿主机执行</h2>
       <p>以 root 运行安装向导，选择原生或 Docker 模式。到达配对提示后再生成一次性配对码。</p>
@@ -884,6 +1014,13 @@ function paintEvidence(panel, e) {
     panel.innerHTML = '<p class="note">此报告没有已保存的进程取证数据（缺失或旧版）；不能据此判断无风险。</p>';
     return;
   }
+  const context = e.abuse_context;
+  const autoContext = context && typeof context === "object" ? `<section class="abuse-evidence-context"><div class="evidence-intro"><b>自动处置触发时的本地记录</b><small>规则命中不等于攻击已证实。以下不是模型生成的内容。</small></div><div class="abuse-reasons">${Array.isArray(context.reasons) ? context.reasons.map(abuseReason).join("") : ""}</div>${context.metrics && typeof context.metrics === "object" ? `<b>封禁前采样指标（原始值）</b>${evidenceMetrics(context.metrics)}` : ""}</section>` : "";
+  const aiNotice = e.ai_status === "failed" ? '<p class="note evidence-ai-failure">AI 分析失败 · 本地取证已保存，以下证据仍可独立核查。</p>' : e.ai_status === "unavailable" ? '<p class="note evidence-ai-failure">AI 不可用 · 未完成模型复核，已保存的本地记录仍可核查。</p>' : "";
+  if (e.review_scope === "metrics_only") {
+    panel.innerHTML = `${aiNotice.replace("本地取证已保存", "本地指标已保存")}${autoContext}<p class="note">仅指标复核：没有经验证的进程证据，不可据此确认具体进程或攻击。${e.inspection_error ? ` 取证错误：${esc(e.inspection_error)}` : ""}</p>`;
+    return;
+  }
   const processes = Array.isArray(e.processes) ? e.processes.filter(p => p && typeof p === "object") : [];
   const signals = Array.isArray(e.signals) ? e.signals.filter(s => s && typeof s === "object") : [];
   const severity = { high: "高关注", medium: "中关注", info: "信息" };
@@ -891,7 +1028,7 @@ function paintEvidence(panel, e) {
     const p = processes.find(p => s.pid != null && p.pid === s.pid);
     return `<article class="evidence-signal"><div class="row">${tag(Object.hasOwn(severity, s.severity) ? severity[s.severity] : "未知级别", s.severity === "high" ? "signal-high" : s.severity === "medium" ? "warn" : "gray")}<b>${ev(s.summary)}</b></div><small>规则：${ev(s.code)} · PID：${ev(s.pid)}${p ? " · " + ev(p.comm || p.exe) : ""}</small>${Array.isArray(s.observed) && s.observed.length ? `<ul>${s.observed.map(x => `<li>${ev(x)}</li>`).join("")}</ul>` : '<small>无具体观测值</small>'}</article>`;
   }).join("");
-  panel.innerHTML = `${e.ai_status === "failed" ? '<p class="note evidence-ai-failure">AI 分析失败 · 本地取证已保存，以下证据仍可独立核查。</p>' : ""}<div class="evidence-intro"><b>已保存取证 · Agent 实测与主控规则</b><small>以下数据来自报告关联的证据 API，不是模型生成。规则信号是待核实风险线索，不等于违规，也不代表完整取证。</small></div>
+  panel.innerHTML = `${aiNotice}${autoContext}<div class="evidence-intro"><b>已保存取证 · Agent 实测与主控规则</b><small>以下数据来自报告关联的证据 API，不是模型生成。规则信号是待核实风险线索，不等于违规，也不代表完整取证。</small></div>
     ${evidenceMetrics({ "采集时间": e.sampled ? date(e.sampled) : null, "耗时 (ms)": e.duration_ms, "进程总数": e.process_count, "已扫描": e.scanned, "已保存进程": Array.isArray(e.processes) ? processes.length : null, "证据版本": e.version })}
     <div class="evidence-limits"><b>覆盖范围与局限</b>${evidenceDetail({ "是否截断": e.truncated, "采集限制": explainEvidenceCodes(e.limitations), "未归属连接": e.unattributed, "网络覆盖": e.network_coverage === "partial" ? "部分覆盖 (partial)" : e.network_coverage === "complete" ? "完整覆盖 (complete)" : e.network_coverage })}<small>— 表示缺失或未上报，不等于 0。${e.truncated === true ? "采集结果已截断；未列出的进程和连接不可推断。" : "采集仅反映当时可观测范围。"}</small></div>
     <div class="evidence-signals"><h3>规则信号 <span class="badge gray">${signals.length} / ${ev(e.signals_total)}</span></h3>${e.signals_truncated ? '<p class="note">规则信号已截断，仅展示保存的部分。</p>' : ""}${signalList || `<p>${Array.isArray(e.signals) ? "未保存规则信号，不代表不存在风险。" : "此证据未提供规则信号。"}</p>`}</div>
@@ -931,20 +1068,23 @@ async function loadReportEvidence(button, id) {
     button.textContent = "重试读取证据";
   } finally { button.disabled = false; }
 }
-// Opening a report fetches evidence only for process reports, and allows explicit retry.
+// Opening an evidence-bearing report fetches the stored evidence and allows explicit retry.
 document.addEventListener("toggle", e => {
   if (!e.target.matches?.(".audit-report[open]")) return;
   const b = e.target.querySelector('[data-action="loadEvidence"]');
   if (b) loadReportEvidence(b, b.dataset.id);
 }, true);
+const hasReportEvidence = r => r.level === "process" || r.level === "auto_abuse" || r.has_evidence === true;
+const reportEvidenceLabel = r => r.level === "auto_abuse" ? "封禁前证据" : "进程取证";
 function audit() {
   const descriptions = { process: "默认 · 按需采集进程及连接统计，再由模型复核", snapshot: "复用最近一次指标，不含进程证据", hour: "按 5 分钟汇总，关注突增", day: "按小时汇总，关注持续性与周期" };
-  return title("按需进程取证与指标审计。规则与 AI 结论仅供核实，不自动处置。", btn(icon("plus") + "新建审计", "review", "", "primary")) +
+  return title("按需进程取证与指标审计，以及自动滥用处置报告。AI 结论仅供核实，不作为自动封禁条件。", btn(icon("plus") + "新建审计", "review", "", "primary")) +
     `<div class="audit-levels">${Object.entries(levels).map(([k,v]) => `<section class="card ${k === "process" ? "default-level" : ""}"><h2>${v}${k === "process" ? tag("默认") : ""}</h2><p>${descriptions[k]}</p></section>`).join("")}</div>
-    <section class="card audit-reports"><div class="row">${head("最近 30 份报告")}<div class="spacer"></div>${tag(state.services.ai ? "模型已启用" : "模型未启用", state.services.ai ? "" : "warn")}</div><div class="list">${state.reports.map(r => `<details class="audit-report" data-report-id="${esc(r.id)}"><summary><span><b>${esc(r.host)} · ${esc(r.target)}</b><small>${esc(date(r.ts))} · ${esc(levels[r.level] || r.level)}</small></span>${tag(r.level === "process" ? r.has_evidence === false ? "证据缺失" : "进程取证" : "指标报告", r.level === "process" ? r.has_evidence === false ? "warn" : "" : "gray")}</summary>
-    <div class="report-content"><div class="report-ai"><div class="report-section-title"><h3>AI 审计报告</h3>${tag("模型分析 · 仅供参考", "gray")}</div><div class="markdown">${markdown(r.body) || "<p>无报告正文</p>"}</div></div>${r.level === "process" ? `<section class="report-evidence"><div class="report-section-title"><h3>取证摘要与已保存证据</h3>${tag("真实证据")}</div>${btn("读取取证证据", "loadEvidence", r.id)}<div class="evidence-body" aria-live="polite"></div></section>` : '<p class="muted">指标报告不包含进程取证证据。</p>'}</div></details>`).join("") || empty("还没有审计报告")}</div></section>`;
+    <section class="card audit-reports"><div class="row">${head("最近 30 份报告")}<div class="spacer"></div>${tag(state.services.ai ? "模型已启用" : "模型未启用", state.services.ai ? "" : "warn")}</div><div class="list">${state.reports.map(r => `<details class="audit-report" data-report-id="${esc(r.id)}"><summary><span><b>${esc(r.host)} · ${esc(r.target)}</b><small>${esc(date(r.ts))} · ${esc(reportLevel(r.level))}</small></span>${tag(hasReportEvidence(r) ? r.has_evidence === false ? "证据缺失" : reportEvidenceLabel(r) : "指标报告", hasReportEvidence(r) ? r.has_evidence === false ? "warn" : "" : "gray")}</summary>
+    <div class="report-content"><div class="report-ai"><div class="report-section-title"><h3>AI 审计报告</h3>${tag("模型分析 · 仅供参考", "gray")}</div><div class="markdown">${markdown(r.body) || "<p>无报告正文</p>"}</div></div>${hasReportEvidence(r) ? `<section class="report-evidence"><div class="report-section-title"><h3>${r.level === "auto_abuse" ? "封禁前指标与已保存证据" : "取证摘要与已保存证据"}</h3>${tag("真实证据")}</div>${btn("读取取证证据", "loadEvidence", r.id)}<div class="evidence-body" aria-live="polite"></div></section>` : '<p class="muted">指标报告不包含进程取证证据。</p>'}</div></details>`).join("") || empty("还没有审计报告")}</div></section>`;
 }
 
+const defaultAuditPrompt = "重点核查容器是否提供面向不特定公众的代理服务、是否存在恶意扫描、爆破、DDoS 或其他网络攻击、隧道/中转及进程伪装（进程名与真实可执行文件、用途、连接行为是否一致）；逐项给出可核查证据、置信度、正常业务的可能解释及缺失信息，禁止仅凭工具名、端口或连接数量定性。";
 const integrations = {
   tg: {
     title: "Telegram Bot", summary: "接收告警与恢复通知，通过私聊指令管理节点。",
@@ -995,7 +1135,8 @@ function paintAIIntegration(panel, saved) {
       <label><span>模型名称</span><input name="AI_MODEL" value="${esc(saved.AI_MODEL)}" placeholder="手动输入或读取模型列表" maxlength="2048" spellcheck="false" autocomplete="off" list="ai-models"><datalist id="ai-models"></datalist></label>
       <label><span class="ai-key-title">API Key <span id="ai-key-badge" class="badge" ${saved.has_secret ? "" : "hidden"}>已配置</span></span><input type="password" name="AI_API_KEY" placeholder="${saved.has_secret ? "留空则保持现有 Key" : "输入服务商 API Key"}" maxlength="2048" spellcheck="false" autocomplete="new-password"><small id="ai-credential-hint"></small></label>
     </div>
-    <label class="ai-prompt">系统提示词<textarea name="AI_SYSTEM_PROMPT" rows="5" maxlength="2000" placeholder="留空则使用内置安全审计提示词">${esc(saved.AI_SYSTEM_PROMPT)}</textarea><small>内置安全提示始终保留，自定义内容仅作为附加指令。请勿填写密钥或敏感数据。</small></label>
+    <label class="ai-prompt">系统提示词<textarea name="AI_SYSTEM_PROMPT" rows="5" maxlength="2000" placeholder="${esc(defaultAuditPrompt)}">${esc(saved.AI_SYSTEM_PROMPT)}</textarea><small>留空使用默认审计重点（如上占位提示）。内置安全提示始终保留，自定义内容仅作为附加指令。请勿填写密钥或敏感数据。</small></label>
+    <details class="ai-prompt-default"><summary>查看完整默认审计重点</summary><p>${esc(defaultAuditPrompt)}</p></details>
     <div class="ai-actions"><button class="primary" value="save" ${state.demo ? "disabled" : ""}>${icon("save")}保存 AI 设置</button><button type="button" value="models" ${state.demo ? "disabled" : ""}>${icon("refresh")}读取模型列表</button><button type="button" value="test" ${state.demo ? "disabled" : ""}>${icon("play")}测试连接</button></div>
     <small>测试发送固定的简短提示，可能产生费用；读取模型不发送审计数据。两者均不会保存配置。</small>
     <div class="note" role="status" ${state.demo ? "" : "hidden"}>演示模式仅预览，请勿输入真实凭据。</div><p class="error" role="alert" hidden></p>
@@ -1168,7 +1309,8 @@ function manageStorage() {
     <form id="preview-storage">
       <label>被控节点<select name="node"><option value="0">全部节点（含已撤销）</option>${state.nodes.map(n => `<option value="${n.id}">#${n.id} · ${esc(n.name)}</option>`).join("")}</select></label>
       <div class="storage-range"><label>起始时间（含）<input type="datetime-local" name="start"></label><label>结束时间（不含）<input type="datetime-local" name="end"></label></div>
-      <small>按浏览器本地时间。留空表示最早至预览时。只清理完整覆盖的小时趋势、按结束时间匹配的已结束事件、按记录时间匹配的采样和报告。旧版无节点编号的报告仅在选择全部节点时清理。</small>
+      <small>按浏览器本地时间。留空表示最早至预览时。只清理完整覆盖的小时趋势、按结束时间匹配的已结束事件、按记录时间匹配的采样和报告。已完成的自动处置记录按完成时间匹配；旧版无节点编号的报告仅在选择全部节点时清理。</small>
+      <p class="note">清理会重置所选节点的实时自动处置观察窗口，并取消尚未下发的自动封禁请求；不会删除 Incus 快照，也不会自动解封容器。</p>
       <button>预览清理范围</button>
     </form>
     <div id="storage-result" aria-live="polite"></div>`);
@@ -1196,7 +1338,7 @@ function manageStorage() {
       $("#storage-size").innerHTML = `<b>数据库总占用 · ${bytes(data.size)}</b><small>包含索引和可复用空间，逻辑删除后文件不一定立即缩小。</small>`;
       result.innerHTML = `<b>${esc(form.elements.node.selectedOptions[0].text)} · 匹配 ${unit(total)} 条</b>
         <small>${scope.start ? date(scope.start) : "最早"} 至 ${date(scope.end)}（不含）</small>
-        <div class="host-grid">${Object.entries({samples:"采样明细",hourly:"小时趋势",events:"已结束事件",reports:"审计报告"}).map(([k,label]) => `<div><small>${label}</small><b>${unit(counts[k])}</b></div>`).join("")}</div>
+        <div class="host-grid">${Object.entries({samples:"采样明细",hourly:"小时趋势",events:"已结束事件",reports:"审计报告",abuse_cases:"已完成自动处置"}).map(([k,label]) => `<div><small>${label}</small><b>${unit(counts[k])}</b></div>`).join("")}</div>
         ${total ? `<p>匹配记录：${date(data.first)} 至 ${date(data.last)}。保留节点、最新快照、活动告警、操作日志和系统配置。删除不可撤销，建议先备份。</p>
         <form id="purge"><label>输入「清除历史」确认<input required name="confirm" autocomplete="off" pattern="清除历史"></label><button class="danger">永久清除 ${unit(total)} 条</button></form>` : "<small>此范围没有可清理的历史记录。</small>"}`;
       if (total) $("#purge").preview = {...scope, counts};
@@ -1301,6 +1443,9 @@ document.addEventListener("click", async (e) => {
         selected = +id;
         query = filter = "";
         go("nodes");
+        return;
+      case "abusePolicy":
+        if (n) editAbusePolicy(n);
         return;
       case "history":
         eventHistory(+id);
@@ -1425,6 +1570,7 @@ document.addEventListener("submit", async (e) => {
   if (formId === "ai-integration") return updateAIIntegration(f, e.submitter || f.querySelector('button[value="save"]'), d);
   if (formId === "review") return submitReview(f);
   if (formId === "container-control-form") return submitControl(f, b, d.confirm);
+  if (formId === "abuse-policy-form") return submitAbusePolicy(f);
   b.disabled = true;
   b.textContent = "处理中…";
   try {

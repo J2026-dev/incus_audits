@@ -1,0 +1,416 @@
+"""Per-node, opt-in automatic abuse policy and bounded sliding-window evidence.
+
+Only fresh, identity-bound measurements are counted. A policy never acts on
+ordinary alert hits (which may outlive a window), AI output, or missing data.
+All transitions run inside the store's serialized write transaction.
+"""
+import json
+from collections import Counter
+from uuid import uuid4
+
+from . import control, inspection, store as s
+
+MAX_WINDOW = 1440  # minutes
+COOLDOWN = 1800  # after a decision, prevents repeated snapshots during an incident
+AUTO_TTL = 600
+RULES = {
+    'traffic': {'enabled': True, 'window_minutes': 60, 'threshold_gb': 50},
+    'new_tcp': {'enabled': True, 'window_minutes': 30, 'threshold': 500, 'observations': 15},
+    'tcp': {'enabled': True, 'window_minutes': 30, 'threshold': 800, 'observations': 15},
+    'src': {'enabled': True, 'window_minutes': 30, 'threshold': 100, 'observations': 30},
+    'dst': {'enabled': True, 'window_minutes': 30, 'threshold': 100, 'observations': 30},
+}
+METRIC_KEYS = {'new_tcp': 'new_tcp', 'tcp': 'tcp', 'src': 'src_count', 'dst': 'dst_count'}
+LABELS = {'traffic': '上下行差值', 'new_tcp': '新观察 TCP 连接', 'tcp': 'TCP 已建立连接',
+          'src': '来源 IP 数', 'dst': '去向 IP 数'}
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS abuse_policies(node INTEGER PRIMARY KEY,enabled INTEGER NOT NULL,
+ config TEXT NOT NULL,updated INTEGER NOT NULL,last_sampled INTEGER);
+CREATE TABLE IF NOT EXISTS abuse_observations(node INTEGER NOT NULL,uuid TEXT NOT NULL,target TEXT NOT NULL,
+ sampled INTEGER NOT NULL,span INTEGER,rx INTEGER,tx INTEGER,new_tcp INTEGER,tcp INTEGER,src INTEGER,dst INTEGER,
+ PRIMARY KEY(node,uuid,target,sampled));
+CREATE INDEX IF NOT EXISTS abuse_obs_time ON abuse_observations(node,sampled);
+CREATE TABLE IF NOT EXISTS abuse_cases(id TEXT PRIMARY KEY,node INTEGER NOT NULL,target TEXT NOT NULL,
+ uuid TEXT NOT NULL,created INTEGER NOT NULL,finished INTEGER,status TEXT NOT NULL,error TEXT,snapshot TEXT,
+ policy TEXT NOT NULL,context TEXT NOT NULL,evidence TEXT,inspection_error TEXT,ai_status TEXT NOT NULL,
+ ai_report INTEGER,dispatch_allowed INTEGER NOT NULL DEFAULT 1);
+CREATE INDEX IF NOT EXISTS abuse_cases_node ON abuse_cases(node,created);
+CREATE INDEX IF NOT EXISTS abuse_cases_identity ON abuse_cases(node,uuid,created);
+CREATE INDEX IF NOT EXISTS abuse_cases_ai ON abuse_cases(ai_status,finished);
+'''
+
+
+def default_policy():
+    return dict(enabled=False, rules={key: dict(rule) for key, rule in RULES.items()},
+                auto_ai=False, telegram=True, telegram_details=True)
+
+
+def validate_policy(value):
+    s.require(isinstance(value, dict) and set(value) == set(default_policy()), '自动处置策略字段无效')
+    for key in ('enabled', 'auto_ai', 'telegram', 'telegram_details'):
+        s.require(type(value[key]) is bool, '策略开关必须为布尔值')
+    rules = value['rules']
+    s.require(isinstance(rules, dict) and set(rules) == set(RULES), '规则列表不完整')
+    for key, fields in RULES.items():
+        rule = rules[key]
+        s.require(isinstance(rule, dict) and set(rule) == set(fields), '规则字段无效')
+        s.require(type(rule['enabled']) is bool)
+        s.number(rule['window_minutes'], 1, MAX_WINDOW)
+        if key == 'traffic':
+            s.number(rule['threshold_gb'], 1, 1000000)
+        else:
+            s.number(rule['threshold'], 1, 10000000)
+            s.number(rule['observations'], 1, 10000)
+    s.require(not value['enabled'] or any(rule['enabled'] for rule in rules.values()), '至少启用一条自动封禁规则')
+    # Return a detached JSON-safe object; the caller cannot mutate stored policy.
+    return json.loads(json.dumps(value))
+
+
+def dump(value):
+    return json.dumps(value, separators=(',', ':'), ensure_ascii=False)
+
+
+def get_policy(db, node):
+    row = db.execute('SELECT enabled,config,updated FROM abuse_policies WHERE node=?', (node,)).fetchone()
+    if not row:
+        return default_policy(), 0
+    policy = json.loads(row['config'])
+    policy['enabled'] = bool(row['enabled'])
+    return validate_policy(policy), row['updated']
+
+
+def cancel_waiting(db, node=None, error='policy_changed'):
+    """Never resend after a policy change; a delivered action may still report.
+
+    A controller cannot withdraw an already received operation. Keep those command
+    IDs and accept their authenticated results rather than pretend they never ran.
+    """
+    where = 'status IN (\'pending\',\'sent\')' + (' AND node=?' if node is not None else '')
+    params = (node,) if node is not None else ()
+    db.execute(f'UPDATE abuse_cases SET dispatch_allowed=0 WHERE {where}', params)
+    scope = ' AND node=?' if node is not None else ''
+    ts = s.now()
+    db.execute("UPDATE commands SET status='cancelled',error=?,finished=? WHERE action='auto_ban' "
+               "AND status='pending' AND delivered IS NULL" + scope, (error, ts, *params))
+    reconcile(db, ts, node)
+
+
+def reset_observations(db, node=None, uuid=None):
+    clauses, args = [], []
+    if node is not None:
+        clauses.append('node=?'); args.append(node)
+    if uuid is not None:
+        clauses.append('uuid=?'); args.append(uuid)
+    db.execute('DELETE FROM abuse_observations' + (' WHERE ' + ' AND '.join(clauses) if clauses else ''), args)
+
+
+def configure(db, data):
+    s.require(set(data) == {'id', 'policy', 'confirm'})
+    node_id = s.number(data['id'], 1)
+    row = db.execute('SELECT id,name FROM nodes WHERE id=?', (node_id,)).fetchone()
+    s.require(row, '被控不存在')
+    policy = validate_policy(data['policy'])
+    s.require(isinstance(data['confirm'], str))
+    if policy['enabled']:
+        s.require(data['confirm'] == row['name'], '自动封禁可能停止容器，请输入完整节点名称确认')
+    ts = s.now()
+    cancel_waiting(db, node_id)
+    reset_observations(db, node_id)
+    if not policy['enabled'] or not policy['auto_ai']:
+        db.execute("UPDATE abuse_cases SET ai_status='unavailable' WHERE node=? AND ai_status IN ('pending','running')", (node_id,))
+    if not policy['telegram'] or not policy['telegram_details']:
+        db.execute('DELETE FROM outbox WHERE kind=?', ('abuse:' + str(node_id),))
+    db.execute('INSERT INTO abuse_policies(node,enabled,config,updated) VALUES(?,?,?,?) '
+               'ON CONFLICT(node) DO UPDATE SET enabled=excluded.enabled,config=excluded.config,updated=excluded.updated,last_sampled=NULL',
+               (node_id, int(policy['enabled']), dump(policy), ts))
+    s.log(db, f"{'启用' if policy['enabled'] else '关闭'}自动滥用处置 · {row['name']} · 观察窗口已重置")
+    return {'policy': policy}
+
+
+def clear_node(db, node, *, remove=False):
+    cancel_waiting(db, node, 'node_rebound')
+    reset_observations(db, node)
+    db.execute('DELETE FROM outbox WHERE kind=?', ('abuse:' + str(node),))
+    if remove:
+        db.execute('DELETE FROM abuse_policies WHERE node=?', (node,))
+        db.execute('DELETE FROM abuse_cases WHERE node=?', (node,))
+    else:
+        ts = s.now()
+        db.execute('UPDATE abuse_policies SET enabled=0,updated=?,last_sampled=NULL WHERE node=?', (ts, node))
+        db.execute("UPDATE abuse_cases SET status='cancelled',error='node_rebound',finished=?,dispatch_allowed=0,"
+                   "ai_status=CASE WHEN ai_status='disabled' THEN 'disabled' ELSE 'unavailable' END "
+                   "WHERE node=? AND status IN ('pending','sent')", (ts, node))
+        db.execute("UPDATE abuse_cases SET ai_status='unavailable' WHERE node=? AND ai_status IN ('pending','running')", (node,))
+
+
+def clean(raw, row):
+    if 'auto_ban_capable' in raw:
+        s.require(type(raw['auto_ban_capable']) is bool)
+    row['auto_ban_capable'] = bool(row.get('ban_capable') and raw.get('auto_ban_capable') is True)
+    span = raw.get('sample_span')
+    if span is not None:
+        row['sample_span'] = s.number(span, 1, 600)
+
+
+def fresh(node, sampled, ts):
+    # The Agent's sample second is the deduplication key, not HTTP receive time.
+    # A severely delayed or future-dated measurement never causes an action.
+    slop = min(120, max(30, 2 * node['interval']))
+    return (type(sampled) is int and ts - slop <= sampled <= ts + 30 and
+            (node['sampled'] is None or sampled > node['sampled']))
+
+
+def observation(row, previous, sampled, since):
+    span = row.get('sample_span')
+    # The entire measurement interval must be within this policy generation.
+    # Also reject overlapping retransmitted deltas (one second for integer
+    # timestamp rounding), rather than summing the same traffic twice.
+    valid_span = (span is not None and sampled - span >= since and
+                  (previous is None or sampled - span >= previous - 1))
+    rx, tx = row.get('rx_bytes'), row.get('tx_bytes')
+    if not valid_span or rx is None or tx is None:
+        rx = tx = None
+    new = row.get('new_tcp') if valid_span else None
+    return (span if valid_span else None, rx, tx, new, row.get('tcp'), row.get('src_count'), row.get('dst_count'))
+
+
+def evaluate(policy, observations, sampled):
+    """Return reasons with measured values, exact window and distinct sample counts."""
+    reasons = []
+    if not observations or observations[-1]['sampled'] != sampled:
+        return reasons
+    latest = observations[-1]
+    for key, rule in policy['rules'].items():
+        if not rule['enabled']:
+            continue
+        window = rule['window_minutes']
+        cutoff = sampled - window * 60
+        eligible = [r for r in observations if cutoff < r['sampled'] <= sampled]
+        if key == 'traffic':
+            valid = [r for r in eligible if r['span'] is not None and r['sampled'] - r['span'] >= cutoff
+                     and r['rx'] is not None and r['tx'] is not None]
+            if not valid or valid[-1]['sampled'] != sampled:
+                continue
+            rx, tx = sum(r['rx'] for r in valid), sum(r['tx'] for r in valid)
+            threshold = rule['threshold_gb']
+            difference = abs(rx - tx)
+            if difference > threshold * 1_000_000_000:
+                reasons.append(dict(rule=key,window_minutes=window,threshold=threshold,
+                                    hits=len(valid),observations=len(valid),value=round(difference / 1e9, 6),
+                                    rx_bytes=rx,tx_bytes=tx,first=valid[0]['sampled'],last=sampled))
+            continue
+        column = {'new_tcp':'new_tcp','tcp':'tcp','src':'src','dst':'dst'}[key]
+        threshold = rule['threshold']
+        if key == 'new_tcp':
+            eligible = [r for r in eligible if r['span'] is not None and r['sampled'] - r['span'] >= cutoff]
+            meets = lambda n: n is not None and n >= threshold
+        else:
+            meets = lambda n: n is not None and n > threshold
+        # Do not schedule from a previously hot but now quiet/missing sample.
+        if not eligible or eligible[-1]['sampled'] != sampled or not meets(latest[column]):
+            continue
+        hits = [r for r in eligible if meets(r[column])]
+        if len(hits) > rule['observations']:
+            reasons.append(dict(rule=key,window_minutes=window,threshold=threshold,
+                                hits=len(hits),observations=rule['observations'],
+                                value=max(r[column] for r in hits),first=hits[0]['sampled'],last=sampled))
+    return reasons
+
+
+def on_report(db, node, rows, sampled, ts, *, deliver):
+    """Capture policy-scoped observations only for currently authorized instances."""
+    policy, since = get_policy(db, node['id'])
+    if not policy['enabled'] or not fresh(node, sampled, ts) or sampled < since:
+        return False
+    ident = node['id']
+    previous = db.execute('SELECT last_sampled FROM abuse_policies WHERE node=?', (ident,)).fetchone()[0]
+    if previous is not None and sampled <= previous:
+        return False
+    db.execute('UPDATE abuse_policies SET last_sampled=? WHERE node=?', (sampled, ident))
+    previous = max((v for v in (previous, node['sampled']) if v is not None), default=None)
+    max_window = max(rule['window_minutes'] for rule in policy['rules'].values() if rule['enabled'])
+    cutoff = max(since, sampled - max_window * 60)
+    db.execute('DELETE FROM abuse_observations WHERE node=? AND sampled<=?', (ident, cutoff))
+    counts = Counter(r.get('uuid') for r in rows if r.get('uuid'))
+    candidates = [r for r in rows if r.get('auto_ban_capable') is True and r.get('ban') is False
+                  and r['status'] == 'Running' and counts.get(r.get('uuid')) == 1]
+    active = {(r['uuid'], control.target_of(r)) for r in candidates}
+    for prior in db.execute('SELECT DISTINCT uuid,target FROM abuse_observations WHERE node=?', (ident,)).fetchall():
+        if (prior['uuid'], prior['target']) not in active:
+            db.execute('DELETE FROM abuse_observations WHERE node=? AND uuid=? AND target=?',
+                       (ident, prior['uuid'], prior['target']))
+    control.expire(db, ts)
+    reconcile(db, ts, ident)
+    busy = bool(db.execute("SELECT 1 FROM commands WHERE node=? AND status='pending' LIMIT 1", (ident,)).fetchone())
+    for row in candidates:
+        uuid, target = row['uuid'], control.target_of(row)
+        values = observation(row, previous, sampled, since)
+        if all(v is None for v in values[1:]):
+            continue
+        db.execute('INSERT INTO abuse_observations(node,uuid,target,sampled,span,rx,tx,new_tcp,tcp,src,dst) '
+                   'VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(node,uuid,target,sampled) DO NOTHING',
+                   (ident, uuid, target, sampled, *values))
+        if busy or not deliver:
+            continue
+        if db.execute('SELECT 1 FROM abuse_cases WHERE node=? AND uuid=? AND created>? LIMIT 1',
+                      (ident, uuid, ts - COOLDOWN)).fetchone():
+            continue
+        # Skip expensive scans when none of the current values could trigger.
+        potential = values[1] is not None and policy['rules']['traffic']['enabled']
+        for key, metric in METRIC_KEYS.items():
+            rule, value = policy['rules'][key], row.get(metric)
+            if rule['enabled'] and value is not None and (value >= rule['threshold'] if key == 'new_tcp' else value > rule['threshold']):
+                potential = True
+        if not potential:
+            continue
+        history = db.execute('SELECT sampled,span,rx,tx,new_tcp,tcp,src,dst FROM abuse_observations '
+                             'WHERE node=? AND uuid=? AND target=? AND sampled>? ORDER BY sampled',
+                             (ident, uuid, target, cutoff)).fetchall()
+        reasons = evaluate(policy, history, sampled)
+        if not reasons:
+            continue
+        task_id = str(uuid4())
+        metrics = {k: row[k] for k in s.METRICS if row.get(k) is not None}
+        context = {'reasons': reasons, 'metrics': metrics}
+        expires = ts + max(AUTO_TTL, node['interval'] + 60)
+        db.execute('INSERT INTO commands(id,node,target,uuid,action,status,created,expires) VALUES(?,?,?,?,?,?,?,?)',
+                   (task_id, ident, target, uuid, 'auto_ban', 'pending', ts, expires))
+        db.execute('INSERT INTO abuse_cases(id,node,target,uuid,created,status,policy,context,ai_status) '
+                   'VALUES(?,?,?,?,?,?,?,?,?)',
+                   (task_id, ident, target, uuid, ts, 'pending', dump(policy), dump(context),
+                    'pending' if policy['auto_ai'] else 'disabled'))
+        reset_observations(db, ident, uuid)
+        s.log(db, f"自动封禁请求 · {node['name']} · {target} · " + '、'.join(LABELS[r['rule']] for r in reasons))
+        busy = True  # Serialize at most one action per node and avoid snapshot storms.
+    return True
+
+
+def dispatch_info(db, task):
+    case = db.execute('SELECT dispatch_allowed,policy FROM abuse_cases WHERE id=?', (task['id'],)).fetchone()
+    if not case or not case['dispatch_allowed']:
+        return None
+    policy, _ = get_policy(db, task['node'])
+    if not policy['enabled']:
+        return None
+    return {'inspect': bool(json.loads(case['policy'])['auto_ai'])}
+
+
+def sent(db, task_id):
+    db.execute("UPDATE abuse_cases SET status='sent' WHERE id=? AND status='pending'", (task_id,))
+
+
+def expected_snapshot(ident):
+    return 'iaudit-auto-' + ident
+
+
+def validate_result(db, task, data, ts):
+    case = db.execute('SELECT policy FROM abuse_cases WHERE id=?', (task['id'],)).fetchone()
+    s.require(case, '自动封禁记录不存在')
+    s.require({'id','ok'} <= set(data) <= {'id','ok','error','snapshot','evidence','inspection_error'})
+    snap = data.get('snapshot')
+    s.require(snap is None or snap == expected_snapshot(task['id']), '快照名称与任务不匹配')
+    s.require(not data['ok'] or snap is not None, '自动封禁必须确认已保留快照')
+    evidence, inspect_error = None, data.get('inspection_error')
+    requested = json.loads(case['policy'])['auto_ai']
+    if inspect_error is not None:
+        s.require(isinstance(inspect_error,str) and inspect_error in inspection.ERROR_CODES, '取证结果无效')
+    if data.get('evidence') is not None:
+        s.require(requested and inspect_error is None, '未授权或互相矛盾的取证结果')
+        try:
+            evidence = inspection.encode_evidence(data['evidence'])
+            sampled = data['evidence']['sampled']
+            latest = min(ts, task['expires']) + inspection.CLOCK_SKEW
+            s.require(task['delivered'] - inspection.CLOCK_SKEW <= sampled <= latest and
+                      sampled * 1000 + data['evidence']['duration_ms'] <= (latest + 1) * 1000)
+        except (TypeError, ValueError, KeyError):
+            evidence, inspect_error = None, 'collection_failed'
+    if requested and evidence is None and inspect_error is None:
+        inspect_error = 'inspection_failed'
+    return snap, evidence, inspect_error
+
+
+def notify(db, case, name, status, snapshot, error):
+    policy, context = json.loads(case['policy']), json.loads(case['context'])
+    current, _ = get_policy(db, case['node'])
+    if not policy['telegram'] or not current['telegram']:
+        return
+    title = {'succeeded':'自动封禁成功','failed':'自动封禁未成功','expired':'自动封禁结果未确认'}.get(status)
+    if not title:
+        return
+    message = f"{title} · {name}\n{case['target']}"
+    if policy['telegram_details'] and current['telegram_details']:
+        for reason in context['reasons']:
+            label = LABELS[reason['rule']]
+            if reason['rule'] == 'traffic':
+                message += f"\n{label} {reason['value']:.2f} GB（>{reason['threshold']} GB；{reason['window_minutes']} 分钟）"
+                message += f"\n下行 {reason['rx_bytes']/1e9:.2f} GB / 上行 {reason['tx_bytes']/1e9:.2f} GB"
+            else:
+                message += f"\n{label}峰值 {reason['value']} · {reason['hits']} 次超限（{reason['window_minutes']} 分钟）"
+        m = context['metrics']
+        metrics = [f"TCP {m['tcp']}"] if 'tcp' in m else []
+        if 'new_tcp' in m: metrics.append(f"新观察 TCP {m['new_tcp']}")
+        if 'cpu' in m: metrics.append(f"CPU {m['cpu']:.1f}%")
+        if 'memory' in m: metrics.append(f"内存 {m['memory']/1e6:.0f} MB")
+        if metrics: message += '\n封禁前指标：' + ' · '.join(metrics)
+        if snapshot: message += '\n保留快照：' + snapshot
+        if error: message += '\n结果代码：' + error
+    db.execute('INSERT INTO outbox(ts,body,kind) VALUES(?,?,?)', (s.now(), message[:3500], 'abuse:' + str(case['node'])))
+
+
+def finish(db, task, name, status, error, ts, result):
+    case = db.execute('SELECT * FROM abuse_cases WHERE id=?', (task['id'],)).fetchone()
+    if not case:
+        return
+    snapshot, evidence, inspect_error = result
+    policy = json.loads(case['policy'])
+    current, _ = get_policy(db, task['node'])
+    ai = ('pending' if status == 'succeeded' and current['enabled'] and current['auto_ai'] else 'unavailable') if policy['auto_ai'] else 'disabled'
+    db.execute('UPDATE abuse_cases SET status=?,error=?,finished=?,snapshot=?,evidence=?,inspection_error=?,ai_status=?,dispatch_allowed=0 WHERE id=?',
+               (status,error,ts,snapshot,evidence,inspect_error,ai,task['id']))
+    reset_observations(db, task['node'], task['uuid'])
+    notify(db,case,name,status,snapshot,error)
+    s.log(db, f"自动封禁{'成功' if status == 'succeeded' else '未成功'} · {name} · {task['target']}")
+
+
+def reconcile(db, ts, node=None):
+    where = "a.status IN ('pending','sent')" + (' AND a.node=?' if node is not None else '')
+    args = (node,) if node is not None else ()
+    rows = db.execute('SELECT a.*,c.status AS command_status,c.error AS command_error,c.delivered AS command_delivered,'
+                      'n.name AS node_name FROM abuse_cases a LEFT JOIN commands c ON c.id=a.id '
+                      'LEFT JOIN nodes n ON n.id=a.node WHERE ' + where, args).fetchall()
+    for case in rows:
+        command_status = case['command_status']
+        if command_status == 'pending':
+            continue
+        if command_status in ('succeeded','failed'):
+            # Normal acknowledgements update both records atomically. A legacy or
+            # interrupted restore with no corresponding evidence cannot invent success.
+            status, error = 'cancelled', 'result_missing'
+        elif command_status == 'expired':
+            status, error = 'expired', case['command_error'] or 'expired'
+        else:
+            status, error = 'cancelled', case['command_error'] or 'cancelled'
+        db.execute('UPDATE abuse_cases SET status=?,error=?,finished=?,dispatch_allowed=0,ai_status=CASE '
+                   "WHEN ai_status='disabled' THEN 'disabled' ELSE 'unavailable' END WHERE id=?",
+                   (status,error,ts,case['id']))
+        if status == 'expired' and case['command_delivered'] is not None:
+            notify(db,case,case['node_name'] or '未知节点',status,case['snapshot'],error)
+
+
+def maintain(db, ts, retention_days):
+    reconcile(db, ts)
+    db.execute('DELETE FROM abuse_observations WHERE sampled<?', (ts - MAX_WINDOW * 60 - 120,))
+    db.execute('DELETE FROM abuse_cases WHERE finished<?', (ts - retention_days * 86400,))
+
+
+def enrich(db, nodes):
+    for node in nodes:
+        node['abuse_policy'], _ = get_policy(db, node['id'])
+        node['abuse_cases'] = []
+        for case in db.execute('SELECT id,target,created,finished,status,error,snapshot,context,ai_status,ai_report,inspection_error '
+                               'FROM abuse_cases WHERE node=? ORDER BY created DESC,id DESC LIMIT 10', (node['id'],)):
+            summary = dict(case)
+            summary['reasons'] = json.loads(summary.pop('context'))['reasons']
+            node['abuse_cases'].append(summary)
+        for row in node['instances']:
+            row.setdefault('auto_ban_capable', False)

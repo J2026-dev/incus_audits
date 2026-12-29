@@ -14,7 +14,7 @@ import threading
 from audit import store as s
 from audit.services import Services
 from audit.geoip import GeoDB
-from audit import VERSION, auth, control, inspection, integrations, storage
+from audit import VERSION, auth, control, inspection, integrations, storage, abuse
 
 
 class Controller(ThreadingHTTPServer):
@@ -99,11 +99,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({}, 404)
         size = int(self.headers.get('Content-Length', 0))
         limits = {'/api/v1/report': 8 * 1024 * 1024, '/api/v1/integrations': 32768,
-                  '/api/v1/inspection/result': inspection.MAX_RESULT_BYTES}
+                  '/api/v1/inspection/result': inspection.MAX_RESULT_BYTES,
+                  '/api/v1/control/result': inspection.MAX_RESULT_BYTES + 4096}
         limit = limits.get(path, 8192)
         s.require(0 < size <= limit and self.headers.get_content_type() == 'application/json')
         if path in ('/api/v1/inspection', '/api/v1/inspection/status', '/api/v1/inspection/result',
-                    '/api/v1/audit/evidence'):
+                    '/api/v1/audit/evidence', '/api/v1/abuse/policy', '/api/v1/control/result'):
             def unique_fields(pairs):
                 value = dict(pairs)
                 s.require(len(value) == len(pairs))
@@ -121,9 +122,9 @@ class Handler(BaseHTTPRequestHandler):
                 if path == '/api/v1/enroll':
                     result['token'] = s.enroll(db, auth[7:])
                 elif path == '/api/v1/report':
-                    result = s.report(db, auth[7:], data, response=True, deliver_inspection=not app.demo)
+                    result = s.report(db, auth[7:], data, response=True, deliver_inspection=not app.demo, deliver_abuse=not app.demo)
                 elif path == '/api/v1/control/result':
-                    result = control.result(db, auth[7:], data)
+                    result = control.result(db, auth[7:], data, allow_auto=not app.demo)
                 else:
                     if app.demo:
                         raise s.Denied
@@ -183,6 +184,9 @@ class Handler(BaseHTTPRequestHandler):
                     result = inspection.enqueue(db, data)
                 elif path == '/api/v1/control':
                     result = control.enqueue(db, data)
+                elif path == '/api/v1/abuse/policy':
+                    s.require(not app.demo, '演示模式不启用自动封禁')
+                    result = abuse.configure(db, data)
                 elif path == '/api/v1/purge':
                     result = storage.purge(db, data)
                 else:

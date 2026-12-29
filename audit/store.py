@@ -1,6 +1,6 @@
 """Metric storage, enrollment, rollups and incident lifecycle."""
 from .database import connect, initialize
-from . import control, inspection
+from . import control, inspection, abuse
 import hashlib
 import ipaddress
 import json
@@ -54,7 +54,7 @@ ALERT_KINDS = ('quota_pct', 'cpu', 'memory_pct', 'processes', 'tcp', 'disk', 'mb
 OPT_IN = ('memory_pct', 'src_count', 'dst_count', 'rate_limit')
 RULES.update({'alert_' + kind: (0 if kind in OPT_IN else 2, 0, 2) for kind in ALERT_KINDS})
 METRICS = ('cpu', 'memory', 'memory_total', 'disk', 'disk_total', 'tcp', 'udp',
-           'processes', 'tcp_total', 'syn', 'time_wait', 'src_count', 'dst_count', 'listen_count',
+           'processes', 'tcp_total', 'syn', 'time_wait', 'new_tcp', 'src_count', 'dst_count', 'listen_count',
            'rx', 'tx', 'rx_bytes', 'tx_bytes', 'rx_rate', 'tx_rate')
 
 
@@ -86,7 +86,7 @@ def now():
 
 
 def init(path):
-    initialize(path, SCHEMA)
+    initialize(path, SCHEMA + abuse.SCHEMA)
     with connect(path, True) as db:
         # Upgrade existing installations and restored pre-policy snapshots in place.
         for table, column, dtype in [('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
@@ -144,6 +144,7 @@ def rebind(db, data):
     ident = number(data['id'])
     node = db.execute('SELECT name FROM nodes WHERE id=?', (ident,)).fetchone()
     require(node and node[0] == data.get('confirm'), '请输入完整节点名称确认重新绑定')
+    abuse.clear_node(db, ident)
     control.clear_node(db, ident)
     inspection.clear_node(db, ident)
     return pairing_code(db, node[0])
@@ -165,6 +166,7 @@ def enroll(db, code):
     # Only the confirmed rebind action can issue a code for an existing name.
     existing = db.execute('SELECT id FROM nodes WHERE name=?', (row[0],)).fetchone()
     if existing:
+        abuse.clear_node(db, existing[0])
         control.clear_node(db, existing[0])
         inspection.clear_node(db, existing[0])
         db.execute("UPDATE nodes SET hash=?,created=?,seen=NULL,sampled=NULL,snapshot='[]',arch=NULL,version=NULL WHERE id=?",
@@ -200,6 +202,7 @@ def update_node(db, data):
         require(data.get('confirm') == row[0], '请输入完整节点名称确认撤销')
         db.execute('DELETE FROM host_snapshot WHERE node=?', (ident,))
         db.execute('DELETE FROM pairing WHERE name=?', (row[0],))
+        abuse.clear_node(db, ident, remove=True)
         control.clear_node(db, ident)
         inspection.clear_node(db, ident)
         db.execute('DELETE FROM nodes WHERE id=?', (ident,))
@@ -213,6 +216,7 @@ def clean(raw):
     require('/' not in row['project'] + row['name'])
     control.clean(raw, row)
     inspection.clean(raw, row)
+    abuse.clean(raw, row)
     info = raw.get('info', {})
     require(isinstance(info, dict))
     keys = ('image', 'pool', 'quota', 'cpu_limit', 'cpu_allowance', 'rx_limit', 'tx_limit', 'memory_limit', 'network')
@@ -223,7 +227,7 @@ def clean(raw):
     for k in METRICS:
         v = raw.get(k)
         require(v is None or (type(v) in (int, float) and 0 <= v <= 2**63-1 and math.isfinite(v)))
-        if k in ('tcp', 'udp', 'rx_bytes', 'tx_bytes', 'processes', 'tcp_total', 'syn', 'time_wait', 'src_count', 'dst_count', 'listen_count') and v is not None:
+        if k in ('tcp', 'udp', 'rx_bytes', 'tx_bytes', 'processes', 'tcp_total', 'syn', 'time_wait', 'new_tcp', 'src_count', 'dst_count', 'listen_count') and v is not None:
             number(v, 0, 10**15)
         row[k] = v
     if 'listen' in raw:
@@ -306,7 +310,7 @@ def clean_host(raw):
     return result
 
 
-def report(db, token, data, *, response=False, deliver_inspection=True):
+def report(db, token, data, *, response=False, deliver_inspection=True, deliver_abuse=True):
     node = db.execute('SELECT * FROM nodes WHERE hash=?', (digest(token),)).fetchone()
     if not node:
         raise Denied
@@ -314,9 +318,10 @@ def report(db, token, data, *, response=False, deliver_inspection=True):
     require(isinstance(data['instances'], list) and len(data['instances']) <= 5000)
     rows = [clean(r) for r in data['instances']]
     ident = node['id']
+    sampled = number(data['sampled'])
     db.execute('UPDATE nodes SET snapshot=?,version=?,arch=?,seen=?,sampled=? WHERE id=?',
                (json.dumps(rows, separators=(',', ':')), text(data['version'], 32), text(data['arch'], 32),
-                ts, number(data['sampled']), ident))
+                ts, sampled, ident))
     db.execute('INSERT INTO host_snapshot(node,sampled,metrics) VALUES(?,?,?) '
                'ON CONFLICT(node) DO UPDATE SET sampled=excluded.sampled,metrics=excluded.metrics',
                (ident, data['sampled'], json.dumps(clean_host(data.get('host', {})))))
@@ -358,7 +363,8 @@ def report(db, token, data, *, response=False, deliver_inspection=True):
       peak=CASE WHEN hourly.peak > excluded.peak THEN hourly.peak ELSE coalesce(excluded.peak,hourly.peak) END,
       rx=coalesce(hourly.rx+excluded.rx,hourly.rx,excluded.rx), tx=coalesce(hourly.tx+excluded.tx,hourly.tx,excluded.tx)''',
                (ts - ts % 3600, ident, total('tcp'), total('rx_bytes'), total('tx_bytes')))
-    command = control.dispatch(db, ident, rows, deliver=response)
+    auto_fresh = deliver_abuse and abuse.on_report(db, node, rows, sampled, ts, deliver=response)
+    command = control.dispatch(db, ident, rows, deliver=response, auto_fresh=auto_fresh, allow_auto=deliver_abuse)
     job = inspection.dispatch(db, ident, rows, deliver=response and deliver_inspection and command is None)
     if response:
         result = {'interval': node['interval']}
@@ -380,6 +386,7 @@ def maintain(db):
     ts, cfg = now(), settings(db)
     control.maintain(db, ts)
     inspection.maintain(db, ts)
+    abuse.maintain(db, ts, cfg['event_days'])
     for node in db.execute('SELECT id,name,created,seen,interval FROM nodes'):
         if not online(node, ts) and ts - node['created'] > 60:
             transition(db, node, '', 'offline', '未收到节点心跳', '高风险', ts, cfg)
@@ -407,6 +414,7 @@ def dashboard(db):
         for instance in node['instances']:
             instance.setdefault('inspect_capable', False)
     control.enrich(db, nodes, ts)
+    abuse.enrich(db, nodes)
     counts = db.execute('SELECT count(*) AS active, count(*)-count(ack) AS unacked FROM events WHERE ended IS NULL').fetchone()
     return dict(nodes=nodes, ts=ts, settings=settings(db),
                 pending=records(db, 'SELECT name,expires FROM pairing WHERE expires>? ORDER BY expires DESC LIMIT 100', (ts,)),
@@ -450,7 +458,7 @@ def network(db, data):
             b['deltas'] += 1
         if 'rx_rate' in m and 'tx_rate' in m:
             b['speed'] = max(b.get('speed', 0), m['rx_rate'] + m['tx_rate'])
-        for key in ('cpu', 'disk', 'memory', 'processes', 'tcp', 'udp', 'syn', 'time_wait', 'src_count', 'dst_count'):
+        for key in ('cpu', 'disk', 'memory', 'processes', 'tcp', 'udp', 'syn', 'time_wait', 'new_tcp', 'src_count', 'dst_count'):
             if key in m:
                 b[key] = max(b.get(key, 0), m[key])
                 if key in ('tcp', 'src_count', 'dst_count'):

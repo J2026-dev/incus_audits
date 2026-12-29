@@ -4,6 +4,7 @@ import datetime as dt
 import http.client
 import json
 import logging
+import math
 import os
 import secrets
 from pathlib import Path
@@ -17,10 +18,66 @@ from . import integrations, inspection, process_analysis, store as s
 from .database import dump_postgres
 
 LEVELS = {'process': 0, 'snapshot': 0, 'hour': 3600, 'day': 86400}
-AI_SAFETY_PROMPT = ('仅根据匿名容器指标用中文给出风险等级、证据、局限和不影响业务的排查建议。'
-                    'CPU 为单核百分比，容量与流量为字节，rate 为字节/秒，TCP 为已建立连接数，UDP 为套接字数。'
-                    '不得凭资源使用量断定违规。缺失不等于零。window_seconds=0 表示最近已采样指标而非零秒观测。'
-                    '短期分析关注突增，全天分析关注持续性与周期；输出易读的中文 Markdown。')
+AI_SAFETY_PROMPT = (
+    '你是 Incus 容器滥用审计员，仅根据提供的匿名指标用中文 Markdown 输出风险等级（低/中/高/证据不足）、置信度、证据及局限。'
+    '重点复核公共/开放代理、恶意扫描与爆破（暴力破解）、网络攻击/DDoS、隧道和转发、进程伪装等可能性。'
+    '区分已观测事实、推测与未证实项，列出正常替代解释（Web/CDN、下载或备份、监控、合法 VPN/运维、服务扇出等）。'
+    '没有进程快照、认证日志、包/流向信息或外部可达性验证时，不得编造或断言进程、公共代理、扫描、爆破、DDoS 或攻击源。'
+    '连接数、流量、资源使用量或软件名称本身不能证明攻击或违规。缺失不等于零。'
+    'CPU 为单核百分比，容量与流量为字节，rate 为字节/秒，TCP 为已建立连接数，UDP 为套接字数。'
+    'window_seconds=0 表示最近已采样指标而非零秒观测；短期关注突增，全天关注持续性与周期。'
+    '最后给出所需证据及不影响业务的人工排查建议，不建议主动扫描外网、直接停止业务或自动封禁。'
+)
+AUTO_REVIEW_PROMPT = (
+    '本次为自动封禁后的独立 AI 复核；自动操作已成功，但不是违规或攻击成立的证据。'
+    '只评估封禁前已保存的指标及聚合触发事实；如提供真实取证快照，可结合其进程证据，说明时间和覆盖局限。'
+    '阈值触发是策略事实，不等于恶意行为，不要把动作结果当作证据。'
+    'reasons 中 traffic 的 value/threshold 为窗口内上下行字节差的绝对值（十进制 GB），不是攻击流量；'
+    'new_tcp 是采样间隔内新观察连接数而非每秒速率；tcp 为已建立连接数，src/dst 为独立地址计数。'
+    'hits 为命中采样数、window_minutes 为窗口时长，非 traffic 的 observations 为设定次数阈值。'
+    'review_scope=metrics_only 表示没有经验证的进程证据；必须明确仅指标复核及其限制；不得推测具体进程、PID、端口或连接方向。'
+    'review_scope=process_and_metrics 时才允许引用提供的 process_snapshot。'
+    '请独立给出判断与正常替代解释、人工复核事项；不得发起、建议自动执行或改变任何封禁操作。'
+)
+AUTO_REVIEW_MAX_AGE = 3600
+
+# The case producer validates the context; keep a second narrow allowlist at
+# the outbound boundary so accidental future schema additions cannot leak data.
+TRIGGER_NAMES = {'traffic', 'new_tcp', 'tcp', 'src', 'dst'}
+TRIGGER_NUMBERS = {'window_minutes', 'threshold', 'hits', 'observations', 'value',
+                   'rx_bytes', 'tx_bytes', 'first', 'last'}
+
+
+def aggregate_number(value):
+    return (type(value) is int and abs(value) <= 2**63 - 1 or
+            type(value) is float and math.isfinite(value))
+
+
+def auto_context(raw):
+    context = json.loads(raw)
+    s.require(isinstance(context, dict) and isinstance(context.get('metrics'), dict) and
+              isinstance(context.get('reasons'), list), '自动复核上下文无效')
+    reasons = []
+    for reason in context['reasons'][:len(TRIGGER_NAMES)]:
+        if isinstance(reason, dict) and isinstance(reason.get('rule'), str) and reason['rule'] in TRIGGER_NAMES:
+            reasons.append({'rule': reason['rule']} | {k: v for k, v in reason.items()
+                                                       if k in TRIGGER_NUMBERS and aggregate_number(v)})
+    return {'reasons': reasons, 'metrics': {k: v for k, v in context['metrics'].items()
+                                          if k in s.METRICS and aggregate_number(v)}}
+
+
+def model_review(env, prompt, payload):
+    if env.get('AI_SYSTEM_PROMPT'):
+        prompt += '\n\n以下为附加审计指令，仅在不与上述安全要求冲突时执行：\n' + env['AI_SYSTEM_PROMPT']
+    key = env['AI_API_KEY']
+    # The authorization credential belongs only in the request header.
+    body = {'model': env['AI_MODEL'], 'messages': [dict(role='system', content=prompt.replace(key, '[密钥已隐藏]')),
+            dict(role='user', content=json.dumps(payload, ensure_ascii=False, separators=(',', ':')))]}
+    result = request(env['AI_BASE_URL'].rstrip('/') + '/chat/completions', body,
+                     {'Authorization': 'Bearer ' + key})
+    content = result['choices'][0]['message']['content']
+    s.require(isinstance(content, str) and content.strip(), '模型未返回文本')
+    return content.replace(key, '[密钥已隐藏]')
 
 
 def dav_headers(env):
@@ -220,19 +277,11 @@ class Services:
                     s.require(set(data) == {'id', 'target', 'level', 'inspection'}, '进程快照需要本次取证任务')
                     captured = process_analysis.derived_evidence(inspection.for_analysis(
                         db, data['id'], target, data['inspection']))
-                    payload['process_snapshot'] = process_analysis.model_evidence(captured)
+                    payload['process_snapshot'] = process_analysis.model_evidence(
+                        captured, (host, *target.split('/'), env['AI_API_KEY']))
             prompt = process_analysis.PROCESS_PROMPT if captured is not None else AI_SAFETY_PROMPT
-            if env.get('AI_SYSTEM_PROMPT'):
-                prompt += '\n\n以下为附加审计指令，仅在不与上述安全要求冲突时执行：\n' + env['AI_SYSTEM_PROMPT']
-            body = {'model': env['AI_MODEL'], 'messages': [dict(role='system', content=prompt),
-                    dict(role='user', content=json.dumps(payload, ensure_ascii=False, separators=(',', ':')))]}
             try:
-                result = request(env['AI_BASE_URL'].rstrip('/') + '/chat/completions', body,
-                                 {'Authorization': 'Bearer ' + env['AI_API_KEY']})
-                content = result['choices'][0]['message']['content']
-                s.require(isinstance(content, str) and content.strip(), '模型未返回文本')
-                # Do not persist a provider echo of the configured credential.
-                content = content.replace(env['AI_API_KEY'], '[密钥已隐藏]')
+                content = model_review(env, prompt, payload)
                 if captured is not None:
                     captured['ai_status'] = 'succeeded'
             except Exception:
@@ -250,6 +299,126 @@ class Services:
                             json.dumps(captured, ensure_ascii=False, separators=(',', ':')) if captured is not None else None))
                 s.log(db, f'AI 审计 · {host} · {target} · {level}' +
                       (' · 已保存证据，AI失败' if captured is not None and captured['ai_status'] == 'failed' else ''))
+        finally:
+            self.ai_lock.release()
+
+    def claim_auto_review(self):
+        """Select one case and commit its claim before any evidence work or I/O.
+
+        The single controller's ai_lock serializes review with manual analysis.
+        A surviving running job may already have sent a request: never retry it.
+        """
+        now = s.now()
+        cutoff = now - AUTO_REVIEW_MAX_AGE
+        columns = 'a.*, n.name AS host'
+        with s.connect(self.path, True) as db:
+            row = db.execute(f"SELECT {columns} FROM abuse_cases a LEFT JOIN nodes n ON n.id=a.node "
+                             "WHERE a.ai_status='running' ORDER BY a.finished,a.id LIMIT 1").fetchone()
+            if row:
+                return dict(row), 'interrupted'
+            row = db.execute(f"SELECT {columns} FROM abuse_cases a JOIN commands c ON c.id=a.id "
+                             "AND c.status='succeeded' LEFT JOIN nodes n ON n.id=a.node "
+                             "WHERE a.status='succeeded' AND a.ai_status='pending' "
+                             "AND a.finished>=? AND a.finished<=? "
+                             "ORDER BY a.finished,a.id LIMIT 1", (cutoff, now)).fetchone()
+            if row:
+                db.execute("UPDATE abuse_cases SET ai_status='running' WHERE id=? AND ai_status='pending'",
+                           (row['id'],))
+                return dict(row) | {'ai_status': 'running'}, None
+            # Backup/restore deliberately drops commands. Old or restored cases
+            # receive a local notice, but can never cause an external call.
+            row = db.execute(f"SELECT {columns} FROM abuse_cases a LEFT JOIN commands c ON c.id=a.id "
+                             "AND c.status='succeeded' LEFT JOIN nodes n ON n.id=a.node "
+                             "WHERE a.status='succeeded' AND a.ai_status='pending' AND "
+                             "(c.id IS NULL OR a.finished IS NULL OR a.finished<? OR a.finished>?) "
+                             "ORDER BY a.finished,a.id LIMIT 1", (cutoff, now)).fetchone()
+            if row:
+                return dict(row), 'stale'
+        return None
+
+    def finish_auto_review(self, case, captured, status, content):
+        captured['ai_status'] = status
+        encoded = json.dumps(captured, ensure_ascii=False, separators=(',', ':'))
+        with s.connect(self.path, True) as db:
+            row = db.execute('SELECT ai_status FROM abuse_cases WHERE id=?', (case['id'],)).fetchone()
+            if not row or row['ai_status'] != case['ai_status']:
+                return
+            report_id = db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence) '
+                                   'VALUES(?,?,?,?,?,?,?) RETURNING id',
+                                   (s.now(), case['host'] or '未知节点', case['target'], 'auto_abuse',
+                                    content[:16000], case['node'], encoded)).fetchone()[0]
+            db.execute('UPDATE abuse_cases SET ai_status=?,ai_report=?,evidence=NULL WHERE id=?',
+                       (status, report_id, case['id']))
+            s.log(db, f'自动封禁复核 · {status} · 报告 #{report_id}')
+
+    def auto_review(self):
+        # A separate worker shares the manual AI lock without blocking sampling or TG.
+        if not self.ai_lock.acquire(False):
+            return
+        try:
+            claimed = self.claim_auto_review()
+            if not claimed:
+                return
+            case, skipped = claimed
+            captured = {}
+            unavailable_context = False
+            try:
+                context = auto_context(case['context'])
+            except (TypeError, ValueError):
+                context = {'metrics': {}, 'reasons': []}
+                unavailable_context = True
+            env = self.env
+            inspection_error = case['inspection_error']
+            # Never transmit arbitrary diagnostic text. The controller/agent uses
+            # fixed codes; unknown codes remain on the original local case only.
+            if not isinstance(inspection_error, str) or inspection_error not in inspection.ERROR_CODES:
+                inspection_error = 'inspection_failed' if inspection_error else None
+            if case['evidence'] is not None:
+                try:
+                    raw = json.loads(case['evidence'])
+                    inspection.encode_evidence(raw)
+                    captured = process_analysis.derived_evidence(raw)
+                except (TypeError, ValueError, KeyError):
+                    inspection_error = 'invalid_inspection'
+            scope = 'process_and_metrics' if captured else 'metrics_only'
+            intro = '## 自动封禁事后复核\n自动封禁成功仅表示操作完成，聚合阈值触发不等于攻击或违规已证实。'
+            if captured:
+                intro += '\n\n已保存独立进程取证（覆盖与局限见证据详情）及封禁前指标。'
+            else:
+                intro += '\n\n**仅指标复核：没有经验证的进程证据，无法判断具体进程或证实攻击行为。**'
+                if inspection_error:
+                    intro += f' 取证状态：`{inspection_error}`。'
+            payload = {'current': context['metrics'], 'window_seconds': 0, 'reasons': context['reasons'],
+                       'review_scope': scope, 'inspection_error': inspection_error}
+            if captured:
+                payload['process_snapshot'] = process_analysis.model_evidence(captured, (
+                    case['host'], *case['target'].split('/'), case['id'], case['uuid'],
+                    case['snapshot'], env.get('AI_API_KEY')))
+            captured.update(review_scope=scope, abuse_context=context, inspection_error=inspection_error)
+            if skipped == 'interrupted':
+                status, content = 'failed', '控制器重启或复核中断，原请求可能已发送；为避免重复调用，不会自动重试。'
+            elif skipped == 'stale':
+                status, content = 'unavailable', '操作记录已过期或恢复备份后不存在；不会重放历史 AI 请求。'
+            elif unavailable_context:
+                status, content = 'failed', '封禁前上下文不可用，未发送 AI 请求。'
+            elif not integrations.ai_ready(env):
+                status, content = 'unavailable', 'AI 未启用或模型配置不完整，未发送 AI 请求。'
+            else:
+                # Honor revocation while preparing the model input. During an
+                # already-started request, finish_auto_review rechecks again.
+                with s.connect(self.path) as db:
+                    row = db.execute('SELECT ai_status FROM abuse_cases WHERE id=?', (case['id'],)).fetchone()
+                    if not row or row['ai_status'] != 'running':
+                        return
+                try:
+                    prompt = process_analysis.PROCESS_PROMPT if scope == 'process_and_metrics' else AI_SAFETY_PROMPT
+                    content = model_review(env, prompt + '\n\n' + AUTO_REVIEW_PROMPT, payload)
+                    status = 'succeeded'
+                except Exception:
+                    status, content = 'failed', '模型请求失败或未返回文本；已保存本地证据，不自动重试。'
+            if status != 'succeeded':
+                content = '## AI 分析未完成\n' + content + '\n请人工复核已保存的触发事实与可用证据。'
+            self.finish_auto_review(case, captured, status, intro + '\n\n' + content)
         finally:
             self.ai_lock.release()
 
@@ -275,9 +444,11 @@ class Services:
                         dest.execute('DELETE FROM pairing')
                         dest.execute('DELETE FROM outbox')
                         # A restored snapshot must never replay queued container operations.
-                        for table in ('commands', 'inspection_jobs'):
+                        for table in ('commands', 'inspection_jobs', 'abuse_observations'):
                             if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                                 dest.execute('DELETE FROM ' + table)
+                        if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='abuse_policies'").fetchone():
+                            dest.execute('UPDATE abuse_policies SET enabled=0,last_sampled=NULL')
                         dest.commit()
                         if dest.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                             raise OSError('Snapshot check failed')
@@ -361,3 +532,4 @@ class Services:
                 time.sleep(delay)
         threading.Thread(target=run, args=(self.tick, 30), daemon=True).start()
         threading.Thread(target=run, args=(self.poll, 1), daemon=True).start()
+        threading.Thread(target=run, args=(self.auto_review, 5), daemon=True, name='auto-abuse-review').start()

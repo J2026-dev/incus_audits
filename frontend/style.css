@@ -1170,3 +1170,47 @@ dialog:has(.detail-scroll) {
 .signal-high { color: #d44d4d; }
 .evidence-ai-failure { color: var(--ink); border: 1px solid #d44d4d; background: color-mix(in srgb,#d44d4d 9%,var(--surface)); }
 .audit-report { scroll-margin-top: 20px; }
+
+/* Per-node automatic abuse policy and case history */
+.abuse-panel, .abuse-panel > *, .abuse-case, .abuse-case-body { min-width: 0; overflow-wrap: anywhere; }
+.abuse-panel > .note { margin-top: 14px; }
+.abuse-health { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 10px; margin-top: 16px; }
+.abuse-health > div { display: grid; align-content: start; justify-items: start; gap: 5px; min-width: 0; padding: 12px; border-radius: 12px; background: var(--bg); }
+.abuse-inline-code { display: inline; padding: 0; background: transparent; color: inherit; font-weight: 600; }
+.abuse-history { margin-top: 20px; }
+.abuse-history > .row { flex-wrap: wrap; margin-bottom: 8px; }
+.abuse-case summary { display: flex; align-items: flex-start; gap: 9px; list-style: none; }
+.abuse-case summary::-webkit-details-marker { display: none; }
+.abuse-case summary::before { content: "▸"; color: var(--dim); flex: none; }
+.abuse-case[open] summary::before { content: "▾"; }
+.abuse-case summary > span:first-of-type { flex: 1; min-width: 0; }
+.abuse-badges { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
+.abuse-badges .badge { white-space: normal; }
+.abuse-case-body { display: grid; grid-template-columns: minmax(0,1fr); gap: 12px; margin: 10px 0 0 16px; }
+.abuse-reasons, .abuse-rule-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
+.abuse-reason, .abuse-rule { min-width: 0; background: var(--bg); padding: 13px; border-radius: 12px; }
+.abuse-reasons { margin-top: 8px; }
+.abuse-reason .evidence-detail { grid-template-columns: minmax(90px,42%) minmax(0,1fr); }
+.abuse-error { color: var(--ink); border: 1px solid #d44d4d; background: color-mix(in srgb,#d44d4d 9%,var(--surface)); }
+.abuse-evidence-context { margin-bottom: 16px; }
+.abuse-evidence-context > b { display: block; margin: 12px 0 6px; }
+#abuse-policy-form { min-width: 0; overflow-wrap: anywhere; }
+.abuse-switch { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--ink); cursor: pointer; min-width: 0; }
+.abuse-switch span { flex: 1; min-width: 0; }
+.abuse-switch small { margin-top: 4px; }
+.abuse-switch + .abuse-switch { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.abuse-rule > p { font-size: 13px; margin: 8px 0 12px; }
+.abuse-rule-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
+.abuse-rule-fields label { font-size: 13px; }
+.abuse-rule-fields input { width: 100%; min-width: 0; background: var(--surface); padding: 10px; }
+#abuse-confirm { min-width: 0; }
+@media (max-width: 900px) { .abuse-health { grid-template-columns: repeat(2,minmax(0,1fr)); } }
+@media (max-width: 650px) {
+  .abuse-rule-grid, .abuse-reasons { grid-template-columns: minmax(0,1fr); }
+  .abuse-case summary { flex-wrap: wrap; }
+  .abuse-badges { flex-basis: 100%; justify-content: flex-start; margin-left: 16px; }
+  .abuse-case-body { margin-left: 0; }
+  .abuse-health > div, .abuse-reason, .abuse-rule { padding: 10px; }
+}
+.ai-prompt-default { padding: 8px 0; min-width: 0; overflow-wrap: anywhere; }
+.ai-prompt-default p { margin-top: 8px; }

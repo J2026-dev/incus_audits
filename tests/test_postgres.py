@@ -18,14 +18,14 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from audit import control, inspection, storage, store as s
+from audit import abuse, control, inspection, storage, store as s
 from audit.database import dump_postgres
 from audit.services import evidence, telegram_command
 
 
-EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs')
+EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations')
 TABLES = ('pairing', 'nodes', 'host_snapshot', 'samples', 'hourly', 'events',
-          'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs')
+          'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases')
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy' / 'iaudit'
 
 
@@ -82,7 +82,10 @@ class PostgreSQLBackupUnit(unittest.TestCase):
         args = deploy_args('pg_restore', '--clean')
         for flag in ('--clean', '--if-exists', '--single-transaction', '--exit-on-error', '--role=auditor'):
             self.assertIn(flag, args)
-        self.assertIn('ON_ERROR_STOP=1', deploy_args('psql', 'public.commands'))
+        cleanup = deploy_args('psql', 'public.commands')
+        self.assertIn('ON_ERROR_STOP=1', cleanup)
+        self.assertIn('public.abuse_observations', cleanup[cleanup.index('-c') + 1])
+        self.assertIn('UPDATE public.abuse_policies SET enabled=0', cleanup[cleanup.index('-c') + 1])
 
 
     @unittest.skipUnless(shutil.which('bash'), 'requires Bash for mocked restore flow')
@@ -235,6 +238,26 @@ class PostgreSQL(unittest.TestCase):
     def maintain(self):
         with s.connect(None, True) as db:
             s.maintain(db)
+
+    def test_abuse_policy_and_snapshot_ack(self):
+        self.seed_control()
+        row = dict(self.instance, auto_ban_capable=True, tcp=801)
+        p = abuse.default_policy() | {'enabled': True}
+        for k,r in p['rules'].items(): r['enabled'] = (k == 'tcp')
+        p['rules']['tcp']['observations'] = 1
+        with s.connect(None,True) as db:
+            abuse.configure(db,dict(id=1,policy=p,confirm='node'))
+        self.ts += 15
+        self.assertNotIn('command',self.report(row))
+        self.ts += 15
+        task = self.report(row)['command']
+        self.assertEqual(task['action'],'auto_ban')
+        self.ack(task['id'],snapshot=abuse.expected_snapshot(task['id']))
+        with s.connect(None) as db:
+            case = db.execute('SELECT * FROM abuse_cases WHERE id=?',(task['id'],)).fetchone()
+            self.assertEqual(case['status'],'succeeded')
+            self.assertEqual(case['snapshot'],abuse.expected_snapshot(task['id']))
+            self.assertEqual(db.execute('SELECT count(*) FROM abuse_observations').fetchone()[0],0)
 
     def test_concurrent_enqueue_and_partial_unique_indexes(self):
         self.seed_control()
@@ -413,6 +436,10 @@ class PostgreSQL(unittest.TestCase):
             s.issue(db, 'pending')
             db.execute('INSERT INTO outbox(ts,body,kind) VALUES(?,?,?)', (self.ts, 'pending alert', 'disk'))
             pending_inspection = inspection.enqueue(db, inspection_request)
+            policy = abuse.default_policy() | {'enabled': True}
+            abuse.configure(db,dict(id=1,policy=policy,confirm='node'))
+            db.execute('INSERT INTO abuse_observations(node,uuid,target,sampled,tcp) VALUES(?,?,?,?,?)',
+                       (1,self.instance['uuid'],'p/ct',self.ts,900))
             for table in EPHEMERAL:
                 self.assertGreater(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 0)
         source = self.tasks()
@@ -439,6 +466,9 @@ class PostgreSQL(unittest.TestCase):
             with s.connect(None, True) as db:
                 db.execute('DROP TABLE commands')
                 db.execute('DROP TABLE inspection_jobs')
+                db.execute('DROP TABLE abuse_observations')
+                db.execute('DROP TABLE abuse_policies')
+                db.execute('DROP TABLE abuse_cases')
             subprocess.run([*raw_dump, '-f', str(archives['legacy'])], check=True, timeout=60)
 
             restore_args = disposable_db_args(deploy_args('pg_restore', '--clean'), 'ia_restore')
@@ -475,6 +505,8 @@ class PostgreSQL(unittest.TestCase):
                         self.assertEqual(self.tasks(), [])
                         with s.connect(None) as db:
                             self.assertEqual(db.execute('SELECT count(*) FROM inspection_jobs').fetchone()[0],0)
+                            self.assertEqual(db.execute('SELECT count(*) FROM abuse_observations').fetchone()[0],0)
+                            self.assertFalse(abuse.get_policy(db,1)[0]['enabled'])
                             for job in old_inspections | ({previous_inspection} if previous_inspection else set()):
                                 with self.assertRaises(ValueError):
                                     inspection.for_analysis(db,1,'p/ct',job)
