@@ -1,27 +1,174 @@
-"""Opt-in PostgreSQL integration test. Requires a disposable DB named ia_test."""
+"""PostgreSQL tests.
+
+Unit checks run offline. Integration tests require PGDATABASE=ia_test, psycopg 3,
+matching pg_dump/pg_restore, and two dedicated, empty databases (ia_test and
+ia_restore) on the same PostgreSQL server. Never point them at a real controller.
+The test user must be able to create/drop app tables in both public schemas.
+"""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import tempfile
+from threading import Barrier
 import unittest
+from unittest.mock import patch
+from uuid import uuid4
 
-from audit import store as s
+from audit import control, storage, store as s
 from audit.database import dump_postgres
 from audit.services import evidence, telegram_command
 
 
+EPHEMERAL = ('pairing', 'outbox', 'commands')
+TABLES = ('pairing', 'nodes', 'host_snapshot', 'samples', 'hourly', 'events',
+          'reports', 'logs', 'kv', 'outbox', 'commands')
+DEPLOY = Path(__file__).resolve().parents[1] / 'deploy' / 'iaudit'
+
+
+def deploy_args(tool, flag):
+    """Read only the relevant command arguments, never execute the installer."""
+    lines = [shlex.split(line) for line in DEPLOY.read_text(encoding='utf-8').splitlines()
+             if f' postgres {tool} ' in line and flag in line]
+    if len(lines) != 1:
+        raise AssertionError(f'Expected one deployment {tool} command with {flag}')
+    args = lines[0][lines[0].index(tool) + 1:]
+    return args[:next((i for i, arg in enumerate(args) if arg in ('<', '>')), len(args))]
+
+
+def disposable_db_args(args, dbname):
+    """Reuse deployment CLI options without its production DB or role names."""
+    result = ['--no-password', f'--dbname={dbname}']
+    args = iter(args)
+    for arg in args:
+        if arg in ('-U', '-d'):
+            next(args)
+        elif not arg.startswith('--role='):
+            result.append(arg)
+    return result
+
+
+class PostgreSQLBackupUnit(unittest.TestCase):
+    def test_dump_arguments(self):
+        with patch('audit.database.subprocess.run') as run:
+            dump_postgres(Path('test.dump'))
+        dump, verify = run.call_args_list
+        args = dump.args[0]
+        self.assertEqual(args[0], 'pg_dump')
+        for table in EPHEMERAL:
+            self.assertIn(f'--exclude-table-data=public.{table}', args)
+            self.assertNotIn(f'--exclude-table=public.{table}', args)
+        self.assertIn('--format=custom', args)
+        self.assertTrue(dump.kwargs['check'])
+        self.assertEqual(verify.args[0], ['pg_restore', '--list', 'test.dump'])
+        self.assertTrue(verify.kwargs['check'])
+
+    def test_dump_failure_propagates(self):
+        for failure in (0, 1):
+            with self.subTest(failure=failure), patch('audit.database.subprocess.run') as run:
+                run.side_effect = [None] * failure + [subprocess.CalledProcessError(1, 'pg')]
+                with self.assertRaises(subprocess.CalledProcessError):
+                    dump_postgres(Path('test.dump'))
+                self.assertEqual(run.call_count, failure + 1)
+
+    def test_deploy_backup_restore_arguments(self):
+        args = deploy_args('pg_dump', '-Fc')
+        for table in EPHEMERAL:
+            self.assertIn(f'--exclude-table-data=public.{table}', args)
+            self.assertNotIn(f'--exclude-table=public.{table}', args)
+        args = deploy_args('pg_restore', '--clean')
+        for flag in ('--clean', '--if-exists', '--single-transaction', '--exit-on-error', '--role=auditor'):
+            self.assertIn(flag, args)
+        self.assertIn('ON_ERROR_STOP=1', deploy_args('psql', 'public.commands'))
+
+
+    @unittest.skipUnless(shutil.which('bash'), 'requires Bash for mocked restore flow')
+    def test_deploy_restore_fail_closed(self):
+        # Run only the restore branch after confirmation, with fake compose and
+        # backup functions. No root, Docker, database, files or services needed.
+        lines = DEPLOY.read_text(encoding='utf-8').splitlines()
+        branch = next(i for i, line in enumerate(lines) if line.strip() == 'restore)')
+        start = next(i for i in range(branch, len(lines)) if lines[i].strip() == '"${dc[@]}" stop api')
+        end = next(i for i in range(start, len(lines)) if lines[i].strip() == 'esac;;')
+        body = '\n'.join(lines[start:end])
+        script = r'''set -euo pipefail
+failure=$1
+file=/dev/null
+step() {
+    printf 'STEP %s\n' "$1" >&2
+    [[ $failure != "$1" ]]
+}
+fake_dc() {
+    case "$*" in
+        'stop api') step stop;;
+        'start api') step start;;
+        'exec -T postgres pg_restore '*) step restore;;
+        'exec -T postgres psql '*) step cleanup;;
+        *) return 99;;
+    esac
+}
+fake_backup() { [[ $* == backup ]] && step backup; }
+dc=(fake_dc)
+case restore in
+    restore)
+''' + body + '\nesac\n'
+        for failure, expected in (
+            ('backup', ['stop', 'backup']),
+            ('restore', ['stop', 'backup', 'restore']),
+            ('cleanup', ['stop', 'backup', 'restore', 'cleanup']),
+            ('none', ['stop', 'backup', 'restore', 'cleanup', 'start']),
+        ):
+            with self.subTest(failure=failure):
+                result = subprocess.run([shutil.which('bash'), '-c', script, 'fake_backup', failure],
+                                        capture_output=True, text=True, encoding='utf-8', timeout=10)
+                steps = [line.removeprefix('STEP ') for line in result.stderr.splitlines()
+                         if line.startswith('STEP ')]
+                self.assertEqual(steps, expected, result.stderr)
+                self.assertEqual(result.returncode == 0, failure == 'none', result.stderr)
+
+
 @unittest.skipUnless(os.getenv('PGDATABASE') == 'ia_test', 'requires isolated ia_test database')
 class PostgreSQL(unittest.TestCase):
-    def test_postgres(self):
+    def setUp(self):
+        import psycopg
+        self.psycopg = psycopg
+        # Validate BOTH destinations before any DDL, including the effective schema.
+        # A nonempty database must be refused rather than implicitly cleaned.
+        for name in ('ia_test', 'ia_restore'):
+            with patch.dict(os.environ, {'PGDATABASE': name}):
+                # Same implicit libpq connection settings as the application.
+                with psycopg.connect(connect_timeout=8) as conn:
+                    self.assertEqual(conn.execute('SELECT current_database(), current_schema()').fetchone(),
+                                     (name, 'public'))
+                    self.assertEqual(conn.execute('''SELECT relname FROM pg_class
+                        WHERE relnamespace = 'public'::regnamespace''').fetchall(), [],
+                        f'{name} must have an empty public schema')
+        self.addCleanup(self.clean_databases)
+        self.ts = 1800000000
+        for module in ('audit.store', 'audit.storage'):
+            clock = patch(module + '.now', side_effect=lambda: self.ts)
+            clock.start()
+            self.addCleanup(clock.stop)
         s.init(None)
-        with s.connect(None,True) as db:
+
+    def clean_databases(self):
+        # Each case owns only these tables, created after the fresh-DB checks above.
+        # No DROP DATABASE, CASCADE, or cleanup of databases outside this pair.
+        for name in ('ia_test', 'ia_restore'):
+            with self.psycopg.connect(dbname=name, connect_timeout=8) as conn:
+                conn.execute('DROP TABLE IF EXISTS ' + ', '.join('public.' + t for t in TABLES))
+
+    def test_postgres(self):
+        with s.connect(None, True) as db:
             self.assertEqual(s.dashboard(db)['nodes'], [], 'requires a fresh database')
             db.execute('ALTER TABLE reports DROP COLUMN node')
             db.execute('ALTER TABLE outbox DROP COLUMN kind')
             db.execute('ALTER TABLE events DROP COLUMN end_reason')
         s.init(None)
-        with s.connect(None,True) as db:
+        with s.connect(None, True) as db:
             self.assertEqual(db.execute('SELECT current_database()').fetchone()[0], 'ia_test')
             self.assertEqual(s.dashboard(db)['nodes'], [], 'requires a fresh database')
             token = s.enroll(db,s.issue(db,'test'))
@@ -45,7 +192,6 @@ class PostgreSQL(unittest.TestCase):
             history = s.network(db, dict(id=1, target='default/demo', hours=1))
             self.assertEqual(sum(b['traffic'] for b in history['rows']), 24)
             json.dumps(data)
-            from audit import storage
             scope = dict(node=1, start=0, end=s.now()+1)
             preview = storage.preview(db, scope)
             self.assertGreater(preview['size'], 0)
@@ -53,12 +199,269 @@ class PostgreSQL(unittest.TestCase):
             storage.purge(db, dict(scope, counts=preview['counts'], confirm='清除历史'))
             self.assertEqual(storage.preview(db, scope)['counts']['samples'], 0)
             self.assertEqual(len(s.dashboard(db)['nodes'][0]['instances']), 1)
-        with tempfile.TemporaryDirectory() as tmp:
-            archive=Path(tmp)/'db.dump'
-            dump_postgres(archive)
-            subprocess.run(['pg_restore','--exit-on-error','--no-owner','--dbname=ia_restore',str(archive)],check=True)
-            import psycopg
-            with psycopg.connect(dbname='ia_restore') as restored:
-                self.assertEqual(restored.execute('SELECT count(*) FROM nodes').fetchone()[0],1)
-                for table in ['pairing','outbox']:
-                    self.assertEqual(restored.execute('SELECT count(*) FROM '+table).fetchone()[0],0)
+
+    def seed_control(self):
+        with s.connect(None, True) as db:
+            self.token = s.enroll(db, s.issue(db, 'node'))
+            self.other = s.enroll(db, s.issue(db, 'other'))
+        self.instance = dict(project='p', name='ct', status='Running', uuid=str(uuid4()),
+                             ban=False, ban_capable=True)
+        self.request = dict(id=1, target='p/ct', confirm='p/ct', uuid=self.instance['uuid'], action='ban')
+        self.report(self.instance)
+
+    def report(self, *instances, token=None, response=True):
+        with s.connect(None, True) as db:
+            return s.report(db, token or self.token, dict(instances=list(instances),
+                            version='test', arch='test', sampled=self.ts), response=response)
+
+    def enqueue(self, **changes):
+        with s.connect(None, True) as db:
+            return control.enqueue(db, dict(self.request, **changes))
+
+    def ack(self, ident, token=None, ok=True, **fields):
+        with s.connect(None, True) as db:
+            return control.result(db, token or self.token, dict(id=ident, ok=ok, **fields))
+
+    def tasks(self):
+        with s.connect(None) as db:
+            return s.records(db, 'SELECT * FROM commands ORDER BY seq')
+
+    def current(self):
+        with s.connect(None) as db:
+            node = next(n for n in s.dashboard(db)['nodes'] if n['id'] == 1)
+            return next(r for r in node['instances'] if r['name'] == 'ct')
+
+    def maintain(self):
+        with s.connect(None, True) as db:
+            s.maintain(db)
+
+    def test_concurrent_enqueue_and_partial_unique_indexes(self):
+        self.seed_control()
+        barrier = Barrier(2)
+
+        def worker():
+            barrier.wait(timeout=10)  # before acquiring the advisory write lock
+            try:
+                return self.enqueue()
+            except ValueError as exc:
+                self.assertIn('实例已有待执行操作', str(exc))
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(worker) for _ in range(2)]
+            results = [f.result(timeout=20) for f in futures]
+        tasks = self.tasks()
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual([r['id'] for r in results if r], [tasks[0]['id']])
+        # The database constraints must also reject bypasses of the API check,
+        # independently for node/target and node/UUID, rolling back on conflict.
+        for target, uuid, index in (
+            ('p/ct', str(uuid4()), 'commands_pending_target'),
+            ('p/renamed', self.instance['uuid'], 'commands_pending_uuid'),
+        ):
+            with self.subTest(index=index):
+                with self.assertRaises(self.psycopg.errors.UniqueViolation) as caught:
+                    with s.connect(None, True) as db:
+                        db.execute('''INSERT INTO commands(id,node,target,uuid,action,status,created,expires)
+                                      VALUES(?,?,?,?,?,?,?,?)''',
+                                   (str(uuid4()), 1, target, uuid, 'ban', 'pending', self.ts, self.ts + control.TTL))
+                self.assertEqual(caught.exception.diag.constraint_name, index)
+        self.assertEqual(self.tasks(), tasks)
+        self.report(self.instance)
+        self.ack(tasks[0]['id'])
+        newer = self.enqueue()  # terminal rows no longer block either partial index
+        self.assertEqual(self.current()['control'], newer)  # same-second ordering uses BIGSERIAL seq
+        self.assertGreater(self.tasks()[1]['seq'], tasks[0]['seq'])
+
+    def test_command_delivery_ack_and_cancellation(self):
+        self.seed_control()
+        task = self.enqueue()
+        self.assertEqual(self.current()['control'], task)
+        self.assertEqual(self.report(self.instance, response=False), 15)
+        self.assertIsNone(self.tasks()[0]['delivered'])
+        with self.assertRaises(ValueError):
+            self.ack(task['id'])
+        self.assertEqual(self.report(self.instance, token=self.other), {'interval': 15})
+        command = dict(id=task['id'], project='p', name='ct', uuid=self.instance['uuid'],
+                       action='ban', expires=task['expires'])
+        self.assertEqual(self.report(self.instance), {'interval': 15, 'command': command})
+        delivered = self.ts
+        self.ts += 1
+        banned = dict(self.instance, status='Stopped', ban=True)
+        # Restart is not restore: a sent command retries with the original ID.
+        s.init(None)
+        self.assertEqual(self.report(banned), {'interval': 15, 'command': command})
+        self.assertEqual(self.tasks()[0]['delivered'], delivered)
+        self.assertEqual(self.current()['control']['status'], 'sent')
+        with self.assertRaises(s.Denied):
+            self.ack(task['id'], token=self.other)
+        self.assertEqual(self.ack(task['id']), {'ok': True})
+        self.ts += 1
+        self.assertEqual(self.ack(task['id']), {'ok': True})
+        self.assertEqual(self.tasks()[0]['finished'], self.ts - 1)
+        with self.assertRaises(ValueError):
+            self.ack(task['id'], ok=False)
+        self.assertEqual(self.current()['control']['status'], 'succeeded')
+        self.assertEqual(self.report(banned), {'interval': 15})
+        unban = self.enqueue(action='unban')
+        self.assertEqual(self.report(banned)['command']['id'], unban['id'])
+        self.assertEqual(self.report(dict(banned, uuid=str(uuid4()))), {'interval': 15})
+        self.assertNotIn('control', self.current())
+        cancelled = self.tasks()[-1]
+        self.assertEqual((cancelled['status'], cancelled['error']), ('cancelled', 'identity_changed'))
+        self.assertEqual(self.report(banned), {'interval': 15})
+        with self.assertRaises(ValueError):
+            self.ack(unban['id'])
+        self.assertEqual(self.current()['control']['status'], 'failed')
+        retry = self.enqueue(action='unban')
+        self.report(banned)
+        self.ack(retry['id'], ok=False, error='private diagnostic ' + self.token)
+        self.assertEqual(self.tasks()[-1]['error'], 'agent_error')
+        self.assertEqual(self.current()['control']['error'], 'agent_error')
+
+    def test_command_expiry_and_retention(self):
+        self.seed_control()
+        unsent = self.enqueue()
+        self.ts = unsent['expires']
+        self.assertEqual(self.current()['control']['status'], 'expired')
+        self.assertEqual(self.report(self.instance), {'interval': 15})
+        self.assertEqual(self.tasks()[0]['finished'], self.ts)
+        with self.assertRaises(ValueError):
+            self.ack(unsent['id'])
+        sent = self.enqueue()
+        self.assertEqual(self.report(self.instance)['command']['id'], sent['id'])
+        self.ts = sent['expires']
+        self.maintain()
+        self.assertEqual(self.tasks()[-1]['status'], 'expired')
+        self.assertEqual(self.report(self.instance), {'interval': 15})
+        newer = self.enqueue()
+        self.ts += control.ACK_GRACE - 1
+        self.assertEqual(self.ack(sent['id']), {'ok': True})
+        self.assertEqual(self.tasks()[-2]['status'], 'succeeded')
+        self.assertEqual(self.current()['control'], newer)
+        self.assertEqual(self.report(self.instance)['command']['id'], newer['id'])
+        self.ts = newer['expires'] + control.ACK_GRACE
+        with self.assertRaises(ValueError):
+            self.ack(newer['id'])
+        self.assertEqual(self.report(self.instance), {'interval': 15})
+        self.assertEqual(self.tasks()[-1]['status'], 'expired')
+        # Retention is based on finished, with a strict less-than cutoff.
+        self.ts = unsent['expires'] + control.RETENTION
+        self.maintain()
+        self.assertEqual(self.tasks()[0]['id'], unsent['id'])
+        self.ts += 1
+        self.maintain()
+        self.assertNotIn(unsent['id'], [r['id'] for r in self.tasks()])
+        self.assertIn(sent['id'], [r['id'] for r in self.tasks()])
+        self.ts = max(r['finished'] for r in self.tasks()) + control.RETENTION + 1
+        self.maintain()
+        self.assertEqual(self.tasks(), [])
+
+    def test_command_rebind_and_revoke(self):
+        self.seed_control()
+        task = self.enqueue()
+        self.report(self.instance)
+        with s.connect(None, True) as db:
+            code = s.rebind(db, dict(id=1, confirm='node'))
+        self.assertEqual(self.tasks(), [])
+        with self.assertRaises(s.Denied):
+            self.ack(task['id'])
+        between = self.enqueue()
+        with s.connect(None, True) as db:
+            new_token = s.enroll(db, code)
+        self.assertEqual(self.tasks(), [])
+        with self.assertRaises(s.Denied):
+            self.ack(between['id'], token=new_token)
+        with self.assertRaises(s.Denied):
+            self.report(self.instance)
+        self.token = new_token
+        self.assertEqual(self.report(self.instance), {'interval': 15})
+        task = self.enqueue()
+        self.report(self.instance)
+        with s.connect(None, True) as db:
+            s.update_node(db, dict(id=1, confirm='node'))
+        self.assertEqual(self.tasks(), [])
+        with self.assertRaises(s.Denied):
+            self.ack(task['id'])
+
+    def test_backup_and_restore_never_replay_commands(self):
+        self.seed_control()
+        other = dict(self.instance, name='ct2', uuid=str(uuid4()))
+        self.report(self.instance, other)
+        done = self.enqueue()
+        self.report(self.instance, other)
+        self.ack(done['id'])
+        sent = self.enqueue()
+        self.report(self.instance, other)
+        queued = self.enqueue(target='p/ct2', confirm='p/ct2', uuid=other['uuid'])
+        with s.connect(None, True) as db:
+            s.issue(db, 'pending')
+            db.execute('INSERT INTO outbox(ts,body,kind) VALUES(?,?,?)', (self.ts, 'pending alert', 'disk'))
+            for table in EPHEMERAL:
+                self.assertGreater(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 0)
+        source = self.tasks()
+        self.assertEqual([r['status'] for r in source], ['succeeded', 'pending', 'pending'])
+        self.assertIsNotNone(source[1]['delivered'])
+        self.assertIsNone(source[2]['delivered'])
+        old_ids = {done['id'], sent['id'], queued['id']}
+
+        with tempfile.TemporaryDirectory() as folder:
+            archives = {kind: Path(folder) / (kind + '.dump') for kind in ('api', 'cli', 'full', 'legacy')}
+            dump_postgres(archives['api'])
+            # Exercise the actual iaudit backup arguments, substituting only the test DB/user.
+            with archives['cli'].open('wb') as stream:
+                subprocess.run(['pg_dump', *disposable_db_args(deploy_args('pg_dump', '-Fc'), 'ia_test')],
+                               stdout=stream, check=True, timeout=60)
+            self.assertEqual(self.tasks(), source)  # dumping must not consume the live queue
+            with s.connect(None) as db:
+                for table in ('pairing', 'outbox'):
+                    self.assertEqual(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 1)
+            raw_dump = ['pg_dump', '--no-password', '--dbname=ia_test', '-Fc', '--no-owner', '--no-acl']
+            # Historical/incorrect backup with command data, and genuine pre-control schema.
+            subprocess.run([*raw_dump, '-f', str(archives['full'])], check=True, timeout=60)
+            with s.connect(None, True) as db:
+                db.execute('DROP TABLE commands')
+            subprocess.run([*raw_dump, '-f', str(archives['legacy'])], check=True, timeout=60)
+
+            restore_args = disposable_db_args(deploy_args('pg_restore', '--clean'), 'ia_restore')
+            cleanup = deploy_args('psql', 'public.commands')
+            cleanup_sql = cleanup[cleanup.index('-c') + 1]
+            previous = None
+            for kind, archive in archives.items():
+                with self.subTest(archive=kind):
+                    # The current role owns both disposable databases. This reproduces
+                    # pg_restore options and the actual cleanup SQL, not Docker/auth setup.
+                    subprocess.run(['pg_restore', *restore_args, str(archive)], check=True, timeout=60)
+                    with patch.dict(os.environ, {'PGDATABASE': 'ia_restore'}):
+                        with s.connect(None) as db:
+                            self.assertEqual(db.execute('SELECT count(*) FROM nodes').fetchone()[0], 2)
+                            self.assertGreater(db.execute('SELECT count(*) FROM samples').fetchone()[0], 0)
+                            self.assertGreater(db.execute('SELECT count(*) FROM logs').fetchone()[0], 0)
+                            restored_ids = {r['id'] for r in db.execute('SELECT id FROM commands')}
+                            if kind in ('api', 'cli'):
+                                for table in EPHEMERAL:
+                                    self.assertEqual(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 0)
+                            elif kind == 'full':
+                                self.assertEqual(restored_ids, old_ids)
+                            else:
+                                # --clean only drops objects in the dump; a pre-control
+                                # archive leaves destination-only commands intact.
+                                self.assertEqual(restored_ids, {previous})
+                        with s.connect(None, True) as db:
+                            db.execute(cleanup_sql)
+                        s.init(None)  # exactly what a restarted controller does
+                        self.assertEqual(self.tasks(), [])
+                        self.assertEqual(self.report(self.instance, other), {'interval': 15})
+                        self.assertNotIn('control', self.current())
+                        for ident in old_ids | ({previous} if previous else set()):
+                            with self.assertRaises(s.Denied):
+                                self.ack(ident)
+                        # New explicit work remains possible; keep it sent in the
+                        # destination so the next (including legacy) restore is non-vacuous.
+                        new = self.enqueue()
+                        previous = new['id']
+                        self.assertEqual(self.report(self.instance, other)['command']['id'], previous)
+
+
+if __name__ == '__main__':
+    unittest.main()

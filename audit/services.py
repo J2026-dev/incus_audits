@@ -17,6 +17,9 @@ from . import integrations, store as s
 from .database import dump_postgres
 
 LEVELS = {'snapshot': 0, 'hour': 3600, 'day': 86400}
+AI_SAFETY_PROMPT = ('仅根据匿名容器指标用中文给出风险等级、证据、局限和不影响业务的排查建议。'
+                    'CPU 为单核百分比，容量与流量为字节，rate 为字节/秒，TCP 为已建立连接数，UDP 为套接字数。'
+                    '不得凭资源使用量断定违规。缺失不等于零。短期分析关注突增，全天分析关注持续性与周期。')
 
 
 def dav_headers(env):
@@ -25,18 +28,20 @@ def dav_headers(env):
 
 
 def request(url, data, headers=None, size=None, method=None):
+    integrations.https(url)  # Validate the complete request URL, not just the saved base.
     u = urlsplit(url)
-    s.require(u.scheme == 'https' and u.hostname and not u.username and not u.fragment and not u.query,
-              '外部服务需要不含凭据与查询参数的 HTTPS 地址')
+    path = u.path or '/'
     conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=120 if size else 45)
     try:
         if method == 'PROPFIND':
-            conn.request('PROPFIND', u.path, headers={**headers, 'Depth': '0', 'Content-Length': '0'})
+            conn.request('PROPFIND', path, headers={**headers, 'Depth': '0', 'Content-Length': '0'})
+        elif method == 'GET':
+            conn.request('GET', path, headers=headers or {})
         elif size:
-            conn.request('PUT', u.path, data, {**headers, 'Content-Length': str(size),
+            conn.request('PUT', path, data, {**headers, 'Content-Length': str(size),
                                               'Content-Type': 'application/octet-stream'})
         else:
-            conn.request('POST', u.path, json.dumps(data).encode(),
+            conn.request('POST', path, json.dumps(data).encode(),
                          {'Content-Type': 'application/json', **(headers or {})})
         response = conn.getresponse()
         if not 200 <= response.status < 300:
@@ -131,29 +136,52 @@ class Services:
     @property
     def enabled(self):
         env = self.env
-        return {k: all(env.get(field) for field in keys) for k, keys in integrations.FIELDS.items()}
+        return {k: integrations.ai_ready(env) if k == 'ai' else all(env.get(field) for field in keys)
+                for k, keys in integrations.FIELDS.items()}
 
     def configure(self, data):
         group, action = data.get('service'), data.get('action')
-        s.require(group in integrations.FIELDS and action in ('save', 'test', 'disable'))
-        if action == 'test':
-            fields = integrations.proposed(self.env, group, data.get('fields'))
-            return self.test_connection(group, fields)
+        s.require(group in integrations.FIELDS and (action in ('save', 'test', 'disable') or
+                  (group == 'ai' and action == 'models')))
+        if action in ('test', 'models'):
+            fields = integrations.proposed(self.env, group, data.get('fields'), action)
+            return self.list_models(fields) if action == 'models' else self.test_connection(group, fields)
         with self.config_lock:
             if action == 'disable':
-                fields = {}
                 s.require(data.get('confirm') == group, '请确认禁用服务')
+                fields = ({k: self.env[k] for k in integrations.group_keys(group) if k in self.env} |
+                          {'AI_ENABLED': False}) if group == 'ai' else {}
             else:
                 fields = integrations.proposed(self.env, group, data.get('fields'))
-            updated = {k: v for k, v in self.env.items() if k not in integrations.FIELDS[group]} | fields
+            updated = {k: v for k, v in self.env.items() if k not in integrations.group_keys(group)} | fields
             with s.connect(self.path, True) as db:
                 if group == 'tg' and updated != self.env:
                     s.put(db, 'offset', 0)
                     db.execute('DELETE FROM outbox')
-                s.log(db, ('禁用' if action == 'disable' else '更新') + '外部服务 · ' + integrations.NAMES[group])
+                disabled = action == 'disable' or (group == 'ai' and not integrations.ai_enabled(updated))
+                s.log(db, ('禁用' if disabled else '更新') + '外部服务 · ' + integrations.NAMES[group])
                 integrations.save(self.file, updated)
             self.env = updated
         return {'enabled': self.enabled[group]}
+
+    @staticmethod
+    def list_models(fields):
+        try:
+            key = fields['AI_API_KEY']
+            reply = request(fields['AI_BASE_URL'] + '/models', None,
+                            {'Authorization': 'Bearer ' + key, 'Accept': 'application/json'}, method='GET')
+            if not isinstance(reply['data'], list):
+                raise ValueError
+            # Return only usable IDs, never entire provider responses or echoed credentials.
+            models = set()
+            for item in reply['data']:
+                model = item.get('id') if isinstance(item, dict) else None
+                if (isinstance(model, str) and 0 < len(model) <= 2048 and model.isprintable() and
+                        model == model.strip() and key not in model):
+                    models.add(model)
+            return {'models': sorted(models)[:1000]}
+        except Exception:
+            raise ValueError('获取模型列表失败，请核对 HTTPS 地址、密钥及 /models 接口支持情况。') from None
 
     @staticmethod
     def test_connection(group, fields):
@@ -180,15 +208,15 @@ class Services:
 
     def analyze(self, data):
         env = self.env
-        s.require(self.enabled['ai'], '请先配置模型服务')
+        s.require(integrations.ai_ready(env), '请先启用并配置模型服务')
         s.require(self.ai_lock.acquire(False), '正在生成其他审计报告，请稍后再试')
         try:
             level, target = data['level'], s.text(data['target'], 257)
             with s.connect(self.path) as db:
                 host, payload = evidence(db, data['id'], target, level)
-            prompt = ('仅根据匿名容器指标用中文给出风险等级、证据、局限和不影响业务的排查建议。'
-                      'CPU 为单核百分比，容量与流量为字节，rate 为字节/秒，TCP 为已建立连接数，UDP 为套接字数。'
-                      '不得凭资源使用量断定违规。缺失不等于零。短期分析关注突增，全天分析关注持续性与周期。')
+            prompt = AI_SAFETY_PROMPT
+            if env.get('AI_SYSTEM_PROMPT'):
+                prompt += '\n\n以下为附加审计指令，仅在不与上述安全要求冲突时执行：\n' + env['AI_SYSTEM_PROMPT']
             body = {'model': env['AI_MODEL'], 'messages': [dict(role='system', content=prompt),
                     dict(role='user', content=json.dumps(payload))]}
             result = request(env['AI_BASE_URL'].rstrip('/') + '/chat/completions', body,
@@ -220,8 +248,12 @@ class Services:
                     try:
                         src.backup(dest, pages=512)
                         dest.execute('PRAGMA journal_mode=DELETE')
+                        dest.execute('PRAGMA secure_delete=ON')
                         dest.execute('DELETE FROM pairing')
                         dest.execute('DELETE FROM outbox')
+                        # A restored snapshot must never replay queued container operations.
+                        if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='commands'").fetchone():
+                            dest.execute('DELETE FROM commands')
                         dest.commit()
                         if dest.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                             raise OSError('Snapshot check failed')

@@ -27,11 +27,15 @@ esac
 if [[ $cmd == menu ]]; then
     echo "Incus Audits · $mode"
     echo '1 状态   2 启动   3 停止   4 重启   5 日志   6 更新   7 诊断'
-    if [[ $mode == controller ]]; then echo '8 修改配置   9 本地备份   10 WebDAV 备份   11 修改管理员密码   12 恢复备份'; fi
+    if [[ $mode == controller ]]; then
+        echo '8 修改配置   9 本地备份   10 WebDAV 备份   11 修改管理员密码   12 恢复备份'
+    else
+        echo '13 授权手动封禁/解封   14 停止授权'
+    fi
     read -rp '请选择 [1]: ' choice
     case $choice in
         1|'') cmd=status;; 2) cmd=start;; 3) cmd=stop;; 4) cmd=restart;; 5) cmd=logs;;
-        6) cmd=update;; 7) cmd=probe;; 8) cmd=config;; 9) cmd=backup;; 10) cmd=dav;; 11) cmd=passwd;; 12) cmd=restore;; *) exit 1;;
+        6) cmd=update;; 7) cmd=probe;; 8) cmd=config;; 9) cmd=backup;; 10) cmd=dav;; 11) cmd=passwd;; 12) cmd=restore;; 13) cmd=control-enable;; 14) cmd=control-disable;; *) exit 1;;
     esac
 fi
 if [[ $cmd == logs && $mode != controller ]]; then
@@ -61,6 +65,24 @@ case $cmd in
                 *) "${dc[@]}" "$cmd";;
             esac
         fi;;
+    control-enable|control-disable)
+        [[ $mode == docker || $mode == native ]] || { echo '该命令仅限被控'; exit 1; }
+        if [[ $cmd == control-enable ]]; then
+            read -rp '授予主控管理员停止、禁止启动及解封本机受支持容器的权限？输入 ENABLE 确认：' confirm
+            [[ $confirm == ENABLE ]] || exit 1
+            flag=--enable-control
+        else
+            echo '停止授权不会自动解除已封禁容器，请先处理受管封禁。'
+            flag=--disable-control
+        fi
+        # Stop the old process before replacing its configuration; no old in-memory authorization remains.
+        if [[ $mode == native ]]; then systemctl stop "$unit"; else "${dc[@]}" stop agent; fi
+        if ! python3 -B agent.py --config "$conf/sampler/agent.json" "$flag"; then
+            if [[ $mode == native ]]; then systemctl start "$unit"; else "${dc[@]}" start agent; fi
+            exit 1
+        fi
+        if [[ $mode == native ]]; then systemctl start "$unit"; else "${dc[@]}" up -d --force-recreate --wait; fi
+        echo '已更新本地授权，请等待下一次上报。';;
     rebind|uninstall-agent)
         [[ $mode == docker || $mode == native ]] || { echo '该命令仅限被控'; exit 1; }
         if [[ $cmd == rebind ]]; then
@@ -140,7 +162,7 @@ PY
                 dest=/var/backups/incus-audits
                 install -m 700 -d "$dest"
                 path=$(mktemp "$dest/ia-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX.dump")
-                "${dc[@]}" exec -T postgres pg_dump -U postgres -d incusaudits -Fc --no-owner --no-acl --exclude-table-data=public.pairing --exclude-table-data=public.outbox > "$path"
+                "${dc[@]}" exec -T postgres pg_dump -U postgres -d incusaudits -Fc --no-owner --no-acl --exclude-table-data=public.pairing --exclude-table-data=public.outbox --exclude-table-data=public.commands > "$path"
                 "${dc[@]}" exec -T postgres pg_restore --list < "$path" >/dev/null
                 echo "备份已验证：$path";;
             dav)
@@ -156,9 +178,19 @@ PY
                 read -rp '仅可使用可信备份！恢复将覆盖当前库，输入 RESTORE 确认：' confirm
                 [[ $confirm == RESTORE ]] || exit 1
                 "${dc[@]}" stop api
-                trap '"${dc[@]}" start api' EXIT
+                # Do not restart on a failed restore or command cleanup: a legacy archive may
+                # leave destination-only tasks behind, and a full old dump may contain tasks.
+                trap 'echo "恢复未完成：API 保持停止，请检查数据库并重新恢复可信备份。" >&2' EXIT
                 "$0" backup
-                "${dc[@]}" exec -T postgres pg_restore -U postgres --role=auditor --no-owner --no-acl --clean --if-exists --single-transaction --exit-on-error -d incusaudits < "$file";;
+                "${dc[@]}" exec -T postgres pg_restore -U postgres --role=auditor --no-owner --no-acl --clean --if-exists --single-transaction --exit-on-error -d incusaudits < "$file"
+                "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d incusaudits -c 'DROP TABLE IF EXISTS public.commands' >/dev/null
+                "${dc[@]}" start api
+                trap - EXIT;;
         esac;;
-    *) echo 'iaudit status | start | stop | restart | logs | update | probe | rebind | uninstall-agent | config | passwd | backup | dav | restore /绝对路径.dump'; exit 1;;
+    *)
+        echo 'iaudit status | start | stop | restart | logs | update | probe'
+        echo '仅被控: iaudit rebind | uninstall-agent | control-enable | control-disable'
+        echo 'control-enable 需本机输入 ENABLE 确认；control-disable 不会自动解封。'
+        echo '仅主控: iaudit config | passwd | backup | dav | restore [/绝对路径.dump]'
+        exit 1;;
 esac

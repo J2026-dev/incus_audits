@@ -2,6 +2,7 @@ import { api, onUnauthorized } from "./api.js";
 
 onUnauthorized(() => {
   state = null;
+  dashboardReady = false;
   modal.close();
   $("#shell").hidden = true;
   $("#login").hidden = false;
@@ -98,6 +99,7 @@ const options = (opts, selected) =>
     .join("");
 const target = (r) => r.project + "/" + r.name;
 let state,
+  dashboardReady = false,
   page = Object.hasOwn(pages, location.hash.slice(1))
     ? location.hash.slice(1)
     : "overview";
@@ -148,11 +150,19 @@ async function refresh() {
     const next = await api("dashboard");
     if (id !== seq || modal.open || (state && oldPage !== page)) return;
     state = next;
+    dashboardReady = true;
     $("#login").hidden = true;
     $("#shell").hidden = false;
+    // Keep a mobile administrator's place in the wide instance table across polling.
+    const previousTable = $("#instances");
+    const scroll = previousTable && [previousTable.scrollLeft, previousTable.scrollTop];
     render();
+    const currentTable = $("#instances");
+    if (scroll && currentTable) [currentTable.scrollLeft, currentTable.scrollTop] = scroll;
   } catch (e) {
     if (state) {
+      dashboardReady = false;
+      document.querySelectorAll("[data-action=containerControl]").forEach(b => { b.disabled = true; b.title = "主控连接中断"; });
       $("#health").textContent = "主控连接中断";
       $("#stamp").textContent = "数据已过期";
     } else if ($("#login").hidden) {
@@ -185,6 +195,7 @@ function render() {
   $("main").innerHTML = { overview, nodes, events, agents, audit, settings }[
     page
   ]();
+  if (page === "settings") loadAIIntegration();
 }
 function go(key) {
   if (!Object.hasOwn(pages, key)) return;
@@ -348,9 +359,111 @@ function nodes() {
   <div id="sort-bar" role="group" aria-label="实例排序">${sortButtons()}</div><div class="scroll" id="instances">${instances()}</div></section></div>`
   );
 }
+const controlLabels = { pending: "待下发", sent: "已下发", succeeded: "执行成功", failed: "执行失败", expired: "已过期" };
+const controlActions = { ban: "封禁", unban: "解封" };
+const controlAction = r => r.ban === true ? "unban" : "ban";
+function controlReason(n, r) {
+  if (state.demo) return "演示模式不执行手动处置";
+  if (!dashboardReady) return "主控状态未更新，请刷新后重试";
+  if (!n.online) return "节点离线或尚未上报";
+  if (r.ban_capable !== true || n.ban_capable === false || n.control_enabled === false)
+    return "Agent 未启用控制能力、版本过旧或实例不支持";
+  if (typeof r.uuid !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(r.uuid) ||
+      r.uuid === "00000000-0000-0000-0000-000000000000" || typeof r.project !== "string" || !r.project ||
+      typeof r.name !== "string" || !r.name || typeof r.ban !== "boolean") return "实例身份或受管封禁状态不可用";
+  if (n.instances.filter(item => item.uuid === r.uuid).length !== 1) return "实例标识不唯一";
+  if (r.control && !["succeeded", "failed", "expired"].includes(r.control.status))
+    return "已有未结束的控制请求，请等待节点确认";
+  return "";
+}
+function controlPanel(n, r, detailed = false) {
+  const action = controlAction(r), reason = controlReason(n, r), c = r.control;
+  const identity = esc(JSON.stringify(controlIdentity(n, r)));
+  const managed = r.ban === true ? tag("受管封禁", "warn") : r.ban === false ? tag("未受管封禁", "gray") : tag("封禁状态未知", "gray");
+  const outcome = c ? tag(`${controlActions[c.action] || "控制"} · ${controlLabels[c.status] || "状态未知"}`,
+    c.status === "succeeded" ? "" : ["failed", "expired"].includes(c.status) ? "warn" : "gray") : "";
+  return `<div class="container-control ${detailed ? "control-detail" : ""}">
+    ${detailed ? "<b>手动容器处置</b><small>仅显示 Agent 报告的受管封禁状态，下发请求不代表执行成功。</small>" : ""}
+    <div class="control-badges">${managed}${outcome}</div>
+    ${c?.error ? `<small class="control-error">${esc(c.error)}</small>` : ""}
+    ${c?.status === "succeeded" && typeof r.ban === "boolean" && r.ban !== (c.action === "ban") ?
+      '<small>最近请求已确认成功，但当前实例上报状态与请求结果不同，请刷新核对。</small>' : ""}
+    ${detailed && c?.id ? `<small>请求 ID：${esc(c.id)}</small>` : ""}
+    ${c?.expires ? `<small>请求有效期至 ${esc(date(c.expires))}</small>` : ""}
+    <div class="control-buttons"><button type="button" class="${action === "ban" ? "danger" : ""}" data-action="containerControl" data-control="${identity}"
+      ${reason ? `disabled title="${esc(reason)}"` : ""}>${controlActions[action]}</button>
+      ${detailed ? `<button type="button" data-action="refreshControl" data-control="${identity}">刷新状态</button>` : ""}</div>
+    ${reason ? `<small class="control-reason">${esc(reason)}</small>` : ""}</div>`;
+}
+function controlIdentity(n, r) {
+  return { id: n.id, target: target(r), uuid: r.uuid, action: controlAction(r) };
+}
+async function currentControl(identity) {
+  ++seq;
+  let fresh;
+  try {
+    fresh = await api("dashboard");
+  } catch (err) {
+    dashboardReady = false;
+    document.querySelectorAll("[data-action=containerControl]").forEach(b => { b.disabled = true; b.title = "主控连接中断"; });
+    throw err;
+  }
+  ++seq;
+  state = fresh;
+  dashboardReady = true;
+  const n = fresh.nodes.find(n => n.id === identity.id);
+  if (n) selected = n.id;
+  render();
+  const i = n?.instances.findIndex(r => target(r) === identity.target && r.uuid === identity.uuid) ?? -1;
+  if (i < 0) throw Error("该实例已不存在或身份已改变，请重新选择。");
+  return { n, r: n.instances[i], i };
+}
+async function confirmControl(identity) {
+  const detailPanel = $(".control-detail");
+  const { n: current, r: row, i } = await currentControl(identity);
+  if (detailPanel && (!modal.open || !detailPanel.isConnected)) return;
+  const reason = controlReason(current, row);
+  if (reason || identity.action !== controlAction(row)) {
+    if (detailPanel) detail(i);
+    throw Error(reason || "受管封禁状态已变更，请重新选择操作。");
+  }
+  const label = controlActions[identity.action];
+  show(`<h2>确认${label}容器</h2><p>节点：${esc(current.name)}</p><p>目标：<strong>${esc(identity.target)}</strong></p>
+    <p>${identity.action === "ban" ? "封禁可能影响容器业务。" : "仅请求解除由 Agent 管理的封禁。"} 请求由 Agent 异步处理，以后续状态为准。</p>
+    <form id="container-control-form"><label>请输入完整的项目/名称确认<input name="confirm" required autocomplete="off" spellcheck="false" placeholder="${esc(identity.target)}"></label>
+    <button class="${identity.action === "ban" ? "danger" : "primary"}">确认${label}</button></form>`);
+  $("#container-control-form").controlRequest = identity;
+}
+async function submitControl(f, button, confirmation) {
+  const identity = f.controlRequest;
+  if (confirmation !== identity.target) return failure(Error("请输入完全一致的项目/名称。"));
+  button.disabled = true;
+  const old = button.textContent;
+  button.textContent = "正在核对并提交…";
+  $("#modal .error").hidden = true;
+  try {
+    const { n, r } = await currentControl(identity);
+    if (!modal.open || !f.isConnected) return;
+    const reason = controlReason(n, r);
+    if (reason) throw Error(reason);
+    if (identity.action !== controlAction(r)) throw Error("受管封禁状态已变更，请重新选择操作。");
+    // Until a fresh dashboard is received, don't allow controls on the stale snapshot.
+    dashboardReady = false;
+    render();
+    await api("control", { ...identity, confirm: confirmation });
+    if (f.isConnected) modal.close();
+    await refresh();
+    toast("控制请求已提交，等待 Agent 确认。请查看最新处置状态。");
+  } catch (err) {
+    if (f.isConnected) failure(err);
+  } finally {
+    button.disabled = false;
+    button.textContent = old;
+  }
+}
 function instances() {
-  const rows = node()
-    .instances.map((r, i) => ({ ...r, i, speed: sumPair(r.rx_rate, r.tx_rate), connections: sumPair(r.tcp, r.udp) }))
+  const n = node();
+  const rows = n.instances.map((r, i) => ({ ...r, i, speed: sumPair(r.rx_rate, r.tx_rate), connections: sumPair(r.tcp, r.udp) }))
     .filter(
       (r) =>
         (!filter || r.status === filter) &&
@@ -364,7 +477,7 @@ function instances() {
       return descending ? y - x : x - y;
     });
   return rows.length
-    ? `<table><thead><tr><th>容器 / 项目</th><th>CPU / 内存</th><th>系统盘</th><th>实时速率</th><th>连接</th><th>来源 / 去向 IP</th><th>累计收发</th></tr></thead><tbody>${rows.map((r) => `<tr data-action="detail" data-id="${r.i}"><td>${btn(esc(r.name), "detail", r.i, "link")}<small class="dot ${r.status === "Running" ? "" : "off"}">${esc(r.project)} · ${esc(r.ips[0] || r.status)}</small></td><td>${unit(r.cpu, "%")}<small>${bytes(r.memory)}</small></td><td>${bytes(r.disk)}<small>/ ${bytes(r.disk_total)}</small></td><td>${r.speed == null ? "—" : bytes(r.speed)+"/s"}<small>↓ ${bytes(r.rx_rate)}/s<br>↑ ${bytes(r.tx_rate)}/s</small></td><td>${unit(r.connections)}<small>TCP ${unit(r.tcp)} · UDP ${unit(r.udp)}</small></td><td>${unit(r.src_count)} / ${unit(r.dst_count)}<small>${r.src || r.dst ? "查看已采集地址" : "仅数量或未采集"}</small></td><td>↓ ${bytes(r.rx)}<small>↑ ${bytes(r.tx)}</small></td></tr>`).join("")}</tbody></table>`
+    ? `<table><thead><tr><th>容器 / 项目</th><th>CPU / 内存</th><th>系统盘</th><th>实时速率</th><th>连接</th><th>来源 / 去向 IP</th><th>累计收发</th><th>手动处置</th></tr></thead><tbody>${rows.map((r) => `<tr data-action="detail" data-id="${r.i}"><td>${btn(esc(r.name), "detail", r.i, "link")}<small class="dot ${r.status === "Running" ? "" : "off"}">${esc(r.project)} · ${esc(r.ips[0] || r.status)}</small></td><td>${unit(r.cpu, "%")}<small>${bytes(r.memory)}</small></td><td>${bytes(r.disk)}<small>/ ${bytes(r.disk_total)}</small></td><td>${r.speed == null ? "—" : bytes(r.speed)+"/s"}<small>↓ ${bytes(r.rx_rate)}/s<br>↑ ${bytes(r.tx_rate)}/s</small></td><td>${unit(r.connections)}<small>TCP ${unit(r.tcp)} · UDP ${unit(r.udp)}</small></td><td>${unit(r.src_count)} / ${unit(r.dst_count)}<small>${r.src || r.dst ? "查看已采集地址" : "仅数量或未采集"}</small></td><td>↓ ${bytes(r.rx)}<small>↑ ${bytes(r.tx)}</small></td><td class="control-cell">${controlPanel(n, r)}</td></tr>`).join("")}</tbody></table>`
     : empty("没有匹配的容器");
 }
 function historyTable(result) {
@@ -499,7 +612,7 @@ function agentCommand() {
 function detail(i) {
   const n = node(),
     r = n.instances[i],
-    a = r.info;
+    a = r.info || {};
   const values = {
     项目: r.project,
     状态: r.status,
@@ -517,7 +630,7 @@ function detail(i) {
   };
   showDetail(r.name,
     `${r.project} · ${n.name} · ${r.status} · 上报于 ${date(n.seen)}${n.online ? "" : " · 离线快照"}`,
-    `<div id="net-metrics"></div>${historySection()}<details><summary>实例配置与套餐</summary><div class="details">${Object.entries(values)
+    `${controlPanel(n, r, true)}<div id="net-metrics"></div>${historySection()}<details><summary>实例配置与套餐</summary><div class="details">${Object.entries(values)
         .map(([k, v]) => `<span>${k}</span><b>${esc(v || "—")}</b>`)
         .join(
           "",
@@ -606,7 +719,7 @@ function review(i) {
       `<form id="review"><label>审计对象<select name="index">${options(
         list.map((x) => x.label),
         String(pre),
-      )}</select></label><label>分析范围<select name="level">${options(levels, "snapshot")}</select></label><p>仅向已配置的模型发送数值指标与统计摘要，不发送名称、IP、文件或命令。报告仅作参考，不自动处置。可能产生 API 费用。</p>${state.services.ai ? '<button class="primary">生成报告</button>' : '<div class="note">请先在「系统设置 → 外部服务」配置模型。</div>'}</form>`,
+      )}</select></label><label>分析范围<select name="level">${options(levels, "snapshot")}</select></label><p>仅向已配置的模型发送数值指标与统计摘要，不发送名称、IP、文件或命令。报告仅作参考，不自动处置。可能产生 API 费用。</p>${state.services.ai ? '<button class="primary">生成报告</button>' : '<div class="note">请先在「系统设置 → 外部服务」启用并配置模型。</div>'}</form>`,
   );
 }
 function audit() {
@@ -622,16 +735,10 @@ function audit() {
       )
       .join(
         "",
-      )}</div><section class="card"><div class="row">${head("最近 30 份报告")}<div class="spacer"></div>${tag(state.services.ai ? "模型已配置" : "模型未配置", state.services.ai ? "" : "warn")}</div><div class="list">${state.reports.map((r) => `<details><summary>${esc(r.host)} · ${esc(r.target)} · ${levels[r.level]} · ${date(r.ts)}</summary><pre>${esc(r.body)}</pre></details>`).join("") || empty("还没有审计报告")}</div></section>`
+      )}</div><section class="card"><div class="row">${head("最近 30 份报告")}<div class="spacer"></div>${tag(state.services.ai ? "模型已启用" : "模型未启用", state.services.ai ? "" : "warn")}</div><div class="list">${state.reports.map((r) => `<details><summary>${esc(r.host)} · ${esc(r.target)} · ${levels[r.level]} · ${date(r.ts)}</summary><pre>${esc(r.body)}</pre></details>`).join("") || empty("还没有审计报告")}</div></section>`
   );
 }
 const integrations = {
-  ai: {
-    title: "兼容 OpenAI 的模型", summary: "配置模型地址、模型名称和 API Key，用于容器审计。",
-    guide: "填写服务商提供的 HTTPS 基础地址（通常以 /v1 结尾），不要追加 /chat/completions。模型名称须与服务商一致。",
-    note: "测试只发送一条简短提示，不含容器数据，可能产生费用。",
-    fields: [["AI_BASE_URL", "Base URL", "https://api.example.com/v1", "url"], ["AI_MODEL", "模型名称", "服务商的模型 ID"], ["AI_API_KEY", "API Key", "输入 API 密钥", "password"]],
-  },
   tg: {
     title: "Telegram Bot", summary: "接收告警与恢复通知，通过私聊指令管理节点。",
     guide: "在 Telegram 向 @BotFather 发送 /newbot 创建机器人，复制 Token，再向自己的机器人发送 /start。填入你的数字用户 ID，不是 @用户名或群组 ID。",
@@ -645,6 +752,135 @@ const integrations = {
     fields: [["DAV_URL", "WebDAV 目录地址", "https://dav.example.com/backups/", "url"], ["DAV_USER", "用户名", "WebDAV 账户"], ["DAV_PASSWORD", "应用密码", "输入 WebDAV 密码", "password"]],
   },
 };
+// Known OpenAI-compatible bases. Unknown providers (including Pipio) use custom.
+const aiPresets = {
+  openai: { label: "OpenAI", base: "https://api.openai.com/v1" },
+  deepseek: { label: "DeepSeek", base: "https://api.deepseek.com/v1" },
+  openrouter: { label: "OpenRouter", base: "https://openrouter.ai/api/v1" },
+  custom: { label: "自定义兼容服务", base: "" },
+};
+const normalizedBase = value => (value || "").trim().replace(/\/+$/, "");
+const presetFor = base => Object.entries(aiPresets).find(([id, p]) => id !== "custom" && p.base === normalizedBase(base))?.[0] || "custom";
+async function loadAIIntegration() {
+  const panel = $("#ai-config");
+  if (!panel) return;
+  panel.innerHTML = '<p role="status">正在读取 AI 配置…</p>';
+  try {
+    const reply = await api("integrations");
+    if (panel.isConnected) paintAIIntegration(panel, reply.ai || {});
+  } catch (err) {
+    if (panel.isConnected) panel.innerHTML = `<p class="error" role="alert">${esc(err.message)}</p>${btn("重新加载 AI 配置", "loadAI")}`;
+  }
+}
+function paintAIIntegration(panel, saved) {
+  const base = saved.AI_BASE_URL || "", enabled = saved.AI_ENABLED ?? state.services.ai;
+  const ready = enabled && base && saved.AI_MODEL && saved.has_secret;
+  const savedStatus = ready ? tag("已启用") : enabled ? tag("配置不完整", "warn") : tag(saved.has_secret ? "已禁用 · 密钥已保存" : "未启用", "gray");
+  panel.innerHTML = `<form id="ai-integration" autocomplete="off">
+    <div class="row ai-heading"><label class="ai-enable"><span><b>启用 AI 审计</b><small>关闭仅暂停审计，保留同一地址的配置与密钥。</small></span>
+      <input type="checkbox" role="switch" name="AI_ENABLED" ${enabled ? "checked" : ""}></label>${savedStatus}</div>
+    <div class="ai-options">
+      <label>服务商<select id="ai-provider">${options(Object.fromEntries(Object.entries(aiPresets).map(([id, p]) => [id, p.label])), presetFor(base))}</select></label>
+      <label>Base URL<input type="url" name="AI_BASE_URL" value="${esc(base)}" placeholder="https://api.example.com/v1" maxlength="2048" spellcheck="false" autocomplete="off"></label>
+      <label>API Key<input type="password" name="AI_API_KEY" placeholder="${saved.has_secret ? "已保存，留空保留" : "输入服务商 API Key"}" maxlength="2048" spellcheck="false" autocomplete="new-password"></label>
+      <div class="ai-model"><label>模型 ID<input name="AI_MODEL" value="${esc(saved.AI_MODEL)}" placeholder="手动输入或获取模型列表" maxlength="2048" spellcheck="false" autocomplete="off" list="ai-models"></label>
+        <button value="models" type="button" ${state.demo ? "disabled" : ""}>获取模型</button><datalist id="ai-models"></datalist></div>
+    </div>
+    <small id="ai-credential-hint"></small>
+    <label>自定义系统提示词（可选）<textarea name="AI_SYSTEM_PROMPT" rows="5" maxlength="2000" placeholder="补充风险关注点、审计报告格式或检查建议…">${esc(saved.AI_SYSTEM_PROMPT)}</textarea></label>
+    <small>内置安全提示始终保留，自定义内容仅作为附加指令。请勿在提示词中填写密钥或敏感数据。填写服务商提供的 HTTPS 基础地址，不追加 /chat/completions 或 /models。</small>
+    <div class="note" role="status" ${state.demo ? "" : "hidden"}>演示模式仅预览，请勿输入真实凭据。</div><p class="error" role="alert" hidden></p>
+    <div class="row ai-actions"><small>测试发送固定的简短提示，可能产生费用；获取模型不发送审计数据。两者均不会保存配置。</small>
+      <div class="integration-actions"><button type="button" value="test" ${state.demo ? "disabled" : ""}>测试连接</button><button class="primary" value="save" ${state.demo ? "disabled" : ""}>保存配置</button></div></div>
+    </form>`;
+  const f = panel.querySelector("form"), url = f.elements.AI_BASE_URL, key = f.elements.AI_API_KEY, model = f.elements.AI_MODEL;
+  const provider = f.querySelector("#ai-provider"), hint = f.querySelector("#ai-credential-hint"), list = f.querySelector("datalist");
+  const credentialHint = () => {
+    const keep = saved.has_secret && normalizedBase(url.value) === normalizedBase(base);
+    key.placeholder = keep ? "已保存，留空保留" : "输入服务商 API Key";
+    hint.textContent = keep ? "地址未变时，密钥留空保留原值。" : saved.has_secret ?
+      "地址已变更，必须重新输入密钥才能启用或测试；保存为禁用且留空将移除旧密钥。" : "密钥仅写入主控配置文件，不会在页面回显。";
+  };
+  credentialHint();
+  const clearStatus = () => {
+    f.querySelector(".error").hidden = true;
+    if (!state.demo) f.querySelector('[role="status"]').hidden = true;
+  };
+  let lastBase = normalizedBase(url.value);
+  function baseChanged() {
+    if (normalizedBase(url.value) !== lastBase) {
+      key.value = "";
+      list.replaceChildren();
+      lastBase = normalizedBase(url.value);
+    }
+    credentialHint();
+    clearStatus();
+  }
+  provider.onchange = () => {
+    if (provider.value === "custom") return;
+    const next = aiPresets[provider.value].base;
+    if (normalizedBase(url.value) !== next) model.value = "";
+    url.value = next;
+    baseChanged();
+  };
+  url.oninput = () => { provider.value = presetFor(url.value); baseChanged(); };
+  key.oninput = () => list.replaceChildren();
+  f.oninput = clearStatus;
+  f.querySelectorAll('button[type="button"]').forEach(button => {
+    button.onclick = () => updateAIIntegration(f, button, Object.fromEntries(new FormData(f)));
+  });
+}
+async function updateAIIntegration(f, button, fields) {
+  if (state.demo || f.busy) return;
+  const action = button.value || "save", old = button.textContent;
+  fields.AI_ENABLED = f.elements.AI_ENABLED.checked;
+  if (action === "models") delete fields.AI_MODEL;
+  if (action !== "save") delete fields.AI_SYSTEM_PROMPT;
+  const inputs = [...f.elements].filter(el => !el.disabled), status = f.querySelector('[role="status"]'), error = f.querySelector(".error");
+  f.busy = true;
+  inputs.forEach(el => el.disabled = true);
+  button.textContent = { models: "获取中…", test: "测试中…", save: "保存中…" }[action];
+  error.hidden = status.hidden = true;
+  try {
+    const reply = await api("integrations", { service: "ai", action, fields });
+    if (!f.isConnected) return;
+    if (action === "models") {
+      const models = Array.isArray(reply.models) ? reply.models : [];
+      f.querySelector("datalist").replaceChildren(...models.map(id => {
+        const option = document.createElement("option");
+        option.value = id;
+        return option;
+      }));
+      status.textContent = models.length ? `已获取 ${models.length} 个模型，可在模型 ID 中选择或手动输入。未保存修改。` : "未返回可用模型，请手动输入模型 ID。";
+    } else if (action === "test") {
+      status.textContent = reply.message + " 测试不会保存修改。";
+    } else {
+      state.services.ai = reply.enabled;
+      const panel = f.parentElement;
+      f.elements.AI_API_KEY.value = "";
+      let saved;
+      try {
+        saved = (await api("integrations")).ai;
+      } catch {
+        if (panel.isConnected) panel.innerHTML = `<p class="note" role="status">配置已保存，但无法重新读取。请重新加载。</p>${btn("重新加载 AI 配置", "loadAI")}`;
+        return;
+      }
+      if (!panel.isConnected) return;
+      paintAIIntegration(panel, saved || {});
+      const message = panel.querySelector('[role="status"]');
+      message.textContent = reply.enabled ? "配置已保存，AI 审计已启用。" : "配置已保存，AI 审计已禁用。";
+      message.hidden = false;
+      return;
+    }
+    status.hidden = false;
+  } catch (err) {
+    if (f.isConnected) { error.textContent = err.message; error.hidden = false; }
+  } finally {
+    f.busy = false;
+    inputs.forEach(el => el.disabled = false);
+    button.textContent = old;
+  }
+}
 async function editIntegration(id) {
   const info = integrations[id], saved = (await api("integrations"))[id];
   const inputs = info.fields.map(([key, title, hint, type = "text"]) => {
@@ -776,7 +1012,7 @@ function settings() {
       .join(
         "",
       )}</div><div class="row line"><p>套餐占用取可识别的 CPU、单网卡上下行配额占用中的最大值。</p><div class="spacer"></div><button class="primary">保存设置</button></div></form></section>
-  <section class="card">${head("外部服务")}<div class="list">${Object.entries(integrations).map(([id, info]) =>
+  <section class="card">${head("外部服务")}<div class="ai-config-title"><b>AI 模型配置</b><small>兼容 OpenAI API · 用于容器审计</small></div><div id="ai-config"></div><div class="list">${Object.entries(integrations).map(([id, info]) =>
     `<div class="line row service-row"><div><b>${info.title}</b><small>${info.summary}</small></div><div class="spacer"></div>${tag(state.services[id] ? "已配置" : "未配置", state.services[id] ? "" : "gray")}${btn(state.services[id] ? "编辑" : "配置", "integration", id)}</div>`
   ).join("")}</div></section>
   <section class="card">${head("数据管理")}<div class="row line"><div><b>上传一致性快照</b><small>上次成功：${c.backup_ts ? date(c.backup_ts) : "暂无记录"}</small></div><div class="spacer"></div>${state.services.dav ? btn("立即备份", "backup") : btn("配置 WebDAV", "integration", "dav")}</div><div class="row line"><div><b>恢复数据库</b><small>本地备份与 WebDAV 归档的恢复步骤、换机与回退。</small></div><div class="spacer"></div>${btn("恢复指引", "restoreGuide")}</div>
@@ -806,11 +1042,11 @@ $("#theme").onclick = () => {
 $("#close").onclick = () => modal.close();
 modal.onclose = () => {
   $("#modal").replaceChildren();
-  if (state && page === "agents") refresh();
+  if (state && (page === "agents" || page === "nodes")) refresh();
 };
 document.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-action]");
-  if (!b) return;
+  if (!b || b.disabled) return;
   if (b.matches("tr") && window.getSelection().toString()) return;
   const { action, id } = b.dataset;
   if (!state) return;
@@ -850,6 +1086,15 @@ document.addEventListener("click", async (e) => {
       case "detail":
         detail(+id);
         return;
+      case "containerControl":
+        await confirmControl(JSON.parse(b.dataset.control));
+        return;
+      case "refreshControl": {
+        const panel = $(".control-detail");
+        const { i } = await currentControl(JSON.parse(b.dataset.control));
+        if (modal.open && panel?.isConnected) detail(i);
+        return;
+      }
       case "review":
         review(id);
         return;
@@ -918,6 +1163,9 @@ document.addEventListener("click", async (e) => {
         await api("ack", { id: +id });
         toast("已确认事件");
         break;
+      case "loadAI":
+        await loadAIIntegration();
+        return;
       case "integration":
         await editIntegration(id);
         return;
@@ -949,6 +1197,8 @@ document.addEventListener("submit", async (e) => {
     b = f.querySelector("button"),
     old = b.textContent;
   if (formId === "integration") return updateIntegration(f, e.submitter || b, d);
+  if (formId === "ai-integration") return updateAIIntegration(f, e.submitter || f.querySelector('button[value="save"]'), d);
+  if (formId === "container-control-form") return submitControl(f, b, d.confirm);
   b.disabled = true;
   b.textContent = "处理中…";
   try {

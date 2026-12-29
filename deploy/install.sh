@@ -36,7 +36,7 @@ if [[ $role == agent ]]; then
         2) mode=docker ;;
         *) exit 1 ;;
     esac
-    echo '权限提示：Incus 管理 socket 具备宿主机管理权限，程序只使用 GET。请仅运行可信代码。'
+    echo '权限提示：Incus 管理 socket 具备宿主机管理权限，默认只读；可在本机明确授权封禁/解封。请仅运行可信代码。'
     if [[ $mode == docker && $upgrade == no ]]; then
         echo 'Docker 模式共享宿主机 PID 命名空间读取 /proc/<PID>/net，socket 的 :ro 不限制 API 方法。'
         read -rp '确认授予上述可见性？[y/N] ' accept; [[ $accept == y ]] || exit 1
@@ -120,8 +120,12 @@ if [[ $mode != controller ]]; then
         else
             python3 -B agent.py --config "$conf/sampler/agent.json" --pair "$url" "${privacy[@]}"
         fi
+        read -rp '允许主控管理员手动封禁/解封本机容器？使用 Incus 启动保护并尝试安全停机，默认只读。[y/N] ' allow_control
+        if [[ $allow_control == y || $allow_control == Y ]]; then
+            python3 -B agent.py --config "$conf/sampler/agent.json" --enable-control
+        fi
     else
-        echo '保留已配对的主控地址及令牌。'
+        echo '保留已配对的主控地址及令牌。已有被控可用 sudo iaudit control-enable 授权手动处置。'
     fi
 fi
 printf '%s\n' "$mode" > "$conf/mode"

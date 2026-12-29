@@ -118,9 +118,14 @@ def configure(folder):
         if choice == 'd':
             for key, _, _ in fields:
                 settings.pop(key,None)
+            if label == 'AI':
+                for key in integrations.AI_OPTIONS:
+                    settings.pop(key, None)
         if choice == 'y':
             for key, prompt, check in fields:
                 settings[key] = ask(prompt,check,key.endswith(('PASSWORD','TOKEN','KEY')),settings.get(key))
+            if label == 'AI':
+                settings['AI_ENABLED'] = True
     save(env,''.join(f'{k}={v}\n' for k,v in values.items()))
     split_settings(folder, settings)
     save(file,json.dumps(settings),10001)

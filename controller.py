@@ -14,7 +14,7 @@ import threading
 from audit import store as s
 from audit.services import Services
 from audit.geoip import GeoDB
-from audit import VERSION, auth, integrations, storage
+from audit import VERSION, auth, control, integrations, storage
 
 
 class Controller(ThreadingHTTPServer):
@@ -98,20 +98,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(dict(state, services=app.services.enabled, version=VERSION, demo=app.demo))
             return self.send({}, 404)
         size = int(self.headers.get('Content-Length', 0))
-        limit = 8 * 1024 * 1024 if path == '/api/v1/report' else 8192
+        limit = 8 * 1024 * 1024 if path == '/api/v1/report' else 32768 if path == '/api/v1/integrations' else 8192
         s.require(0 < size <= limit and self.headers.get_content_type() == 'application/json')
         data = json.loads(self.rfile.read(size))
         s.require(isinstance(data, dict))
         result = {}
-        if path in ('/api/v1/enroll', '/api/v1/report'):
+        if path in ('/api/v1/enroll', '/api/v1/report', '/api/v1/control/result'):
             auth = self.headers.get('Authorization', '')
             if not auth.startswith('Bearer '):
                 raise s.Denied
             with s.connect(app.path, True) as db:
                 if path == '/api/v1/enroll':
                     result['token'] = s.enroll(db, auth[7:])
+                elif path == '/api/v1/report':
+                    result = s.report(db, auth[7:], data, response=True)
                 else:
-                    result['interval'] = s.report(db, auth[7:], data)
+                    result = control.result(db, auth[7:], data)
             return self.send(result)
         if self.headers.get('X-Audit') != '1' or self.headers.get('Sec-Fetch-Site', 'same-origin') == 'cross-site':
             raise s.Denied
@@ -156,6 +158,8 @@ class Handler(BaseHTTPRequestHandler):
                     s.acknowledge(db, data['id'])
                 elif path == '/api/v1/settings':
                     s.configure(db, data)
+                elif path == '/api/v1/control':
+                    result = control.enqueue(db, data)
                 elif path == '/api/v1/purge':
                     result = storage.purge(db, data)
                 else:

@@ -4,7 +4,7 @@
 
 ## Web 客户端
 
-通过同源反代访问。所有 POST 包括登录都带 `Content-Type: application/json` 与 `X-Audit: 1`，请求体不超过 8192 字节。登录后使用浏览器自动维护的 `ia` HttpOnly、SameSite=Strict Cookie，12 小时到期；外部 HTTPS 代理需覆盖 `X-Forwarded-Proto` 为 `https` 以启用 Secure。不要把会话或管理员密码存入 localStorage。接口不会返回第三方密钥。
+通过同源反代访问。所有 POST 包括登录都带 `Content-Type: application/json` 与 `X-Audit: 1`，请求体不超过 8192 字节（`POST /integrations` 为 32768 字节，Agent `/report` 为 8 MiB）。登录后使用浏览器自动维护的 `ia` HttpOnly、SameSite=Strict Cookie，12 小时到期；外部 HTTPS 代理需覆盖 `X-Forwarded-Proto` 为 `https` 以启用 Secure。不要把会话或管理员密码存入 localStorage。接口不会返回第三方密钥。
 
 | 方法和路径 | 请求 / 结果 |
 |---|---|
@@ -15,10 +15,11 @@
 | POST `/pair` | `{"name":"node-01"}` → `{"code":"..."}`，10 分钟，一次性；重发作废同名未用配对码 |
 | POST `/rebind` | `{"id":1,"confirm":"node-01"}` → 10 分钟内有效的单次 `code`。兑换时旧令牌失效、当前快照清空，保留 ID 与历史 |
 | POST `/pair/cancel` | `{"name":"node-01","expires":1700000600}` 取消对应的待用配对码 |
-| GET `/integrations` | 分组返回 `ai,tg,dav` 非密钥字段和 `has_secret` 布尔值，仅管理员 |
-| POST `/integrations` | `{"service":"ai","action":"save","fields":{"AI_BASE_URL":"https://example.com/v1","AI_MODEL":"example","AI_API_KEY":"..."}}`；`tg` 用 `TG_USER_ID,TG_TOKEN`，`dav` 用 `DAV_URL,DAV_USER,DAV_PASSWORD`。字段均为字符串。密钥留空保留，换地址或账户须重填。`test` 只测试草稿，`disable` 需加 `confirm` 等于服务标识。 |
+| GET `/integrations` | 分组返回 `ai,tg,dav` 非密钥字段和 `has_secret` 布尔值，仅管理员；AI 另含 `AI_ENABLED`（布尔）及 `AI_SYSTEM_PROMPT`（字符串） |
+| POST `/integrations` | `{"service":"ai","action":"save","fields":{"AI_ENABLED":true,"AI_BASE_URL":"https://example.com/v1","AI_MODEL":"example","AI_API_KEY":"...","AI_SYSTEM_PROMPT":""}}`；`tg` 用 `TG_USER_ID,TG_TOKEN`，`dav` 用 `DAV_URL,DAV_USER,DAV_PASSWORD`。除 `AI_ENABLED` 为布尔值外其余配置字段为字符串。支持 `save,test,disable`，AI 额外支持 `models`，详见下文。 |
 | POST `/node` | `{"id":1,"interval":15}` 修改采集周期（5–300），`{"id":1,"name":"new-name"}` 重命名，或 `{"id":1,"confirm":"node-01"}` 撤销 |
 | POST `/ack` | `{"id":7}` 确认未恢复且尚未确认的事件 |
+| POST `/control` | `{"id":1,"target":"default/ct-01","uuid":"12345678-1234-4123-8123-123456789abc","action":"ban","confirm":"default/ct-01"}` → `{id,action,status,error,expires}`；`action` 仅 `ban` / `unban`，异步任务，详见下文。 |
 | POST `/audit` | `{"id":1,"target":"default/ct-01","level":"snapshot"}`，级别为 `snapshot`、`hour` 或 `day`。同步返回，成功后刷新 reports |
 | POST `/settings` | 如 `{"tcp":1500,"raw_hours":24}`，只更新传入的整数项。`alert_` 后拼 `cpu,memory_pct,disk,processes,tcp,mbps,quota_pct,offline,src_count,dst_count,rate_limit` 中的类型；值为 `0` 关闭告警、`1` 仅站内、`2` 站内及 Telegram。`alert_memory_pct,alert_src_count,alert_dst_count,alert_rate_limit` 默认 0，其他默认 2。支持的字段与范围以 `audit/store.py` 的 RULES 为准 |
 | POST `/backup` | `{}` → `{"name":"incus-audits-....dump"}`，同步上传 |
@@ -27,20 +28,35 @@
 
 `dashboard` 顶层键：
 
-- `ts`、`version`、`demo`：服务器时间、主控版本、是否演示；`services: {ai,dav,tg}` 仅表示本机配置是否齐全。
+- `ts`、`version`、`demo`：服务器时间、主控版本、是否演示；`services: {ai,dav,tg}` 表示本机服务是否已启用且配置齐全（AI 还要求开关为真），不证明实网可用。
 - `pending[]`：待用配对码的 `name,expires`，不含明文或摘要。
-- `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances,host`。`seen` 为接收时间，`sampled` 为采样时间，未上报可为 null。离线节点保留最后一次快照，不应加入当前实时总速率。
+- `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances,host`。`seen` 为接收时间，`sampled` 为采样时间，未上报可为 null。离线节点保留最后一次快照，不应加入当前实时总速率。实例可含 `uuid,ban,ban_capable`（见被控协议）及最近同节点/目标/UUID 的 `control` 任务摘要。
 - `trend[]`：最近 168 个 UTC 小时中有数据的桶 `hour,peak,rx,tx`。缺桶不要补零。`active` 为未恢复事件总数，`unacked` 为全库未恢复且尚未确认的数量（导航红点）。
 - `events[]`：活动优先、最多 500 条，字段 `id,node,host,target,kind,severity,detail,first,last,hits,ack,ended`。`ack`、`ended` 为时间或 null。`end_reason` 为 `disabled` 表示因策略停用而结束，不代表指标恢复。
 - `reports[]`：最近 30 条 `id,ts,node,host,target,level,body`，模型响应不可信，作为纯文本渲染。`logs[]` 为最近 30 条 `{ts,action}`。
 - `settings` 包含阈值与保留期；`backup_ts`、`mute` 等运行状态只读。客户端忽略未知字段。
+
+## AI 配置（v0.5.0）
+
+- `save` 持久化配置并返回 `{"enabled":true}`（实际为当前可用配置状态）；省略 `AI_ENABLED` 时保存默认开启，开启须具备 HTTPS 地址、模型 ID、API Key。关闭可保存未配置完整的草稿。仅保存开关时保留已有非密钥字段；空密钥仅在规范化后的 Base URL 相同（包括路径）时复用，模型变化不必重填。更换地址且开启或测试时须重新提供密钥。无开关的旧完整配置视为启用。
+- `disable` 传 `{"service":"ai","action":"disable","confirm":"ai"}`，设置开关为 false 而保留 AI 地址、模型、密钥、提示词；TG/DAV 则清除对应配置。TG/DAV 密钥留空仅用于未更改其他配置字段的服务。
+- `models` 示例：`{"service":"ai","action":"models","fields":{"AI_BASE_URL":"https://example.com/v1","AI_API_KEY":"..."}}`。服务端使用 Bearer 密钥向 `<Base URL>/models` 发 GET，返回 `{"models":["example"]}`（有效 ID 去重排序、最多 1000 个，无 provider 原始响应）；不要求模型字段。`test` 要求模型 ID、地址、密钥，POST `<Base URL>/chat/completions` 发送固定测试提示并返回 `{message}`。二者均不修改已保存配置，不发送审计指标，也不受已保存 AI 开关限制；仅 HTTPS，无带账户、查询参数或锚点的地址，不跟随重定向。演示模式拒绝配置和外网调用。
+- `AI_SYSTEM_PROMPT` 可空，最多 2000 字符，可含换行/制表符；保存时去首尾空白。正常 `/audit` 中追加在内置安全系统提示之后，不能替换内置要求；不影响模型列表与测试。管理员不得填写敏感数据。`/audit` 仅在启用且配置齐全时针对在线节点的运行容器执行，发送匿名数值与分桶统计，不发名称、UUID、IP、端口明细和日志；返回报告仅供文本展示，无自动执行权限。
+
+## 人工控制任务（v0.5.0）
+
+`POST /control` 使用管理员 Cookie 和 `X-Audit: 1`；请求必须恰含 `id,target,uuid,action,confirm`，`confirm` 等于完整 `project/name`。节点须在线，当前快照中的目标、唯一 UUID、`ban_capable:true` 与布尔 `ban` 匹配，目标状态不得与动作重复。同节点相同目标或 UUID 同时仅允许一个未结束任务。返回的 `id` 是任务 UUID，`expires` 为创建时间 + `max(300, interval + 30)` 秒。
+
+任务摘要 `status` 为 `pending`（待下发）、`sent`（已下发）、`succeeded`、`failed`、`expired`；内部身份/能力/状态变化取消的任务对外显示 `failed`。`error` 为空或受限错误码。完成以 Agent 结果为准，不从快照推断，后续快照负责更新 `ban`。超期停止下发，已下发任务允许在 `expires + 300` 秒之前接收迟到结果；已结束任务仅允许相同结果重复确认，取消不能复活。节点重新绑定流程或撤销会清除该节点任务，但不能撤回已到达 Agent 的操作；未被清除的已结束任务保留 30 天。
+
+任务只来自管理员显式操作，不来自告警、AI、TG。主控数据库本地/WebDAV 备份排除 `commands` 数据，恢复成功后删除历史任务表并由 API 启动时重建；仅恢复和删除均成功才启动 API。停 API 后备份、恢复或任务清除失败均保持 API 停止，不在 EXIT 时自动重启，防止旧归档包含或目标库残留的任务被重放。保留历史日志/快照不等于恢复可执行任务。既有 Incus 封禁状态不由数据库恢复回滚。
 
 ## 被控协议
 
 只允许 HTTPS（回环开发除外）。POST 使用 `Content-Type: application/json` 和 `Authorization: Bearer <配对码或令牌>`；不使用管理端 Cookie。节点 ID 从令牌推导，不接受请求体指定其他节点。
 
 1. `/enroll`：配对码 + `{}` → `{"token":"..."}`，令牌只返回一次。
-2. `/report`：节点令牌 + 该主机的完整容器快照 → `{"interval":15}`。单请求不超过 8 MiB、5000 个实例。每次报告计入趋势增量，不能重复补发。空数组表示该主机确实没有容器，采集失败时不要发送空数组。
+2. `/report`：节点令牌 + 该主机的完整容器快照 → `{"interval":15}` 或附带单条 `command`（见下文）。单请求不超过 8 MiB、5000 个实例。每次报告计入趋势增量，不能重复补发。空数组表示该主机确实没有容器，采集失败时不要发送空数组。
 
 ```json
 {
@@ -59,3 +75,17 @@
 上报可附带 `host`（缺省 `{}`）：`mode` 为 `native` 或 `docker`，`record_peers` 为布尔值，数值字段有 `cpu`（整机 0–100）、`cores,uptime,load1,load5,load15,memory,memory_total,swap,swap_total,disk,disk_total,rx_rate,tx_rate,tcp`。仅保留最新整机快照，不叠加至实例流量。常驻 Agent 采集或上报失败后等待 30 秒再采集和上报一次，成功后按主控周期执行；不持久化积压数据。
 
 `project,name,status` 必填；未知数值可省略或为 null，禁止用 0 代替未知。`rx/tx` 为网卡累计，`*_bytes` 为本周期增量。`info` 只允许镜像、存储池、配额、CPU、内存和网卡展示字段。主控可补充 `cpu_pct`、`rx_pct`、`tx_pct` 作为套餐占用率。`processes` 为进程数，`tcp` 为 ESTABLISHED，`tcp_total` 不含监听，`syn` 为握手状态合计，`time_wait` 为等待关闭计时的数量。`listen` 为最多 128 个 TCP 监听端口，`listen_count` 是实际端口数。`src_count`、`dst_count` 为估计来源/去向的不同 IP 数量。仅在被控显式开启时提交 `src`、`dst`（各最多 16 个 IP 到并发数的映射），不提交原始连接表、载荷、密码或完整配置。
+
+### 被控控制能力与结果
+
+实例可上报 `uuid`（本地非零 `volatile.uuid`）、`ban`（布尔，是否有本系统受管标记，非一般 Incus 启动保护）、`ban_capable`（布尔）。旧上报仍有效；缺少 UUID/显式封禁状态或能力时主控不可控制。只有本机配置 `allow_control:true`、Incus 可信且支持 `instance_protection_start`、实例非临时且本地、处于 Running/Stopped 并满足保护归属等条件，Agent 才报告可控制。默认/未授权为只读；主控不能远程修改该开关。
+
+每次认证 `/report` 成功后，主控可按队列下发至多一条任务并根据本次上报重新验证身份和能力。示例响应：
+
+```json
+{"interval":15,"command":{"id":"87654321-4321-4321-8321-cba987654321","project":"default","name":"ct-01","uuid":"12345678-1234-4123-8123-123456789abc","action":"ban","expires":1700000300}}
+```
+
+旧 Agent 可忽略未知响应字段；未确认时重发同一任务 ID，未下发即已达目标状态、实例变动或不支持会取消。Agent 仅处理认证成功的上报返回的任务，执行前及写入前验证有效期，重新读取本地实例检查身份、项目、成员、状态及 ETag。只允许固定启动保护 `security.protection.start`、本系统标记 `user.incus-audits.ban` 与必要的非强制 stop/start（20 秒状态操作超时参数，35 秒等待参数）；配置写入用 If-Match，Incus 状态 PUT 不强制执行实例 If-Match，操作期间不可并发变更目标。保留外部保护，不接受任意命令、配置键或路径。解封仅恢复受管保护原值，只有确认由本系统停机且状态仍安全时才尝试一次启动。操作失败可能留下保护，解封释放成功后启动失败也可能不会恢复业务；需核查实际状态。
+
+3. `/control/result`：当前节点令牌 + `{"id":"87654321-4321-4321-8321-cba987654321","ok":true}` 或 `{"id":"...","ok":false,"error":"control_disabled"}` → `{"ok":true}`。只接受已下发给此节点的任务，未知/其他节点任务返回认证失败；失败原因限定为安全错误码（未知值归为 `agent_error`），不回传 Incus 原始错误。重复相同确认安全，结果不一致、取消或超出接收期限拒绝。此接口不使用管理员 Cookie。

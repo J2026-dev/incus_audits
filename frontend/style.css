@@ -1043,3 +1043,37 @@ dialog:has(.detail-scroll) {
 #instances td small { font-size: 12px; }
 #instances td:first-child small { max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
 #instances td:first-child button { max-width: 170px; white-space: normal; overflow-wrap: anywhere; text-align: left; }
+
+/* Inline AI integration and controller-confirmed container operations */
+.ai-config-title { margin: 18px 0 12px; }
+#ai-config { padding: 16px; border-radius: 14px; border: 1px solid var(--line); margin-bottom: 12px; }
+#ai-integration { display: grid; gap: 14px; }
+.ai-heading { flex-wrap: wrap; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.ai-enable { flex: 1 1 220px; display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--ink); }
+.ai-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.ai-options label, .ai-model { min-width: 0; }
+.ai-model { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
+.ai-model button { padding-inline: 12px; }
+#ai-integration textarea { width: 100%; min-height: 108px; resize: vertical; font: inherit; color: var(--ink); background: var(--soft); border: 0; padding: 12px 14px; border-radius: 9px; }
+#ai-integration textarea:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+.ai-actions { flex-wrap: wrap; align-items: center; justify-content: space-between; }
+.ai-actions > small { flex: 1 1 260px; }
+.ai-actions .integration-actions { flex: 0 1 auto; }
+.container-control { display: grid; gap: 6px; align-items: start; font-weight: 400; white-space: normal; }
+.control-cell { min-width: 190px; max-width: 280px; }
+.control-badges, .control-buttons { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.control-cell .control-buttons button { padding: 6px 10px; }
+.container-control small { margin: 0; overflow-wrap: anywhere; }
+.container-control button:disabled { cursor: not-allowed; }
+.control-detail { border: 1px solid var(--line); border-radius: 12px; padding: 14px; gap: 9px; }
+.control-error { color: #d44d4d; }
+@media (max-width: 720px) {
+  .ai-options { grid-template-columns: minmax(0, 1fr); }
+  #ai-config { padding: 12px; }
+  .ai-actions .integration-actions { flex: 1 1 100%; }
+}
+
+@media (max-width: 360px) {
+  .ai-model { grid-template-columns: minmax(0, 1fr); }
+  .ai-model button { justify-self: start; }
+}
