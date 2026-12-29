@@ -1,0 +1,26 @@
+[Unit]
+Description=Incus Audits metadata-only instance log capacity
+After=incus.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/incus-audits
+EnvironmentFile=/etc/incus-audits/agent-socket.env
+ExecStart=/usr/bin/python3 -B /opt/incus-audits/agent_storage_meta.py
+TimeoutStartSec=20
+StandardOutput=null
+StandardError=null
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=10%
+MemoryMax=64M
+ProtectSystem=strict
+ReadWritePaths=/etc/incus-audits/sampler/storage-meta
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+UMask=0077

@@ -1244,3 +1244,21 @@ dialog:has(.detail-scroll) {
 .risk-foot { justify-content:space-between; align-items:flex-end; }
 .risk-actions button { padding:6px 9px; font-size:13px; }
 @media(max-width:480px) { .instance-kpis > div {padding:8px;} .instance-kpis strong {font-size:15px;} .instance-kpis small{font-size:11px;} .risk-filters input{flex-basis:100%;} }
+
+/* Separate storage denominators: compact, responsive, non-overflowing cards. */
+.capacity-heading { flex-wrap: wrap; gap: 8px; }
+.incus-capacity > small { margin: 8px 0; }
+.capacity-kpis { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; margin: 14px 0 20px; }
+.capacity-kpis > div, .capacity-pool { background: var(--bg); border-radius: 8px; padding: 13px; min-width: 0; overflow-wrap: anywhere; }
+.capacity-kpis strong { display: block; font-size: clamp(16px,2vw,24px); line-height: 1.25; margin: 9px 0; }
+.capacity-kpis strong span { color: var(--dim); font-size: 0.65em; font-weight: 500; }
+.capacity-label { flex-wrap: wrap; justify-content: space-between; gap: 5px; }
+.capacity-pools { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,260px),1fr)); gap: 10px; margin: 12px 0; }
+.capacity-figures { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 5px; margin: 12px 0 8px; }
+.capacity-figures b { display: block; overflow-wrap: anywhere; }
+.capacity-meter { height: 6px; background: var(--line); border-radius: 4px; overflow: hidden; margin: 9px 0; }
+.capacity-meter i { display: block; background: var(--blue); height: 100%; }
+.capacity-meter .capacity-warn { background: #d38a32; }
+.capacity-meter .capacity-critical { background: #db5058; }
+.capacity-note { margin: 9px 0; }
+@media (max-width: 750px) { .capacity-kpis { grid-template-columns: 1fr; } }

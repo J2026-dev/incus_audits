@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh Incus Audits metadata-only log capacity
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=300s
+AccuracySec=15s
+Unit=incus-audits-storage-meta.service
+
+[Install]
+WantedBy=timers.target

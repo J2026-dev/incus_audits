@@ -91,8 +91,8 @@ if [[ $src != "$base" ]]; then
         install -m 644 frontend/{index.html,style.css,app.js,api.js} "$base/frontend/"
         install -m 644 deploy/{Caddyfile,init-db.sh} "$base/deploy/"
     else
-        install -m 644 agent.py agent_inspection.py "$base/"
-        install -m 644 deploy/incus-audits-agent.service "$base/deploy/"
+        install -m 644 agent.py agent_inspection.py agent_storage.py agent_storage_meta.py agent_backup.py agent_backup_cli.py "$base/"
+        install -m 644 deploy/incus-audits-agent.service deploy/incus-audits-storage-meta.{service,timer} "$base/deploy/"
     fi
 fi
 cd "$base"
@@ -103,6 +103,18 @@ if [[ $mode != controller ]]; then
         install -m 644 deploy/incus-audits-agent.service /etc/systemd/system/
         systemctl daemon-reload
     else
+        # Docker sees only one aggregate metadata file in its existing read-only config mount.
+        # A bounded host one-shot never mounts or reads raw log contents from the Agent.
+        install -d -m 700 "$conf/sampler/storage-meta"
+        install -m 644 deploy/incus-audits-storage-meta.{service,timer} /etc/systemd/system/
+        systemctl daemon-reload
+        if [[ ! -e $conf/storage-meta-disabled ]]; then
+            if ! systemctl enable --now incus-audits-storage-meta.timer; then
+                echo '日志容量元数据定时器未启动，Agent 仍可运行。' >&2
+            elif ! systemctl start incus-audits-storage-meta.service; then
+                echo '首次日志容量统计未完成，Agent 将显示缺测并等待下一次采样。' >&2
+            fi
+        fi
         docker compose -f compose.agent.yaml build agent
     fi
     bash deploy/iaudit probe-install "$mode"

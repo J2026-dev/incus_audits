@@ -5,6 +5,7 @@ source deploy/prerequisites.sh
 load_os() { ID=debian; }
 python_ready() { [[ $python == yes ]]; }
 ca_ready() { [[ $ca == yes ]]; }
+flock_ready() { [[ $flock == yes ]]; }
 new_incus_host() { return 0; }
 protect_forwarding() { changes+=protect; }
 docker_repo() { changes+=repo; }
@@ -31,7 +32,7 @@ apt-get() {
     for pkg in "$@"; do
         changes+="/$pkg"
         case $pkg in
-            python3) python=yes;; ca-certificates) ca=yes;;
+            python3) python=yes;; ca-certificates) ca=yes;; util-linux) flock=yes;;
             docker-compose*) plugin=yes;; docker-buildx*) builder=yes;;
             docker-ce) engine_present=yes;;
         esac
@@ -42,8 +43,8 @@ check() {
     prepare_environment "$1" <<<'y'
     [[ $changes == "$2" ]] || { echo "Expected $2, got $changes"; exit 1; }
 }
-python=no ca=no running=no engine_present=no plugin=no builder=no distro=no
-check native 'refresh/python3/ca-certificates'
+python=no ca=no flock=no running=no engine_present=no plugin=no builder=no distro=no
+check native 'refresh/python3/ca-certificates/util-linux'
 check controller 'repoprotectrefresh/docker-ce/docker-ce-cli/containerd.io/docker-compose-plugin/docker-buildx-pluginstart'
 check docker ''
 running=no

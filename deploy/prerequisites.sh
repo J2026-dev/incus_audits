@@ -38,6 +38,7 @@ docker_repo() {
 }
 
 ca_ready() { [[ -s /etc/ssl/certs/ca-certificates.crt ]]; }
+flock_ready() { command -v flock >/dev/null 2>&1; }
 load_os() { source /etc/os-release; }
 new_incus_host() { [[ ! -e /etc/docker/daemon.json && ( -S ${IA_INCUS_SOCKET:-/run/incus/unix.socket} || -S /var/lib/incus/unix.socket ) ]]; }
 
@@ -77,6 +78,7 @@ prepare_environment() {
     echo "环境检查 · $mode"
     python_ready || packages+=(python3)
     ca_ready || packages+=(ca-certificates)
+    if [[ $mode != controller ]]; then flock_ready || packages+=(util-linux); fi
     if [[ $mode != native ]]; then
         if ! docker info >/dev/null 2>&1; then
             start=yes
@@ -119,6 +121,7 @@ prepare_environment() {
     if (( ${#packages[@]} )); then apt_install "${packages[@]}"; fi
     python_ready || { echo '需要 Python 3.10+ 及 SSL 支持，请检查系统版本与 PATH。' >&2; exit 1; }
     ca_ready || { echo '系统 CA 证书不可用。' >&2; exit 1; }
+    if [[ $mode != controller ]]; then flock_ready || { echo '需要 util-linux 中的 flock。' >&2; exit 1; }; fi
     if [[ $mode == native ]]; then echo '原生环境就绪，不需要 Docker。'; return; fi
     if (( ${#docker_packages[@]} )); then
         if [[ $ce == yes ]]; then docker_repo; fi

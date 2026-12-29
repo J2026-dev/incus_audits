@@ -19,8 +19,9 @@ import tempfile
 from urllib.parse import urlencode, urlsplit
 
 from agent_inspection import InspectionError, collect as collect_inspection
+from agent_storage import StorageSampler, STANDARD_SOCKETS, with_host_capacity
 
-VERSION = '0.9.0'
+VERSION = '0.10.0'
 TCP_ID_LIMIT = 10000
 TCP_BASELINE_LIMIT = 100000
 SCAN_WINDOW_SECONDS = 120
@@ -41,7 +42,7 @@ class IncusHTTPError(OSError):
         super().__init__(f'Incus HTTP {status}')
 
 
-def incus_request(method, path, sock, data=None, etag=None, timeout=15):
+def incus_request(method, path, sock, data=None, etag=None, timeout=15, max_bytes=None):
     conn = http.client.HTTPConnection('localhost', timeout=timeout)
     try:
         conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -56,13 +57,24 @@ def incus_request(method, path, sock, data=None, etag=None, timeout=15):
         response = conn.getresponse()
         if response.status not in ((200,) if method == 'GET' else (200, 202)):
             raise IncusHTTPError(response.status)
-        return json.load(response), response.getheader('ETag')
+        if max_bytes is None:
+            body = json.load(response)
+        else:
+            raw = response.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise ValueError('Incus storage response too large')
+            body = json.loads(raw)
+        return body, response.getheader('ETag')
     finally:
         conn.close()
 
 
 def incus_get(path, sock):
     return incus_request('GET', path, sock)[0]['metadata']
+
+
+def storage_get(path, sock, timeout):
+    return incus_request('GET', path, sock, timeout=timeout, max_bytes=1024 * 1024)[0]['metadata']
 
 
 def detect_socket(paths):
@@ -879,7 +891,7 @@ def inspection_result(sock, task, allow_inspection, rows, proc_root):
 
 
 class Sampler:
-    def __init__(self, sock=SOCKET, connections=True, proc_root=Path('/proc')):
+    def __init__(self, sock=SOCKET, connections=True, proc_root=Path('/proc'), storage=None):
         self.proc_root = proc_root
         self.sock, self.connections = sock, connections
         self.previous = {}
@@ -890,6 +902,8 @@ class Sampler:
         self.tcp_previous = {}
         self.scan_previous = {}
         self.sampled = None
+        self.storage = storage
+        self.storage_snapshot = None
 
     def collect(self):
         info = incus_get('/1.0', self.sock)
@@ -910,7 +924,10 @@ class Sampler:
         # the same collection epoch, not the later processing/HTTP send time.
         at = time.monotonic()
         self.sampled = int(time.time())
-        return self.measure(entries, member, at)
+        rows = self.measure(entries, member, at)
+        if self.storage is not None:
+            self.storage_snapshot = self.storage.collect(entries, member, info, self.sampled)
+        return rows
 
     def measure(self, entries, member, now):
         rows, baseline, tcp_baseline, scan_baseline = [], {}, {}, {}
@@ -1181,7 +1198,11 @@ def main():
         with args.config.open('x') as f:
             json.dump(dict(url=args.pair, token=result['token'], record_peers=args.record_peers, allow_control=False, allow_inspection=False, allow_auto_ban=False), f)
         return
-    sampler = Sampler(args.socket, not args.no_connections, args.proc_root)
+    mode = os.getenv('IA_AGENT_MODE', 'native')
+    storage = StorageSampler(lambda path, timeout: storage_get(path, args.socket, timeout),
+                             native_logs=mode == 'native' and args.socket in STANDARD_SOCKETS,
+                             docker_logs=mode == 'docker' and args.socket in STANDARD_SOCKETS)
+    sampler = Sampler(args.socket, not args.no_connections, args.proc_root, storage)
     host = HostSampler(args.proc_root, os.getenv('IA_DISK_ANCHOR', '/'))
     if args.probe:
         import hashlib
@@ -1189,7 +1210,7 @@ def main():
         keys = sorted((r['project'], r['name'], r['status']) for r in rows)
         running = [r for r in rows if r['status'] == 'Running']
         readable = sum(r.get('tcp') is not None and r.get('udp') is not None for r in running)
-        print(json.dumps({'host': host.collect(), 'count': len(keys), 'running': len(running), 'readable': readable,
+        print(json.dumps({'host': host_metrics(sampler, host), 'count': len(keys), 'running': len(running), 'readable': readable,
                           'inventory': hashlib.sha256(json.dumps(keys).encode()).hexdigest()}))
         return
     config = json.loads(args.config.read_text())
@@ -1220,6 +1241,14 @@ def cached_control_result(cache, sampler, command, rows):
     return acknowledgement
 
 
+def host_metrics(sampler, host):
+    metrics = host.collect()
+    storage = getattr(sampler, 'storage_snapshot', None)
+    if storage is not None:
+        metrics['storage'] = with_host_capacity(storage, metrics)
+    return metrics
+
+
 def run(sampler, host, config, once=False):
     sampler.allow_control = config.get('allow_control') is True
     sampler.allow_inspection = config.get('allow_inspection') is True
@@ -1232,13 +1261,15 @@ def run(sampler, host, config, once=False):
             fallback_sampled = int(time.time())
             if hasattr(sampler, 'sampled'):
                 sampler.sampled = None
+            if hasattr(sampler, 'storage_snapshot'):
+                sampler.storage_snapshot = None
             rows = sampler.collect()
             sampled = getattr(sampler, 'sampled', None)
             if type(sampled) is not int:
                 sampled = fallback_sampled
             result = post(config['url'], '/api/v1/report', config['token'], dict(
                 instances=rows, sampled=sampled, version=VERSION, arch=platform.machine(),
-                host=dict(host.collect(), mode=os.getenv('IA_AGENT_MODE', 'native'), record_peers=sampler.record_peers)))
+                host=dict(host_metrics(sampler, host), mode=os.getenv('IA_AGENT_MODE', 'native'), record_peers=sampler.record_peers)))
             # Only the authenticated, successfully returned report can supply a
             # command. Disabled agents acknowledge denial without touching Incus.
             if not isinstance(result, dict):

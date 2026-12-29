@@ -340,6 +340,51 @@ function hostPanel(n) {
     <small>CPU 以整机为 100%，速率使用两次采样的差值。— 表示未取得数据。</small>`;
 }
 
+
+// Each measurement has its own denominator. Several pools can share one
+// backing filesystem, and root-volume usage is not deduplicated allocation.
+const storageCoverage = {ok:"完整（本口径）", partial:"部分覆盖", unavailable:"未取得"};
+const storageLimit = {
+  pool_inventory_unavailable:"无法读取存储池清单", pool_usage_incomplete:"部分存储池容量不可用或达到采集预算",
+  container_inventory_incomplete:"本地容器清单可能不完整", root_usage_incomplete:"部分容器根盘未报告占用",
+  logs_incomplete:"部分日志目录或文件无法安全计量", logs_unavailable:"当前方式未提供日志空间统计",
+  host_capacity_unavailable:"系统文件系统容量不可用",
+};
+function storageBadge(value) { return tag(storageCoverage[value] || "未取得", value === "ok" ? "" : value === "partial" ? "warn" : "gray"); }
+function usageBar(used,total) {
+  if (!Number.isFinite(used) || !Number.isFinite(total) || used < 0 || total <= 0 || used > total) return "";
+  const ratio = 100 * used / total;
+  return `<div class="capacity-meter" role="img" aria-label="已用 ${storageRatio(used,total)}"><i style="width:${ratio}%" class="${ratio >= 90 ? "capacity-critical" : ratio >= 75 ? "capacity-warn" : ""}"></i></div>`;
+}
+function storageRatio(used,total) {
+  if (!Number.isFinite(used) || !Number.isFinite(total) || used < 0 || total <= 0 || used > total) return "—";
+  const pct = 100*used/total;
+  return pct > 0 && pct < 0.01 ? "＜0.01%" : unit(pct,"%");
+}
+function incusStorage(n) {
+  const s = n?.host?.storage;
+  if (!s) return `<section class="card incus-capacity" id="incus-storage"><div class="row capacity-heading">${head("Incus 存储与占用")}<div class="spacer"></div>${tag("尚未上报", "gray")}</div><div class="note">旧版或尚未提供存储指标。请更新 Agent 后等待下一次上报；缺失不是零。</div></section>`;
+  const pools = Array.isArray(s.pools) ? s.pools : [];
+  const coverageText = (n,total) => `${unit(n)} / ${unit(total)} 个本地容器`;
+  const poolScopes = {local:"本地驱动",shared:"共享后端",unknown:"后端归属未确定"};
+  const logShare = storageRatio(s.logs_bytes,s.logs_fs_used);
+  const limitations = Array.isArray(s.limitations) ? s.limitations.map(k=>storageLimit[k]).filter(Boolean) : [];
+  const age = s.measured_at && Number.isFinite(state.ts) ? Math.max(0,state.ts-s.measured_at) : null;
+  return `<section class="card incus-capacity" id="incus-storage">
+    <div class="row capacity-heading">${head("Incus 存储与占用")}<div class="spacer"></div>${s.incus_version ? tag("Incus v"+s.incus_version,"gray") : ""}${storageBadge(s.status)}${!n.online || age > 900 ? tag("历史 / 延迟快照","warn") : ""}</div>
+    <small>Incus 采集 ${date(s.measured_at)} · 系统文件系统 ${date(s.host_measured_at)}${s.logs_measured_at ? ` · 日志元数据 ${date(s.logs_measured_at)}` : ""} · 存储池/日志每约 5 分钟刷新</small>
+    <div class="capacity-kpis">
+      <div><div class="row capacity-label"><small>系统文件系统</small>${storageBadge(s.host_status)}</div><strong>${bytes(s.host_used)} <span> / ${bytes(s.host_total)}</span></strong>${usageBar(s.host_used,s.host_total)}<small>已用 ${storageRatio(s.host_used,s.host_total)} · 剩余 ${s.host_used == null || s.host_total == null ? "—" : bytes(s.host_total-s.host_used)}</small></div>
+      <div><div class="row capacity-label"><small>容器根盘已测占用</small>${storageBadge(s.containers_status)}</div><strong>${bytes(s.containers_bytes)}</strong><small>${coverageText(s.containers_measured,s.container_count)} · 不含附加盘</small><small>驱动报告值，不是各池唯一实际分配</small></div>
+      <div><div class="row capacity-label"><small>实例日志已测分配</small>${storageBadge(s.logs_status)}</div><strong>${bytes(s.logs_bytes)}</strong><small>${coverageText(s.logs_measured,s.container_count)} · 仅日志元数据</small><small>${logShare === "—" ? "日志所在盘占比未取得" : `占日志所在文件系统已用 ${logShare}${s.logs_status === "partial" ? "（已测部分）" : ""}`}</small></div>
+    </div>
+    <div class="row capacity-heading"><b>各存储池</b><small>${pools.filter(p=>p.status === "ok").length} / ${pools.length} 个容量可用</small><div class="spacer"></div>${storageBadge(s.pools_status)}</div>
+    <div class="capacity-pools">${pools.map(p=>`<article class="capacity-pool"><div class="row capacity-heading"><div><b>${esc(p.name)}</b><small>${esc(p.driver)} · ${poolScopes[p.scope] || "后端归属未知"}</small></div><div class="spacer"></div>${storageBadge(p.status)}</div><div class="capacity-figures"><span><small>已用</small><b>${bytes(p.used)}</b></span><span><small>总量</small><b>${bytes(p.total)}</b></span><span><small>已用比例</small><b>${storageRatio(p.used,p.total)}</b></span></div>${usageBar(p.used,p.total)}</article>`).join("") || `<div class="note">${s.pools_status === "ok" ? "未发现存储池" : "存储池清单或容量不可用"}</div>`}</div>
+    ${limitations.length ? `<div class="note capacity-note">${limitations.map(esc).join("；")}。</div>` : ""}
+    <small>不同存储池可能共用同一物理后端，不汇总为整机容量。快照、共享卷、数据库及其他文件不按根盘/日志简单拆分；缺少同口径分母时不显示虚假占比。日志不会读取内容。Docker 模式只共享宿主定时任务生成的单次聚合结果，可在本机停用。</small>
+  </section>`;
+}
+
 const sortFields = {
   speed: "当前速率", risk_count: "近期未恢复风险", connections: "连接", src_count: "来源 IP", dst_count: "去向 IP",
   rx: "累计流量入", tx: "累计流量出", rx_rate: "下行", tx_rate: "上行", tcp: "TCP", cpu: "CPU", memory: "内存", disk: "磁盘",
@@ -378,7 +423,7 @@ function nodes() {
     ) +
     `<div class="split"><div class="card nodes">${state.nodes.map((a) => btn(`<span class="node-icon">${icon("nodes")}</span><div>${esc(a.name)}<small class="dot ${a.online ? "" : "off"}">#${a.id} · ${a.instances.length} 实例</small>${nodeRisks(a.id).pending ? `<small class="warn">待处理 ${nodeRisks(a.id).pending}</small>` : ""}</div>`, "select", a.id, n.id === a.id ? "active" : "")).join("")}</div>
   <section class="card"><div class="row">${head(esc(n.name))}<div class="spacer"></div>${status(n)}</div><p>${n.online ? "最近上报" : "以下为历史快照"} · ${date(n.seen)}</p>
-  ${hostPanel(n)}<div class="host-title"><b>容器实例 · ${n.instances.length}</b></div>
+  ${hostPanel(n)}<div class="row host-title"><b>Incus 存储与占用</b><div class="spacer"></div>${btn("查看存储池", "page", "agents", "link")}</div><div class="host-grid"><div><small>容器根盘已测</small><b>${bytes(n.host?.storage?.containers_bytes)}</b><small>${unit(n.host?.storage?.containers_measured)} / ${unit(n.host?.storage?.container_count)} 个本地容器</small></div><div><small>实例日志已测</small><b>${bytes(n.host?.storage?.logs_bytes)}</b><small>${storageCoverage[n.host?.storage?.logs_status] || "未取得"}</small></div><div><small>存储池容量可用</small><b>${Array.isArray(n.host?.storage?.pools) ? n.host.storage.pools.filter(p=>p.status === "ok").length + " / " + n.host.storage.pools.length : "—"}</b><small>各池单独显示，避免重复累计</small></div></div><div class="host-title"><b>容器实例 · ${n.instances.length}</b></div>
   <div class="instance-kpis"><div><small>运行中 / 全部</small><strong>${running.length} / ${n.instances.length}</strong></div><div><small>可见未恢复 / 待处理</small><strong>${risks.total} / ${risks.pending}</strong></div><div><small>同网段采样覆盖</small><strong>${scanReady} / ${running.length}</strong></div></div>
   <small>风险仅关联最近 500 条事件中的项目/名称；未显示风险不代表已确认安全。缺少新字段可能为旧 Agent 或采样受限。</small>
   <div class="toolbar"><input id="search" aria-label="搜索实例" placeholder="搜索实例、项目或 IP" value="${esc(query)}"><select aria-label="运行状态" id="filter">${options({ "": "全部状态", Running: "运行中", Stopped: "已停止" }, filter)}</select><select aria-label="风险与覆盖" id="risk-filter">${options({"":"全部风险与覆盖",active:"可见未恢复风险",pending:"可见待处理风险",high:"可见高风险",missing:"运行中 · 同网段采样缺失",banned:"已受管封禁"},riskFilter)}</select></div>
@@ -689,6 +734,10 @@ function agentCommand() {
   return esc(`setup=$(curl -fsSL https://raw.githubusercontent.com/J2026-dev/incus_audits/main/install.sh) && bash -c "$setup" -- agent ${url}`);
 }
 
+function localBackupPanel(n,r) {
+  const names = [r.project,r.name], valid = names.every(x=>typeof x === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/.test(x)) && typeof r.uuid === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(r.uuid) && r.uuid !== "00000000-0000-0000-0000-000000000000" && n.instances.filter(x=>x.uuid===r.uuid).length===1;
+  return `<details class="local-backup"><summary>容器业务备份（本机操作）</summary><p>独立 WebDAV，不使用审计数据库备份的凭据或目录。此版只在被控宿主机执行，管理台不会直接停机或传输业务数据。</p>${valid ? `<small>UUID：${esc(r.uuid)}</small>${commandBox(esc(`sudo iaudit container-backup ${r.project} ${r.name} ${r.uuid}`), "instance-backup-command")}` : `<div class="note">实例身份缺失、重复或不可用，不能生成安全备份命令。</div>`}<small>需要 Agent v0.10.0 或更高版本；先运行 sudo iaudit container-backup-config，暂停本机控制与其他 Incus 写入任务。初始运行的实例会在安全条件下尝试恢复；失败、快照及上传结果须在本机核验。网页异步任务与恢复入口尚在计划中。</small></details>`;
+}
 function detail(i) {
   const n = node(),
     r = n.instances[i],
@@ -710,7 +759,7 @@ function detail(i) {
   };
   showDetail(r.name,
     `${r.project} · ${n.name} · ${r.status} · 上报于 ${date(n.seen)}${n.online ? "" : " · 离线快照"}`,
-    `${controlPanel(n, r, true)}<div id="net-metrics"></div>${scanPanel(r.subnet_scan)}${historySection()}<details><summary>实例配置与套餐</summary><div class="details">${Object.entries(values)
+    `${controlPanel(n, r, true)}<div id="net-metrics"></div>${scanPanel(r.subnet_scan)}${historySection()}${localBackupPanel(n,r)}<details><summary>实例配置与套餐</summary><div class="details">${Object.entries(values)
         .map(([k, v]) => `<span>${k}</span><b>${esc(v || "—")}</b>`)
         .join(
           "",
@@ -869,7 +918,7 @@ function agents() {
     <div><small>上次收到报告</small><b>${n.seen ? unit(Math.max(0,state.ts-n.seen), " 秒前") : "等待首次上报"}</b><small>${date(n.seen)}</small></div></div>
     <div class="row agent-heading"><div><b>验证 Agent 连接</b><small>以最近认证上报为准。Agent 0.4.0 起失败后每 30 秒重试，成功后恢复原周期。</small></div><div class="spacer"></div>${btn("采集周期", "interval", n.id)}${btn("验证连接", "verify", n.id, "primary")}</div>
     </section>` : "";
-  return title("被控主动上报，主控不在宿主机执行远程命令。", btn(icon("plus") + "添加节点", "pair", "", "primary")) + summary + (n ? abusePanel(n) : "") +
+  return title("被控主动上报，主控不在宿主机执行远程命令。", btn(icon("plus") + "添加节点", "pair", "", "primary")) + summary + (n ? incusStorage(n) + abusePanel(n) : "") +
     `<div class="agent-steps">
       <section class="card"><small class="step">01 · 安装或重新绑定</small><h2>在被控宿主机执行</h2>
       <p>以 root 运行安装向导，选择原生或 Docker 模式。到达配对提示后再生成一次性配对码。</p>
@@ -878,6 +927,7 @@ function agents() {
       <section class="card"><small class="step">02 · 检查与维护</small><h2>本机维护命令</h2><p>在对应被控终端运行。诊断会核对本地实例和连接可见性，不会修改 Incus。</p>
       <small>检查采集环境</small>${commandBox("sudo iaudit probe", "probe-command")}<small>更新 Agent 并保留配对</small>${commandBox("sudo iaudit update", "update-command")}</section>
     </div>
+    ${n ? `<section class="card"><div class="row capacity-heading">${head("容器业务备份 · 独立 WebDAV")}<div class="spacer"></div>${tag("本机手动","gray")}</div><p>在被控宿主机配置专用目录和凭据，不复用主控审计数据库备份。当前不通过主控远程触发，适用于指定维护窗口、获得授权的容器。</p><div class="agent-steps"><div><small>初次独立配置（均需 Agent 更新）</small>${commandBox("sudo iaudit container-backup-config", "backup-config-command")}</div><div><small>查询本机独立配置状态（不显示凭据）</small>${commandBox("sudo iaudit container-backup-status", "backup-status-command")}</div></div><small>在「节点与实例 → 实例详情」复制身份绑定的备份命令。安全停机、快照、导出和恢复操作由本机确认；网页任务、计划和恢复演练为后续功能。</small></section>` : ""}
     ${pending.length ? `<section class="card">${head("待使用的配对码")}${pending.map((p,i)=>`<div class="line row"><b>${esc(p.name)}</b><small>有效至 ${date(p.expires)}</small><div class="spacer"></div>${btn("取消配对码", "cancelPair", i, "danger")}</div>`).join("")}</section>` : ""}
     ${n ? `<section class="card"><div class="row agent-heading"><h2>卸载与解绑 · ${esc(n.name)}</h2><div class="spacer"></div>${btn("解除绑定", "revoke", n.id, "danger")}</div>
     <p>先在被控终端卸载 Agent，再解除绑定。主控会撤销令牌并移除当前快照，保留历史记录。不会删除或停止 Incus 实例。</p>

@@ -143,3 +143,10 @@ Agent 的实例快照可含 `subnet_scan:{window_seconds:120,port,destinations,s
 - 进程条目可含 `tcp_activity`：`in_public_peers,out_public_peers,syn_public_peers,in_loopback_sockets,out_loopback_sockets,syn_retransmit_sockets,smtp25_out_public_sockets,smtp25_out_public_peers,smtp25_syn_public_sockets,smtp25_syn_public_peers`，为匿名即时不同地址数或 socket 数（不是客户端/请求/实际邮件数）；`process_resources`：`age_s`、`cpu_avg_millicores`（生命周期平均 CPU，1000=单核 100%）、`rss_kib`。新增标记 `miner_tool,kernel_name_user_exe,ssh_transport_proxy_args`，均是需要复查的线索；缺失的旧 Agent 字段不可当零。
 - 容器行可含 `incarnation`（匿名 64 位十六进制字符串），用于区分启动/命名空间身份。变化使旧观察失效，历史按可用实例 UUID 过滤；采样时间用于历史和小时归属，增量区间超过 600 秒、基线重置或明确重叠时不累计。跨整点增量按终点归属，不是按秒精确拆分；缺测不等于零，统计不是全量网络日志。事件 `end_reason=identity_changed` 指监测对象变化而不是恢复。
 - Docker 主控安装/升级向导生成并私密保存 `IA_PROXY_TOKEN` 到 `compose.env`；API 只信任配置网络内代理并校验 Caddy 覆盖后的 `X-IA-Proxy-Token`，禁止从浏览器直接传该凭据。不要将其写入日志、仓库或外部客户端。开发回环模式可无该配置。管理员设置的 AI/WebDAV 私有 HTTPS 地址仍在信任边界之内，尚未提供完整出站目标隔离。
+
+
+## v0.10.0 被控空间统计
+
+`host.storage` 可选：`incus_version`（可缺失）、`measured_at`、`host_measured_at`、`logs_measured_at`（最后可缺失；Unix 秒），`status`、`pools_status`、`containers_status`、`logs_status`（`ok/partial/unavailable`），`host_status`（`ok/unavailable`），`host_total,host_used`、`pools:[{name,driver,scope,status,total,used}]`、`container_count,containers_measured,containers_bytes,logs_measured,logs_bytes,logs_fs_total,logs_fs_used`（日志文件系统容量可能缺失）、`limitations` 固定枚举数组。字节值为非负整数或 null；`scope` 为 `local/shared/unknown`，根文件系统、各池、根盘、日志为独立口径。覆盖不完整时显示已测部分；没有可用值不得填零。最多每 5 分钟刷新 Incus 资源，宿主文件系统独立上报。主控验证并保留允许字段，不保存任意宿主机路径、池配置、日志内容或临时身份签名。历史版本不传 `storage` 时不影响既有报表。Docker 日志空间由宿主只读元数据任务最近一次聚合结果支持，不挂载日志文件。
+
+本机独立业务备份没有新增管理 HTTP API 或 Agent 下发任务，配置/凭据不属于 `/integrations`、数据库备份或 Agent token 文件。

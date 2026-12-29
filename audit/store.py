@@ -340,6 +340,102 @@ def transition(db, node, target, kind, detail, severity, ts, cfg):
     db.execute('INSERT INTO outbox(ts,body,kind) VALUES(?,?,?)', (ts, msg, kind))
 
 
+def clean_storage(raw):
+    """Allowlist aggregate storage observations; never retain paths/configs.
+
+    These are independent scopes, not additive physical capacity figures.
+    Keep the wire limits in sync with agent_storage.py (agent and controller
+    are shipped separately).
+    """
+    require(isinstance(raw, dict))
+    statuses = ('ok', 'partial', 'unavailable')
+
+    def status(value, allowed=statuses):
+        require(value in allowed)
+        return value
+
+    def bytes_or_none(value):
+        return None if value is None else number(value, hi=2**63-1)
+
+    def pair(total, used, state):
+        total, used = bytes_or_none(total), bytes_or_none(used)
+        require((state == 'ok' and total is not None and total > 0 and
+                 used is not None and used <= total) or
+                (state == 'unavailable' and total is None and used is None))
+        return total, used
+
+    def label(value):
+        require(isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', value))
+        return value
+
+    out = {'measured_at': number(raw.get('measured_at'), 1),
+           'host_measured_at': number(raw.get('host_measured_at'), 1)}
+    if 'logs_measured_at' in raw:
+        out['logs_measured_at'] = number(raw['logs_measured_at'], 1)
+    if 'incus_version' in raw:
+        version = raw['incus_version']
+        require(isinstance(version, str) and re.fullmatch(r'[0-9][A-Za-z0-9._+-]{0,63}', version))
+        out['incus_version'] = version
+    for key, expected in (('host_scope', 'filesystem_anchor'),
+                          ('containers_scope', 'local_root_volumes'),
+                          ('logs_scope', 'local_instance_log_files')):
+        require(raw.get(key) == expected)
+        out[key] = expected
+    out['host_status'] = status(raw.get('host_status'), ('ok', 'unavailable'))
+    out['host_total'], out['host_used'] = pair(raw.get('host_total'), raw.get('host_used'), out['host_status'])
+
+    pools = raw.get('pools')
+    require(isinstance(pools, list) and len(pools) <= 64)
+    out['pools_status'] = status(raw.get('pools_status'))
+    out['pools'], names = [], set()
+    available = 0
+    for pool in pools:
+        require(isinstance(pool, dict))
+        name, driver = label(pool.get('name')), label(pool.get('driver'))
+        require(name not in names)
+        names.add(name)
+        scope = pool.get('scope')
+        require(scope in ('local', 'shared', 'unknown'))
+        state = status(pool.get('status'), ('ok', 'unavailable'))
+        total, used = pair(pool.get('total'), pool.get('used'), state)
+        available += state == 'ok'
+        out['pools'].append(dict(name=name, driver=driver, scope=scope, status=state, total=total, used=used))
+    require((out['pools_status'] == 'ok' and available == len(pools)) or
+            (out['pools_status'] == 'partial' and available > 0) or
+            (out['pools_status'] == 'unavailable' and available == 0))
+
+    count = out['container_count'] = number(raw.get('container_count'), hi=5000)
+    for prefix in ('containers', 'logs'):
+        measured_key, bytes_key, status_key = (prefix + suffix for suffix in ('_measured', '_bytes', '_status'))
+        measured = out[measured_key] = number(raw.get(measured_key), hi=count)
+        value = out[bytes_key] = bytes_or_none(raw.get(bytes_key))
+        state = out[status_key] = status(raw.get(status_key))
+        require((state == 'ok' and measured == count and value is not None and (count > 0 or value == 0)) or
+                (state == 'partial' and measured > 0 and value is not None) or
+                (state == 'unavailable' and measured == 0 and value is None))
+
+    # Optional separate log-filesystem reference, not the host anchor.
+    if 'logs_fs_total' in raw or 'logs_fs_used' in raw:
+        total, used = raw.get('logs_fs_total'), raw.get('logs_fs_used')
+        state = 'unavailable' if total is None and used is None else 'ok'
+        require(state != 'ok' or out['logs_measured'] > 0)
+        out['logs_fs_total'], out['logs_fs_used'] = pair(total, used, state)
+
+    limits = raw.get('limitations')
+    allowed_limits = ('container_inventory_incomplete', 'root_usage_incomplete', 'pool_inventory_unavailable',
+                      'pool_usage_incomplete', 'logs_incomplete', 'logs_unavailable', 'host_capacity_unavailable')
+    require(isinstance(limits, list) and len(limits) <= len(allowed_limits))
+    require(all(isinstance(value, str) and value in allowed_limits for value in limits))
+    require(len(limits) == len(set(limits)))
+    out['limitations'] = sorted(limits)
+    sections = [out[key] for key in ('host_status', 'pools_status', 'containers_status', 'logs_status')]
+    expected = ('ok' if all(value == 'ok' for value in sections) else
+                'unavailable' if all(value == 'unavailable' for value in sections) else 'partial')
+    require(raw.get('status') == expected)
+    out['status'] = expected
+    return out
+
+
 def clean_host(raw):
     require(isinstance(raw, dict))
     result = {}
@@ -350,6 +446,8 @@ def clean_host(raw):
             types = (int, float) if key in ('cpu', 'load1', 'load5', 'load15', 'rx_rate', 'tx_rate') else (int,)
             require(type(value) in types and 0 <= value <= (100 if key == 'cpu' else 2**63-1))
             result[key] = value
+    if 'storage' in raw:
+        result['storage'] = clean_storage(raw['storage'])
     if raw.get('mode') in ('native', 'docker'):
         result['mode'] = raw['mode']
     if type(raw.get('record_peers')) is bool:
