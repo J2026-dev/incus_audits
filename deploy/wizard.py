@@ -48,14 +48,28 @@ def save(path, content, owner=0):
     os.replace(tmp.name, path)
 
 
+def generate_password():
+    # Keep the password out of redirected installation output and logs.
+    try:
+        with open('/dev/tty', 'w', encoding='utf8') as tty:
+            password = secrets.token_urlsafe(12)  # 96 random bits, 16 characters
+            print(f'随机管理员密码（仅显示一次）：{password}', file=tty, flush=True)
+            getpass('请保存到密码管理器，保存后按回车继续：', stream=tty)
+            return password
+    except (OSError, EOFError):
+        raise SystemExit('无法在交互终端确认随机密码，未修改配置。请在终端重试。') from None
+
+
 def set_password(settings, keep=False):
     old = settings.get('ADMIN_PASSWORD_HASH')
     if keep and not old and settings.get('ADMIN_PASSWORD'):
         old = auth.encode(settings['ADMIN_PASSWORD'])
+    retain = keep and auth.valid(old)
+    hint = '回车保留原密码' if retain else '回车随机生成 16 位密码'
     while True:
-        password = getpass('管理员密码（16–256 位）' + (' [回车保留]' if keep and old else '') + ': ')
-        if not password and keep and auth.valid(old):
-            settings['ADMIN_PASSWORD_HASH'] = old
+        password = getpass(f'管理员密码（16–256 位）[{hint}]: ')
+        if not password:
+            settings['ADMIN_PASSWORD_HASH'] = old if retain else auth.encode(generate_password())
             break
         if 16 <= len(password) <= 256 and password == getpass('再次输入管理员密码: '):
             settings['ADMIN_PASSWORD_HASH'] = auth.encode(password)

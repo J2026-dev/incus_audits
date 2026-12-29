@@ -1,3 +1,5 @@
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 import tempfile
@@ -32,6 +34,42 @@ class Wizard(unittest.TestCase):
             self.assertEqual(cfg['AI_MODEL'], 'example')
             self.assertNotIn('ADMIN_PASSWORD', cfg)
             self.assertTrue(auth.verify(cfg['ADMIN_PASSWORD_HASH'], 'test-password-123456'))
+
+    def test_blank_password_on_install_and_reset(self):
+        def save(path, content, owner=0):
+            path.write_text(content, encoding='utf8')
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(wizard, 'save', side_effect=save):
+            folder = Path(temp)
+            for action in (wizard.configure, wizard.update_password):
+                tty, logs = StringIO(), StringIO()
+                with (patch('builtins.input', side_effect=['audit.example.com', '', '', '']),
+                      patch.object(wizard, 'getpass', side_effect=['', '']) as prompt,
+                      patch('builtins.open', return_value=nullcontext(tty)) as opened,
+                      redirect_stdout(logs), redirect_stderr(logs)):
+                    action(folder)
+                opened.assert_called_once_with('/dev/tty', 'w', encoding='utf8')
+                self.assertEqual(prompt.call_count, 2)
+                self.assertIs(prompt.call_args.kwargs['stream'], tty)
+                password = tty.getvalue().strip().split('：')[-1]
+                self.assertRegex(password, r'^[A-Za-z0-9_-]{16}$')
+                self.assertEqual(tty.getvalue().count(password), 1)
+                self.assertNotIn(password, logs.getvalue())
+                for path in folder.iterdir():
+                    self.assertNotIn(password, path.read_text(encoding='utf8'))
+                cfg = json.loads((folder / 'config.json').read_text())
+                self.assertTrue(auth.verify(cfg['ADMIN_PASSWORD_HASH'], password))
+
+    def test_blank_reset_without_terminal_does_not_overwrite_config(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'config.json'
+            path.write_text('{}')
+            with (patch.object(wizard, 'getpass', return_value=''),
+                  patch('builtins.open', side_effect=OSError),
+                  patch.object(wizard, 'save') as save,
+                  self.assertRaisesRegex(SystemExit, '交互终端')):
+                wizard.update_password(path.parent)
+            save.assert_not_called()
 
     def test_install_and_reconfigure(self):
         with tempfile.TemporaryDirectory() as temp:
