@@ -179,6 +179,7 @@ class PostgreSQL(unittest.TestCase):
             s.issue(db,'pending')
             s.configure(db,{'disk':70})
             for i in range(2):
+                self.ts += 1
                 s.report(db,token,dict(arch='x86_64',version='test',sampled=s.now(),host=dict(cpu=42),instances=[dict(
                     name='demo',project='default',status='Running',disk=8,disk_total=10,tcp=25+i,rx_bytes=9,tx_bytes=3)]))
             s.maintain(db)
@@ -213,10 +214,18 @@ class PostgreSQL(unittest.TestCase):
         self.request = dict(id=1, target='p/ct', confirm='p/ct', uuid=self.instance['uuid'], action='ban')
         self.report(self.instance)
 
-    def report(self, *instances, token=None, response=True):
+    def report(self, *instances, token=None, response=True, sampled=None):
+        token = token or self.token
         with s.connect(None, True) as db:
-            return s.report(db, token or self.token, dict(instances=list(instances),
-                            version='test', arch='test', sampled=self.ts), response=response)
+            if sampled is None:
+                # Most calls simulate a new sample; keep deliberately stale
+                # protocol cases explicit rather than sharing a sample second.
+                previous = db.execute('SELECT sampled FROM nodes WHERE hash=?', (s.digest(token),)).fetchone()
+                if previous and previous[0] is not None and self.ts <= previous[0]:
+                    self.ts = previous[0] + 1
+                sampled = self.ts
+            return s.report(db, token, dict(instances=list(instances),
+                            version='test', arch='test', sampled=sampled), response=response)
 
     def enqueue(self, **changes):
         with s.connect(None, True) as db:
@@ -238,6 +247,34 @@ class PostgreSQL(unittest.TestCase):
     def maintain(self):
         with s.connect(None, True) as db:
             s.maintain(db)
+
+    def test_concurrent_duplicate_report_and_complete_hourly_rollup(self):
+        self.seed_control()
+        task = self.enqueue()
+        self.ts += 1
+        sampled = self.ts
+        row = dict(self.instance, tcp=4, rx_bytes=10, tx_bytes=20)
+        barrier = Barrier(2)
+
+        def worker():
+            barrier.wait(timeout=10)
+            return self.report(row, sampled=sampled)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: worker(), range(2)))
+        self.assertEqual(sum(r.get('command', {}).get('id') == task['id'] for r in results), 1)
+        self.assertIn({'interval': 15}, results)
+        self.ts += 1
+        self.assertEqual(self.report(dict(row, tcp=999), sampled=sampled), {'interval': 15})
+        self.assertEqual(self.report(dict(row, tcp=999), sampled=self.ts+600), {'interval': 15})
+        self.ack(task['id'], ok=False)
+        self.report(dict(row, rx_bytes=100, tx_bytes=None),
+                    dict(row, name='other', uuid=str(uuid4()), rx_bytes=None, tx_bytes=200),
+                    dict(row, name='stopped', uuid=str(uuid4()), status='Stopped', tcp=999))
+        with s.connect(None) as db:
+            rollup = db.execute('SELECT peak,rx,tx FROM hourly').fetchone()
+            self.assertEqual((rollup['peak'], rollup['rx'], rollup['tx']), (8, 10, 20))
+            self.assertEqual(db.execute('SELECT count(*) FROM samples').fetchone()[0], 4)
 
     def test_abuse_policy_and_snapshot_ack(self):
         self.seed_control()

@@ -9,7 +9,9 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+import agent
 from audit import abuse, control, storage, store as s
+from test_agent_abuse import mapped_peer_fixture
 
 
 class AutomaticAbuse(unittest.TestCase):
@@ -120,6 +122,92 @@ class AutomaticAbuse(unittest.TestCase):
         self.save(self.policy('src'))
         for _ in range(30): self.assertNotIn('command',self.push(src_count=101))
         self.assertEqual(self.push(src_count=101)['command']['action'],'auto_ban')
+
+    def test_normalized_address_counts_do_not_trigger_ip_rules(self):
+        p = self.policy('src')
+        p['rules']['dst']['enabled'] = True
+        for key in ('src', 'dst'):
+            p['rules'][key].update(threshold=1, observations=1)
+        self.save(p)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mapped_peer_fixture(root)
+            for details in (False, True, False):
+                profile = agent.tcp_profile(33, root, details)
+                self.assertEqual(self.push(**profile), {'interval': 15})
+        self.assertEqual(self.cases(), [])
+        self.assertEqual(self.obs(), 3)
+
+    def report_delayed_measurement(self, sampler, end, span, lag, rx):
+        # The real collect/run path supplies sampled; only Incus and the
+        # synthetic measured values are replaced. Process/HTTP lag changes
+        # controller receive time without changing the true collection epoch.
+        self.clock = end
+        delivered = []
+
+        def measure(entries, member, now):
+            self.assertEqual(now, end)
+            self.clock += lag
+            return [dict(self.row, rx_bytes=rx, tx_bytes=0, sample_span=span)]
+
+        def post(url, path, token, payload):
+            self.assertEqual(path, '/api/v1/report')
+            with s.connect(self.path, True) as db:
+                result = s.report(db, token, payload, response=True)
+            delivered.append(result)
+            return result
+
+        host = agent.HostSampler()
+        with patch('agent.time.time', side_effect=lambda: self.clock), \
+                patch('agent.time.monotonic', side_effect=lambda: self.clock), \
+                patch('agent.incus_get', side_effect=[{'environment': {}}, []]), \
+                patch.object(sampler, 'measure', side_effect=measure), patch.object(host, 'collect', return_value={}), \
+                patch('agent.post', side_effect=post), patch('agent.cached_control_result', return_value=None), \
+                patch('builtins.print'):
+            agent.run(sampler, host, dict(url='https://controller.invalid', token=self.token), once=True)
+        self.assertEqual(len(delivered), 1)
+        return delivered[0]
+
+    def test_variable_collection_latency_does_not_include_straddling_delta(self):
+        p = self.policy('traffic')
+        p['rules']['traffic'].update(window_minutes=1, threshold_gb=1)
+        self.save(p)
+        start = self.clock
+        sampler = agent.Sampler('/fake/socket')
+        self.assertEqual(self.report_delayed_measurement(sampler, start+50, 30, 10, 600_000_000), {'interval': 15})
+        self.assertEqual(self.report_delayed_measurement(sampler, start+75, 25, 0, 0), {'interval': 15})
+        self.assertEqual(self.report_delayed_measurement(sampler, start+90, 15, 0, 600_000_000), {'interval': 15})
+        self.assertEqual(self.cases(), [])
+        with s.connect(self.path) as db:
+            self.assertEqual([tuple(r) for r in db.execute('SELECT sampled,span,rx FROM abuse_observations ORDER BY sampled')],
+                             [(start+50, 30, 600_000_000), (start+75, 25, 0), (start+90, 15, 600_000_000)])
+
+    def test_variable_collection_latency_keeps_nonoverlapping_deltas(self):
+        p = self.policy('traffic')
+        p['rules']['traffic'].update(window_minutes=1, threshold_gb=1)
+        self.save(p)
+        start = self.clock
+        sampler = agent.Sampler('/fake/socket')
+        self.assertEqual(self.report_delayed_measurement(sampler, start+15, 15, 4, 600_000_000), {'interval': 15})
+        cmd = self.report_delayed_measurement(sampler, start+30, 15, 0, 600_000_000)['command']
+        self.assertEqual(cmd['action'], 'auto_ban')
+        reason = json.loads(self.cases()[0]['context'])['reasons'][0]
+        self.assertEqual((reason['rx_bytes'], reason['first'], reason['last']), (1_200_000_000, start+15, start+30))
+
+    def test_stale_report_never_retries_autoban_or_cancels_pending_identity(self):
+        p = self.policy('tcp')
+        p['rules']['tcp']['observations'] = 1
+        self.save(p)
+        self.push(tcp=900)
+        cmd = self.push(tcp=900)['command']
+        sampled = self.clock
+        stale = dict(self.row, uuid=str(uuid4()), status='Stopped', auto_ban_capable=False)
+        for stamp in (sampled, sampled-1, sampled+600):
+            self.assertEqual(self.push(sampled=stamp, row=stale), {'interval': 15})
+            self.assertEqual(self.cases()[0]['status'], 'sent')
+            self.assertEqual(self.cases()[0]['dispatch_allowed'], 1)
+        self.assertEqual(self.push(tcp=900)['command']['id'], cmd['id'])
+        self.assertEqual(len(self.cases()), 1)
 
     def test_traffic_difference_and_window_boundary(self):
         self.save(self.policy('traffic'))

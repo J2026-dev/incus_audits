@@ -30,7 +30,9 @@ PROXY = {'xray', 'v2ray', 'sing-box', 'clash', 'mihomo', 'ss-server', 'ss-local'
          'tinyproxy', 'squid', '3proxy', 'danted', 'privoxy', 'trojan', 'gost', 'hysteria', 'brook'}
 TUNNEL = {'frpc', 'frps', 'cloudflared', 'chisel', 'ngrok', 'tailscaled', 'wireguard-go', 'rathole', 'socat', 'openvpn', 'wg', 'sshd'}
 SCANNER = {'nmap', 'masscan', 'zmap', 'rustscan'}
-NET_FIELDS = ('tcp_in', 'tcp_out', 'tcp_syn', 'udp', 'peers', 'public_peers', 'remote_ports')
+# Directional fanout counts are additive V1 evidence; never infer them from mixed peers/ports.
+NET_FIELDS = ('tcp_in', 'tcp_out', 'tcp_syn', 'udp', 'peers', 'public_peers', 'remote_ports',
+              'tcp_syn_peers', 'tcp_syn_remote_ports', 'tcp_out_peers', 'tcp_out_remote_ports')
 
 
 class InspectionError(Exception):
@@ -175,8 +177,19 @@ def safe_name(raw):
     return raw
 
 
+def safe_comm(raw):
+    # Linux comm is at most 15 bytes. Only this numeric kernel-worker grammar
+    # may retain a slash; arbitrary paths and executable labels stay redacted.
+    if len(raw) <= 15 and re.fullmatch(rb'kworker/u?[0-9]{1,5}:[0-9]{1,5}H?', raw):
+        return raw.decode('ascii')
+    return safe_name(raw) or '[redacted]'
+
+
 def name_mismatch(comm, exe):
     if not exe or comm == '[redacted]' or comm == exe[:15] or comm == exe:
+        return False
+    # systemd-udevd may run from the shared udevadm executable (exact alias).
+    if (comm, exe) == ('systemd-udevd', 'udevadm'):
         return False
     # Versioned binaries and interpreter/script names are commonly legitimate.
     def base(value):
@@ -235,7 +248,7 @@ def ssh_flags(args):
 
 
 def metadata(proc, raw_comm, budget):
-    comm = safe_name(raw_comm) or '[redacted]'
+    comm = safe_comm(raw_comm)
     exe, flags = None, set()
     try:
         target = proc.link('exe')
@@ -346,23 +359,36 @@ def network(row, ids, sockets, listeners, budget):
         return
     row.update({key: 0 for key in NET_FIELDS})
     peers, ports, binds = set(), set(), set()
+    syn_peers, syn_ports, out_peers, out_ports = set(), set(), set(), set()
     for inode in ids & sockets.keys():
         proto, local, remote, state, listening = sockets[inode]
+        direction = None
         if listening and local[1]:
             binds.add((proto, local[1], scope(local[0])))
         if proto == 'udp':
             row['udp'] += 1
         elif state == b'02':  # SYN_SENT only, not SYN_RECV.
-            row['tcp_syn'] += 1
+            direction = 'tcp_syn'
+            row[direction] += 1
         elif state == b'01':
             wildcard = ipaddress.ip_address('0.0.0.0' if local[0].version == 4 else '::')
-            key = 'tcp_in' if local in listeners or (wildcard, local[1]) in listeners else 'tcp_out'
-            row[key] += 1
+            direction = 'tcp_in' if local in listeners or (wildcard, local[1]) in listeners else 'tcp_out'
+            row[direction] += 1
         if remote[1] and not remote[0].is_unspecified and (proto == 'udp' or state in (b'01', b'02')):
             peers.add(remote[0])
             ports.add(remote[1])
+            # Count only the same TCP socket subset as the corresponding counter.
+            # Inbound clients' ephemeral ports and UDP peers are not destinations.
+            if direction == 'tcp_syn':
+                syn_peers.add(remote[0])
+                syn_ports.add(remote[1])
+            elif direction == 'tcp_out':
+                out_peers.add(remote[0])
+                out_ports.add(remote[1])
     row.update(peers=len(peers), public_peers=sum(scope(ip) == 'public' for ip in peers),
                remote_ports=len(ports), remote_ports_sample=sorted(ports)[:MAX_PORTS],
+               tcp_syn_peers=len(syn_peers), tcp_syn_remote_ports=len(syn_ports),
+               tcp_out_peers=len(out_peers), tcp_out_remote_ports=len(out_ports),
                listen=[dict(proto=p, port=n, scope=s) for p, n, s in sorted(binds)[:MAX_LISTEN]])
     if len(binds) > MAX_LISTEN:
         budget.truncated = True

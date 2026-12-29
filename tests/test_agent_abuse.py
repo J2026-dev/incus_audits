@@ -2,6 +2,8 @@
 from copy import deepcopy
 from pathlib import Path
 import json
+import ipaddress
+import sys
 import tempfile
 import time
 import unittest
@@ -247,7 +249,85 @@ class AutomaticBan(unittest.TestCase):
         self.assertEqual(api.auto()['error'], 'ineligible')
         self.assertEqual(api.events, [])
 
+def mapped_peer_fixture(root):
+    net = root / '33' / 'net'
+    net.mkdir(parents=True)
+
+    def proc_ip(ip):
+        packed = ipaddress.ip_address(ip).packed
+        return ''.join(f'{int.from_bytes(packed[i:i+4], sys.byteorder):08X}' for i in range(0, len(packed), 4))
+
+    def table(local, remote, base):
+        return ('header\n' + f'0: {local}:0050 {remote}:0000 0A x\n' + ''.join(
+            f'{i}: {local}:{port} {remote}:1234 01 0:0 0:0 0 1000 0 {base+i}\n'
+            for i, port in enumerate(('0050', 'ABCD'), 1)))
+
+    (net / 'tcp').write_text(table(proc_ip('127.0.0.1'), proc_ip('192.0.2.1'), 10))
+    (net / 'tcp6').write_text(table(proc_ip('::1'), proc_ip('::ffff:192.0.2.1'), 20))
+
+
 class TcpSampling(unittest.TestCase):
+    def test_mapped_peer_counts_normalized_with_or_without_details(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mapped_peer_fixture(root)
+            for details in (False, True):
+                identities = []
+                p = agent.tcp_profile(33, root, details, identities)
+                self.assertEqual((p['tcp'], p['src_count'], p['dst_count']), (4, 1, 1))
+                self.assertEqual(len(identities[0][0]), 4)  # socket identities stay distinct
+                if details:
+                    self.assertEqual(p['src'], {'192.0.2.1': 2})
+                    self.assertEqual(p['dst'], {'192.0.2.1': 2})
+                else:
+                    self.assertNotIn('src', p)
+                    self.assertNotIn('dst', p)
+            # Top-16 is applied to distinct canonical addresses, not raw
+            # families. Add 16 other destinations (17 distinct in total).
+            path = root / '33' / 'net' / 'tcp'
+            with path.open('a') as stream:
+                for i in range(1, 17):
+                    packed = ipaddress.ip_address(f'198.51.100.{i}').packed
+                    raw = f'{int.from_bytes(packed, sys.byteorder):08X}'
+                    stream.write(f'{i+10}: 0100007F:ABCD {raw}:1234 01 0:0 0:0 0 1000 0 {100+i}\n')
+            p = agent.tcp_profile(33, root, True)
+            self.assertEqual((p['dst_count'], len(p['dst']), p['dst']['192.0.2.1']), (17, 16, 2))
+
+    def test_report_timestamp_uses_capture_epoch_and_fake_fallback_is_fresh(self):
+        sampler, host = agent.Sampler('/fake/socket'), agent.HostSampler()
+        clock = [1000]
+        config = dict(url='https://controller.invalid', token='demo')
+
+        def get(path, sock):
+            if path == '/1.0':
+                return {'environment': {}}
+            clock[0] += 5  # Incus collection completes later than loop start
+            return []
+
+        def measure(entries, member, at):
+            self.assertEqual(at, 1005)
+            clock[0] += 17  # costly measurement processing
+            return []
+
+        def host_collect():
+            clock[0] += 3
+            return {}
+
+        with patch('agent.time.time', side_effect=lambda: clock[0]), \
+                patch('agent.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('agent.incus_get', side_effect=get), patch.object(sampler, 'measure', side_effect=measure), \
+                patch.object(host, 'collect', side_effect=host_collect), \
+                patch('agent.post', return_value={'interval': 15}) as post, patch('builtins.print'):
+            agent.run(sampler, host, config, once=True)
+            self.assertEqual(post.call_args.args[3]['sampled'], 1005)
+            self.assertEqual(clock[0], 1025)
+            # Existing list-only collector fakes must not reuse the old epoch.
+            with patch.object(sampler, 'collect', return_value=[]):
+                agent.run(sampler, host, config, once=True)
+                self.assertEqual(post.call_args.args[3]['sampled'], 1025)
+                agent.run(sampler, host, config, once=True)
+                self.assertEqual(post.call_args.args[3]['sampled'], 1028)
+
     def test_new_identity_span_incarnation_gaps_and_limits(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

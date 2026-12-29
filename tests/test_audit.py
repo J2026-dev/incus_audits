@@ -5,6 +5,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 import agent
 from audit import store as s
@@ -112,15 +113,23 @@ class Store(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name)/'audit.db'
+        self.ts = 1800000000  # UTC hour/minute boundary; advance each real sample
+        for module in ('audit.store', 'audit.storage'):
+            clock = patch(module + '.now', side_effect=lambda: self.ts)
+            clock.start()
+            self.addCleanup(clock.stop)
         s.init(self.path)
         with s.connect(self.path, True) as db:
             self.code = s.issue(db, 'private-host')
             self.token = s.enroll(db, self.code)
 
-    def push(self, **extra):
-        row = dict(name='private-ct', project='p', status='Running', ips=['10.9.8.7'], cpu=1, rx_bytes=20, **extra)
+    def push(self, *, advance=1, sampled=None, host=None, response=False, **extra):
+        self.ts += advance
+        row = dict(name='private-ct', project='p', status='Running', ips=['10.9.8.7'], cpu=1, rx_bytes=20)
+        row.update(extra)
         with s.connect(self.path, True) as db:
-            return s.report(db, self.token, dict(instances=[row], sampled=s.now(), version='test', arch='arm64'))
+            return s.report(db, self.token, dict(instances=[row], sampled=self.ts if sampled is None else sampled,
+                            version='test', arch='arm64', host=host or {}), response=response)
 
     def test_pairing_once_expired_and_revocation(self):
         with s.connect(self.path, True) as db:
@@ -137,9 +146,9 @@ class Store(unittest.TestCase):
             self.push()
 
     def test_incident_and_retention(self):
-        self.push(tcp=2100)
-        self.push(tcp=2200)
-        self.push(tcp=None)
+        self.push(tcp=2100, tx_bytes=0)
+        self.push(tcp=2200, tx_bytes=0)
+        self.push(tcp=None, tx_bytes=0)
         with s.connect(self.path, True) as db:
             out = s.dashboard(db)
             self.assertEqual(out['active'],1)
@@ -266,10 +275,9 @@ class Store(unittest.TestCase):
     def test_network_history_and_alerts(self):
         with s.connect(self.path, True) as db:
             s.configure(db, {'alert_memory_pct': 2})
-        with patch('audit.store.now', return_value=s.now() // 60 * 60):
-            self.push(tcp=5, processes=700, memory=95, memory_total=100, src={'192.0.2.1': 2}, src_count=3)
-            self.push(tcp=3, processes=20, memory=10, memory_total=100, src={'192.0.2.1': 2}, src_count=1,
-                      tx_bytes=42, rx_rate=5, tx_rate=7)
+        self.push(tcp=5, processes=700, memory=95, memory_total=100, src={'192.0.2.1': 2}, src_count=3)
+        self.push(tcp=3, processes=20, memory=10, memory_total=100, src={'192.0.2.1': 2}, src_count=1,
+                  tx_bytes=42, rx_rate=5, tx_rate=7)
         with s.connect(self.path) as db:
             h = s.network(db, dict(id=1, target='p/private-ct', hours=1))
             b = h['rows'][0]
@@ -278,13 +286,82 @@ class Store(unittest.TestCase):
             self.assertEqual(h['current']['src'], {'192.0.2.1': 2})
             self.assertEqual(h['counts']['src'], 1)
             self.assertEqual(h['limited_by_side'], {'src': True, 'dst': False})
-            self.assertEqual(h['peer_stats']['src']['192.0.2.1'], dict(observations=2, first=b['ts'], last=b['ts']))
+            self.assertEqual(h['peer_stats']['src']['192.0.2.1'], dict(observations=2, first=b['ts']+1, last=b['ts']+2))
             self.assertEqual({e['kind'] for e in s.dashboard(db)['events'] if e['ended']}, {'memory_pct','processes'})
             with self.assertRaises(ValueError):
                 s.network(db, dict(id=1, target='p/private-ct', hours=123))
+        self.ts += 1
         with s.connect(self.path, True) as db:
             s.report(db,self.token,dict(instances=[],sampled=s.now(),version='test',arch='test'))
             self.assertTrue(s.network(db, dict(id=1, target='p/private-ct', hours=24))['rows'])
+
+    def test_duplicate_and_stale_reports_are_noops(self):
+        uid = str(uuid4())
+        row = dict(uuid=uid, ban=False, ban_capable=True, inspect_capable=True,
+                   tcp=2000, rx_bytes=10, tx_bytes=20)
+        self.push(host={'cpu': 10}, **row)
+        first = self.ts
+        with s.connect(self.path, True) as db:
+            manual = s.control.enqueue(db, dict(id=1, target='p/private-ct', uuid=uid,
+                                               action='ban', confirm='p/private-ct'))
+            job = s.inspection.enqueue(db, dict(id=1, target='p/private-ct', uuid=uid))
+            before = {table: s.records(db, 'SELECT * FROM ' + table) for table in
+                      ('nodes', 'host_snapshot', 'samples', 'hourly', 'events', 'outbox',
+                       'commands', 'inspection_jobs', 'abuse_observations')}
+        # Duplicate, older, future-dated, and a newer-but-too-old sample.
+        for advance, sampled in ((1, first), (1, first-1), (1, first+600), (60, first+1)):
+            with self.subTest(sampled=sampled):
+                stale_row = dict(row, tcp=1, status='Stopped', uuid=str(uuid4()), rx_bytes=999)
+                self.assertEqual(self.push(advance=advance, sampled=sampled, host={'cpu': 99},
+                                           response=True, **stale_row), {'interval': 15})
+                with s.connect(self.path) as db:
+                    for table, expected in before.items():
+                        self.assertEqual(s.records(db, 'SELECT * FROM ' + table), expected, table)
+        # The old future report did not poison the watermark. Only fresh data
+        # may deliver the pending manual command; its inspection stays queued.
+        self.assertEqual(self.push(response=True, host={'cpu': 30}, **row)['command']['id'], manual['id'])
+        current = self.ts
+        self.assertEqual(self.push(sampled=current, response=True, **row), {'interval': 15})
+        with s.connect(self.path) as db:
+            self.assertEqual(tuple(db.execute('SELECT count(*),sum(hits) FROM events').fetchone()), (1, 2))
+            self.assertEqual(tuple(db.execute('SELECT rx,tx FROM hourly').fetchone()), (20, 40))
+            self.assertEqual(db.execute('SELECT count(*) FROM samples').fetchone()[0], 2)
+            self.assertIsNone(db.execute('SELECT delivered FROM inspection_jobs WHERE id=?', (job['id'],)).fetchone()[0])
+
+    def test_report_freshness_inclusive_bounds_and_legacy_scalar(self):
+        # An old agent needs neither capabilities nor sample_span. Bounds are
+        # inclusive, but a far-future report must not poison the node watermark.
+        start = self.ts
+        self.assertEqual(self.push(advance=0, sampled=start-31), 15)
+        with s.connect(self.path) as db:
+            self.assertIsNone(db.execute('SELECT sampled FROM nodes').fetchone()[0])
+        self.assertEqual(self.push(advance=0, sampled=start-30), 15)
+        self.assertEqual(self.push(advance=0, sampled=start+31), 15)
+        self.assertEqual(self.push(advance=0, sampled=start+30), 15)
+        with s.connect(self.path) as db:
+            self.assertEqual(db.execute('SELECT sampled FROM nodes').fetchone()[0], start+30)
+            self.assertEqual(db.execute('SELECT count(*) FROM samples').fetchone()[0], 2)
+
+    def test_hourly_complete_pairs_running_only_and_zero(self):
+        self.push(rx_bytes=100, tx_bytes=None, tcp=3)
+        self.push(rx_bytes=None, tx_bytes=200, tcp=5)
+        self.push(status='Stopped', rx_bytes=900, tx_bytes=800, tcp=999)
+        with s.connect(self.path) as db:
+            self.assertEqual(tuple(db.execute('SELECT peak,rx,tx FROM hourly').fetchone()), (5, None, None))
+            b = s.network(db, dict(id=1, target='p/private-ct', hours=1))['rows'][0]
+            self.assertEqual((b['samples'], b['deltas']), (2, 0))
+            self.assertNotIn('traffic', b)
+        self.push(rx_bytes=0, tx_bytes=0, tcp=0)
+        with s.connect(self.path) as db:
+            self.assertEqual(tuple(db.execute('SELECT peak,rx,tx FROM hourly').fetchone()), (5, 0, 0))
+        # Also avoid combining the missing directions from different containers
+        # in the same report; only the third running row has a valid pair.
+        self.ts += 1
+        rows = [dict(project='p', name=name, status='Running', rx_bytes=rx, tx_bytes=tx, tcp=tcp)
+                for name, rx, tx, tcp in (('rx', 100, None, 2), ('tx', None, 200, 3), ('both', 7, 8, 4))]
+        with s.connect(self.path, True) as db:
+            s.report(db, self.token, dict(instances=rows, sampled=self.ts, version='old', arch='test'))
+            self.assertEqual(tuple(db.execute('SELECT peak,rx,tx FROM hourly').fetchone()), (9, 7, 8))
 
     def test_offline_and_recovery(self):
         self.push()

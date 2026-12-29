@@ -319,18 +319,27 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
     rows = [clean(r) for r in data['instances']]
     ident = node['id']
     sampled = number(data['sampled'])
+    version, arch = text(data['version'], 32), text(data['arch'], 32)
+    host = clean_host(data.get('host', {}))
+    targets = {r['project'] + '/' + r['name'] for r in rows}
+    require(len(targets) == len(rows))
+    # The serialized write transaction makes the node's last accepted sample
+    # a report-wide watermark, including for legacy agents without abuse fields.
+    # Agent and controller wall clocks must be synchronized (e.g. NTP); the
+    # same bounded skew allowed for abuse also applies to ordinary reports.
+    # An authenticated but stale/duplicate report is a no-op: do not refresh
+    # liveness, change evidence, or deliver/reconcile any queued command/job.
+    if not abuse.fresh(node, sampled, ts):
+        return {'interval': node['interval']} if response else node['interval']
     db.execute('UPDATE nodes SET snapshot=?,version=?,arch=?,seen=?,sampled=? WHERE id=?',
-               (json.dumps(rows, separators=(',', ':')), text(data['version'], 32), text(data['arch'], 32),
-                ts, sampled, ident))
+               (json.dumps(rows, separators=(',', ':')), version, arch, ts, sampled, ident))
     db.execute('INSERT INTO host_snapshot(node,sampled,metrics) VALUES(?,?,?) '
                'ON CONFLICT(node) DO UPDATE SET sampled=excluded.sampled,metrics=excluded.metrics',
-               (ident, data['sampled'], json.dumps(clean_host(data.get('host', {})))))
-    cfg, targets = settings(db), set()
+               (ident, sampled, json.dumps(host)))
+    cfg = settings(db)
     transition(db, node, '', 'offline', '节点重新上线', None, ts, cfg)
     for r in rows:
         target = r['project'] + '/' + r['name']
-        require(target not in targets)
-        targets.add(target)
         if r['status'] != 'Running':
             continue
         metrics = {k: r[k] for k in (*METRICS, 'src', 'dst') if r.get(k) is not None}
@@ -355,14 +364,17 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
         if e['target'] not in targets or e['target'] in inactive:
             transition(db, node, e['target'], e['kind'], '实例停止或移出节点', None, ts, cfg)
 
-    def total(field):
-        values = [r[field] for r in rows if r[field] is not None]
-        return sum(values) if values else None
-
+    running = [r for r in rows if r['status'] == 'Running']
+    tcp = [r['tcp'] for r in running if r['tcp'] is not None]
+    # Use the same complete-pair eligibility as instance history. Do not
+    # manufacture a total by combining unrelated one-sided measurements.
+    traffic = [r for r in running if r['rx_bytes'] is not None and r['tx_bytes'] is not None]
     db.execute('''INSERT INTO hourly VALUES(?,?,?,?,?) ON CONFLICT(hour,node) DO UPDATE SET
       peak=CASE WHEN hourly.peak > excluded.peak THEN hourly.peak ELSE coalesce(excluded.peak,hourly.peak) END,
       rx=coalesce(hourly.rx+excluded.rx,hourly.rx,excluded.rx), tx=coalesce(hourly.tx+excluded.tx,hourly.tx,excluded.tx)''',
-               (ts - ts % 3600, ident, total('tcp'), total('rx_bytes'), total('tx_bytes')))
+               (ts - ts % 3600, ident, sum(tcp) if tcp else None,
+                sum(r['rx_bytes'] for r in traffic) if traffic else None,
+                sum(r['tx_bytes'] for r in traffic) if traffic else None))
     auto_fresh = deliver_abuse and abuse.on_report(db, node, rows, sampled, ts, deliver=response)
     command = control.dispatch(db, ident, rows, deliver=response, auto_fresh=auto_fresh, allow_auto=deliver_abuse)
     job = inspection.dispatch(db, ident, rows, deliver=response and deliver_inspection and command is None)

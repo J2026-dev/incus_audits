@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import agent
 import agent_inspection as ins
+from audit import inspection, process_analysis
 
 UUID = 'c2e73047-550c-4a71-aabe-fc62bfeb23b2'
 TASK = 'inspect-1'
@@ -138,6 +139,8 @@ class ProcInspection(unittest.TestCase):
         self.assertEqual(row, dict(pid=7, ppid=1, comm='systemd', exe='xray', flags=['name_mismatch', 'proxy_tool'],
                                    tcp_in=1, tcp_out=1, tcp_syn=1, udp=1, peers=2, public_peers=2,
                                    remote_ports=3, remote_ports_sample=[80, 443, 54321],
+                                   tcp_syn_peers=1, tcp_syn_remote_ports=1,
+                                   tcp_out_peers=1, tcp_out_remote_ports=1,
                                    listen=[dict(proto='tcp', port=443, scope='wildcard'),
                                            dict(proto='udp', port=53, scope='loopback')]))
         self.assertEqual(evidence['processes'][0]['ppid'], 0)
@@ -149,6 +152,77 @@ class ProcInspection(unittest.TestCase):
         text = json.dumps(evidence)
         for secret in ('PASSWORD', 'secret', '/host', '192.0.2.4', '1.1.1.1', '8.8.8.8', '10.0.0.5', 'socket:['):
             self.assertNotIn(secret, text)
+
+    def test_directional_fanout_ignores_inbound_udp_and_unrelated_states(self):
+        f = Fixture()
+        f.data[201].update(comm=b'python3', exe='/fixture/python3', fds=[])
+        f.tables = {proto: [] for proto in f.tables}
+
+        def add(proto, local, remote, state):
+            inode = 100 + sum(map(len, f.tables.values()))
+            f.tables[proto].append(socket_line(local, remote, state, inode))
+            f.data[201]['fds'].append(f'socket:[{inode}]')
+
+        # All addresses/states are fabricated procfs rows; no sockets are opened.
+        add('tcp', ('0.0.0.0', 8000), ('0.0.0.0', 0), b'0A')
+        add('tcp6', ('::', 8001), ('::', 0), b'0A')
+        for n in range(20):
+            add('tcp', ('10.0.0.2', 40000+n), ('10.0.0.3', 9000), b'02')
+        f.data[201]['fds'].append(f.data[201]['fds'][-1])  # Same inode, not a new socket.
+        for n in range(25):
+            add('tcp', ('10.0.0.2', 41000+n), ('10.0.0.3', 9000), b'01')
+        for n in range(15):
+            add('tcp', ('10.0.0.2', 8000), (f'10.0.1.{n+1}', 50000+n), b'01')
+            add('udp', ('10.0.0.2', 53000+n), (f'10.0.2.{n+1}', 51000+n), b'01')
+        add('tcp6', ('fd00::2', 8001), ('fd00::3', 50015), b'01')
+        add('tcp6', ('fd00::2', 42000), ('fd00::4', 9000), b'01')
+        add('tcp', ('10.0.0.2', 8000), ('10.0.9.1', 55555), b'03')  # SYN_RECV
+        add('tcp', ('10.0.0.2', 8000), ('10.0.9.2', 55556), b'06')  # TIME_WAIT
+        evidence = f.collect()
+        self.assertEqual(evidence['network_coverage'], 'complete')
+        self.assertEqual(json.loads(inspection.encode_evidence(evidence)), evidence)
+        row = evidence['processes'][1]
+        self.assertEqual((row['tcp_syn'], row['tcp_in'], row['tcp_out'], row['udp']), (20, 16, 26, 15))
+        self.assertGreaterEqual(row['peers'], 25)
+        self.assertGreaterEqual(row['remote_ports'], 20)
+        self.assertEqual((row['tcp_syn_peers'], row['tcp_syn_remote_ports']), (1, 1))
+        self.assertEqual((row['tcp_out_peers'], row['tcp_out_remote_ports']), (2, 1))
+        self.assertEqual(row['public_peers'], 0)
+        self.assertFalse(any(s['code'].startswith('scan_') for s in process_analysis.derived_evidence(evidence)['signals']))
+        encoded = json.dumps(evidence)
+        for address in ('10.0.0.3', '10.0.1.1', 'fd00::4'):
+            self.assertNotIn(address, encoded)
+
+        # Add genuinely different synthetic destinations/ports to each subset.
+        for n in range(14):
+            add('tcp6', ('fd00::2', 43000+n), (f'fd00::{10+n}', 9100+n), b'02')
+        add('tcp', ('10.0.0.2', 44000), ('10.0.0.3', 9001), b'01')
+        evidence = f.collect()
+        row = evidence['processes'][1]
+        self.assertEqual((row['tcp_syn_peers'], row['tcp_syn_remote_ports']), (15, 15))
+        self.assertEqual((row['tcp_out_peers'], row['tcp_out_remote_ports']), (2, 2))
+        self.assertEqual(json.loads(inspection.encode_evidence(evidence)), evidence)
+        signals = [s for s in process_analysis.derived_evidence(evidence)['signals'] if s['pid'] == row['pid']]
+        self.assertEqual([(s['code'], s['severity']) for s in signals], [('scan_syn_fanout', 'high')])
+
+    def test_safe_worker_comm_and_exact_udev_alias(self):
+        f = Fixture()
+        f.data[201].update(comm=b'systemd-udevd', exe='/usr/bin/udevadm')
+        f.data[202].update(comm=b'kworker/u8:2', exe='/usr/bin/python3')
+        evidence = f.collect()
+        self.assertEqual(json.loads(inspection.encode_evidence(evidence)), evidence)
+        udev, worker = evidence['processes'][1:]
+        self.assertEqual((udev['comm'], udev['exe'], udev['flags']), ('systemd-udevd', 'udevadm', []))
+        self.assertEqual((worker['comm'], worker['exe'], worker['flags']), ('kworker/u8:2', 'python3', ['name_mismatch']))
+        self.assertEqual(ins.safe_comm(b'kworker/0:1H'), 'kworker/0:1H')
+        self.assertIsNone(ins.safe_name('kworker/u8:2'))  # No executable/path exception.
+        for raw in (b'/etc/passwd', b'kworker/../../x', b'kworker/secret', b'kworker/u8:2/x',
+                    b'kworker/u8:2.txt', b'kworker/u12345:12345', b'kworker/u8:2\n', b'kworker/10.0.0.1'):
+            with self.subTest(raw=raw):
+                self.assertEqual(ins.safe_comm(raw), '[redacted]')
+        self.assertTrue(ins.name_mismatch('systemd-udevd', 'python3'))
+        self.assertTrue(ins.name_mismatch('systemd', 'udevadm'))
+        self.assertTrue(ins.name_mismatch('systemd-udev', 'udevadm'))
 
     def test_same_net_namespace_other_container_denies_network(self):
         f = Fixture()
@@ -185,7 +259,7 @@ class ProcInspection(unittest.TestCase):
         f.data[201].update(exe=None, fd_denied=True)
         e = f.collect()
         row = e['processes'][1]
-        self.assertIsNone(row['tcp_out'])
+        self.assertTrue(all(row[key] is None for key in ins.NET_FIELDS))
         self.assertIn('exe_unreadable', row['flags'])
         self.assertIn('fd_unreadable', e['limitations'])
         self.assertEqual(e['network_coverage'], 'partial')
@@ -194,7 +268,7 @@ class ProcInspection(unittest.TestCase):
         f.data[200]['net_denied'] = True
         e = f.collect()
         self.assertIn('net_unreadable', e['limitations'])
-        self.assertIsNone(e['processes'][1]['tcp_in'])
+        self.assertTrue(all(e['processes'][1][key] is None for key in ins.NET_FIELDS))
 
     def test_limits_and_unattributed_counts(self):
         f = Fixture()

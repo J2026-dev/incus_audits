@@ -34,7 +34,7 @@
 
 - `ts`、`version`、`demo`：服务器时间、主控版本、是否演示；`services: {ai,dav,tg}` 表示本机服务是否已启用且配置齐全（AI 还要求开关为真），不证明实网可用。
 - `pending[]`：待用配对码的 `name,expires`，不含明文或摘要。
-- `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances,host`。`seen` 为接收时间，`sampled` 为采样时间，未上报可为 null。离线节点保留最后一次快照，不应加入当前实时总速率。实例可含 `uuid,ban,ban_capable,inspect_capable,auto_ban_capable,new_tcp,sample_span`（见被控协议）及最近同节点/目标/UUID 的 `control` 任务摘要。每个节点另含 `abuse_policy` 和最新 10 条 `abuse_cases`。
+- `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances,host`。`seen` 为最近有效样本的接收时间，`sampled` 为采样时间，未上报可为 null。重复、倒序或超出时钟容差的上报只返回采样间隔，不累加指标、不更新在线时间，也不下发任务；主控和被控应启用时间同步。离线节点保留最后一次快照，不应加入当前实时总速率。实例可含 `uuid,ban,ban_capable,inspect_capable,auto_ban_capable,new_tcp,sample_span`（见被控协议）及最近同节点/目标/UUID 的 `control` 任务摘要。每个节点另含 `abuse_policy` 和最新 10 条 `abuse_cases`。
 - `trend[]`：最近 168 个 UTC 小时中有数据的桶 `hour,peak,rx,tx`。缺桶不要补零。`active` 为未恢复事件总数，`unacked` 为全库未恢复且尚未确认的数量（导航红点）。
 - `events[]`：活动优先、最多 500 条，字段 `id,node,host,target,kind,severity,detail,first,last,hits,ack,ended`。`ack`、`ended` 为时间或 null。`end_reason` 为 `disabled` 表示因策略停用而结束，不代表指标恢复。
 - `reports[]`：最近 30 条 `id,ts,node,host,target,level,body,has_evidence`，模型响应不可信，前端仅安全转义和有限 Markdown 渲染；大证据对象由独立接口按需读取。`logs[]` 为最近 30 条 `{ts,action}`。
@@ -58,7 +58,7 @@
 Agent 只执行只读、范围验证的取证；`POST /inspection/result` 要求同一节点 Bearer 令牌，体为 `{id,ok:true,evidence}` 或 `{id,ok:false,error}`。不接受未知字段、原始参数、任意路径或对端 IP；错误只能是固定码。结果有大小和数量限制。`evidence` V1：
 
 - `sampled,duration_ms,process_count,scanned,truncated,limitations,unattributed,network_coverage`，缺失/受限不等于零。
-- `processes[]`：`pid,ppid,comm,exe,flags,tcp_in,tcp_out,tcp_syn,udp,peers,public_peers,remote_ports,remote_ports_sample,listen`；进程名称和执行对象仅为脱敏 basename/标签，禁止上传路径、原始 argv、环境、流量内容。未知数值为 null。监听记录 `{proto,port,scope}`（绑定范围 loopback/wildcard/private/public/link/other）。
+- `processes[]`：`pid,ppid,comm,exe,flags,tcp_in,tcp_out,tcp_syn,udp,peers,public_peers,remote_ports,remote_ports_sample,listen`；进程名称和执行对象仅为脱敏 basename/标签，禁止上传路径、原始 argv、环境、流量内容。未知数值为 null。v0.7.1 可额外提供 `tcp_syn_peers,tcp_syn_remote_ports,tcp_out_peers,tcp_out_remote_ports`（分别是 SYN_SENT 或估计出向的已建立 TCP 套接字的独立目的 IP/端口数量）；旧 Agent 缺少方向统计时，不用混合对端数替代。安全匹配的短数字内核工作线程名称可保留斜杠，其他路径仍脱敏。监听记录 `{proto,port,scope}`（绑定范围 loopback/wildcard/private/public/link/other）。
 - `flags` 为固定的代理/隧道/扫描工具及参数模式、名称不符、可执行文件删除/内存对象/不可读取等线索，并非违规判定。
 
 完成后管理员使用 `level:"process"` 与相同节点、实例、任务 ID 调用 `/audit`。主控重新核对身份、在线状态与证据有效期，得出固定规则线索并将必要的进程和统计字段送往模型。报告保留原始脱敏证据和本地 `signals`、`signals_total`、`signals_truncated`、`ai_status`；模型失败也可保留已采集证据及失败说明。`/audit/evidence` 按报告读取，不在仪表盘全量下发。临时取证结果约 30 分钟有效；重新绑定、撤销、范围数据清理、身份变化会使任务失效。备份排除 `inspection_jobs` 数据，恢复与控制任务表一同清除；已保存报告证据随历史及归档保存。

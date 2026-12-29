@@ -16,11 +16,20 @@ PROCESS_PROMPT = (
     "不得编造快照中没有的命令参数、IP、文件内容、登录失败、流量载荷、攻击目标或历史行为。"
     "代理/隧道软件、SSH/VPN、通配绑定、公网对端、常见端口或高流量本身均不能证明公共代理、开放转发或违规；"
     "未经实际验证的外部可达性、鉴权、转发与攻击行为明确标为未证实。"
-    "大量 SYN_SENT 与多对端或多远端端口提示可能扫描，也可能来自正常监控、爬取、连接失败或服务扇出；"
+    "大量 SYN_SENT 与同一批套接字的多目的地址或端口提示可能扫描，也可能来自正常监控、爬取、连接失败或服务扇出；"
+    "tcp_syn_peers/tcp_syn_remote_ports 仅统计 SYN_SENT 的不同目的地址/端口，"
+    "tcp_out_peers/tcp_out_remote_ports 仅统计估计为出向的已建立 TCP 的不同目的地址/端口。"
+    "peers、remote_ports 和 remote_ports_sample 混合入向、出向及 UDP，不可作为扫描目的地证据。"
+    "旧快照即使网络覆盖完整也可能缺少方向计数；缺失或 null 时不得用混合计数替代或据此认定扫描。"
     "无认证日志不能认定爆破；无包速率、流向及目标等充分证据不能认定 DDoS 或攻击来源。"
     "普通 Web/CDN、备份同步、下载、压测、健康检查和合法运维都可能产生很高的流量或连接数。"
     "进程名不符、已删除或内存可执行文件只是需复核线索，需区分正常升级、运行时行为与隐藏；不得仅凭名称认定恶意。"
     "一次快照不是历史连接日志，瞬时套接字状态不是扫描速率；null 为不可读/缺失而非 0，覆盖不全时不能称全部正常。"
+    "tcp 为已建立 TCP 套接字数，tcp_in/tcp_out 为按方向估计的已建立 TCP 套接字数，均非去重会话数；"
+    "同容器回环连接的两端套接字可各计一次。tcp_syn 仅为 SYN_SENT 套接字数。"
+    "listen_count 为不同 TCP 监听端口数，非监听套接字或服务数；window_seconds=0 表示最近已采样指标，非零秒观测。"
+    "系统未保存逐套接字的本地/远端地址与端口配对，也未保存原始连接日志或原始流量日志；"
+    "不得建议从本系统查询这些不存在的记录。若需额外证据，注明当前未采集，需由授权管理员另行提供。"
     "CPU 为单核百分比，容量和流量为字节，rate 为字节/秒；指标与进程采集可能不是同一时刻。"
     "最后列出所需证据及不影响业务的人工核查建议；不得自动封禁、停止进程、执行命令或建议主动扫描外网。"
 )
@@ -66,17 +75,20 @@ def derived_evidence(snapshot):
         if flags & {'scanner_tool', 'scanner_args'}:
             add('scanner_indicators', 'medium', '识别扫描工具或参数特征；尚不能确认正在扫描',
                 '匹配标记：' + '、'.join(sorted(flags & {'scanner_tool', 'scanner_args'})))
-        syn, peers, ports, out = (p.get(k) for k in ('tcp_syn', 'peers', 'remote_ports', 'tcp_out'))
-        observed = facts((('tcp_syn', 'SYN_SENT'), ('peers', '独立对端'), ('remote_ports', '独立远端端口'),
-                          ('tcp_out', '出向 TCP（估计）')))
-        if p['remote_ports_sample']:
-            observed.append('远端端口样本：' + '、'.join(map(str, p['remote_ports_sample'][:12])))
-        if syn is not None and peers is not None and syn >= 20 and peers >= 15:
-            add('scan_syn_fanout', 'high', '短时大量未完成 TCP 握手及多对端；疑似扫描或连接失败风暴', *observed)
-        elif syn is not None and ports is not None and syn >= 20 and ports >= 15:
-            add('scan_syn_ports', 'high', '短时大量未完成 TCP 握手及多远端端口；疑似端口探测', *observed)
-        elif None not in (peers, ports, out) and peers >= 25 and ports >= 20 and out >= 20:
-            add('scan_peer_port_fanout', 'medium', '出向连接、多对端及多端口同时出现，需区分扫描与正常扇出', *observed)
+        # Never substitute mixed-direction peer counts (or aggregate port samples)
+        # for directional observations. Legacy V1 rows lack these fields.
+        syn, syn_peers, syn_ports = (p.get(k) for k in ('tcp_syn', 'tcp_syn_peers', 'tcp_syn_remote_ports'))
+        out, out_peers, out_ports = (p.get(k) for k in ('tcp_out', 'tcp_out_peers', 'tcp_out_remote_ports'))
+        syn_observed = facts((('tcp_syn', 'SYN_SENT'), ('tcp_syn_peers', 'SYN_SENT 独立目的地址'),
+                              ('tcp_syn_remote_ports', 'SYN_SENT 独立目的端口')))
+        if None not in (syn, syn_peers) and syn >= 20 and syn_peers >= 15:
+            add('scan_syn_fanout', 'high', '大量未完成 TCP 握手涉及多个目的地址；疑似扫描或连接失败风暴', *syn_observed)
+        elif None not in (syn, syn_ports) and syn >= 20 and syn_ports >= 15:
+            add('scan_syn_ports', 'high', '大量未完成 TCP 握手涉及多个目的端口；疑似端口探测或连接失败', *syn_observed)
+        elif None not in (out, out_peers, out_ports) and out >= 20 and out_peers >= 25 and out_ports >= 20:
+            add('scan_peer_port_fanout', 'medium', '估计出向连接涉及多个目的地址及端口，需区分扫描与正常扇出',
+                *facts((('tcp_out', '已建立出向 TCP（估计）'), ('tcp_out_peers', '出向独立目的地址'),
+                        ('tcp_out_remote_ports', '出向独立目的端口'))))
         if 'name_mismatch' in flags:
             add('name_mismatch', 'medium', '进程名称与实际可执行文件名不符；可能改名或正常运行时行为',
                 f"进程名：{p['comm']}", f"可执行文件：{p['exe'] or '不可见'}")
@@ -109,14 +121,16 @@ def model_evidence(snapshot, private_labels=()):
     Keep fields explicitly allowlisted. A local signal's human-readable strings
     aren't needed by the model if it has the underlying observations and codes.
     """
+    directional_columns = ['tcp_syn_peers', 'tcp_syn_remote_ports', 'tcp_out_peers', 'tcp_out_remote_ports']
     columns = ['pid', 'ppid', 'comm', 'exe', 'flags', 'tcp_in', 'tcp_out', 'tcp_syn', 'udp', 'peers',
-               'public_peers', 'remote_ports', 'remote_ports_sample', 'listen']
+               'public_peers', 'remote_ports', 'remote_ports_sample', 'listen', *directional_columns]
     return {
         'coverage': {k: snapshot[k] for k in ('process_count', 'scanned', 'duration_ms', 'truncated', 'limitations',
                                                'unattributed', 'network_coverage', 'signals_total', 'signals_truncated')},
         'process_columns': columns,
         'process_rows': [[model_label(p[k], private_labels) if k in ('comm', 'exe') else
-                          [[l['proto'], l['port'], l['scope']] for l in p[k]] if k == 'listen' else p[k]
+                          [[l['proto'], l['port'], l['scope']] for l in p[k]] if k == 'listen' else
+                          p.get(k) if k in directional_columns else p[k]
                           for k in columns] for p in snapshot['processes']],
         'listen_columns': ['protocol', 'port', 'bind_scope'],
         'rule_signals': [{'code': r['code'], 'pid': r['pid'], 'severity': r['severity']} for r in snapshot['signals']],

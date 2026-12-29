@@ -35,11 +35,22 @@ PROCESS_GAPS = frozenset({'proc_unreadable', 'process_limit', 'fd_limit', 'time_
 NETWORK_GAPS = PROCESS_GAPS | {'net_unreadable', 'fd_unreadable'}
 SCOPES = frozenset({'loopback', 'wildcard', 'private', 'public', 'link', 'other'})
 COUNTS = ('tcp_in', 'tcp_out', 'tcp_syn', 'udp', 'peers', 'public_peers', 'remote_ports')
+# Optional V1 extensions. Older agents/saved rows omit these counts; omission
+# means unknown even if the legacy network coverage was complete. A measured
+# directional count is bounded by both its TCP subset and the mixed aggregate.
+DIRECTIONAL_COUNTS = {
+    'tcp_syn_peers': ('tcp_syn', 'peers'),
+    'tcp_syn_remote_ports': ('tcp_syn', 'remote_ports'),
+    'tcp_out_peers': ('tcp_out', 'peers'),
+    'tcp_out_remote_ports': ('tcp_out', 'remote_ports'),
+}
 PROCESS_FIELDS = {'pid', 'ppid', 'comm', 'exe', 'flags', 'remote_ports_sample', 'listen', *COUNTS}
 EVIDENCE_FIELDS = {'version', 'sampled', 'duration_ms', 'process_count', 'scanned', 'truncated',
                    'limitations', 'processes', 'unattributed', 'network_coverage'}
-# Accept only sanitized basenames/task names, never paths, commands or addresses.
+# Accept only sanitized labels, never paths, commands or addresses. A narrow
+# numeric Linux worker name is permitted for comm only, never for exe.
 NAME = re.compile(r'[A-Za-z0-9_+.@-]{1,64}', re.ASCII)
+KWORKER_COMM = re.compile(r'kworker/u?[0-9]{1,5}:[0-9]{1,5}H?', re.ASCII)
 IPV4_CANDIDATE = re.compile(r'[0-9]{1,3}(?:\.[0-9]{1,3}){3}')
 
 
@@ -69,10 +80,11 @@ def codes(value, allowed):
     s.require(len(set(value)) == len(value))
 
 
-def name(value):
+def name(value, *, kernel_comm=False):
     s.require(isinstance(value, str) and len(value) <= MAX_NAME)
-    s.require(value == '[redacted]' or (NAME.fullmatch(value) and value not in ('.', '..')
-                                        and not IPV4_CANDIDATE.search(value)), '进程名称未脱敏')
+    safe_worker = kernel_comm and len(value) <= 15 and KWORKER_COMM.fullmatch(value)
+    s.require(value == '[redacted]' or safe_worker or (NAME.fullmatch(value) and value not in ('.', '..')
+                                                       and not IPV4_CANDIDATE.search(value)), '进程名称未脱敏')
 
 
 def encode_evidence(evidence):
@@ -93,12 +105,13 @@ def encode_evidence(evidence):
         s.require(limitations and not complete, '截断取证结果必须注明采集限制')
     seen = set()
     for process in items(evidence['processes'], MAX_PROCESSES):
-        fields(process, PROCESS_FIELDS)
+        s.require(isinstance(process, dict) and
+                  PROCESS_FIELDS <= process.keys() <= (PROCESS_FIELDS | DIRECTIONAL_COUNTS.keys()))
         pid = s.number(process['pid'], 1, 2**31 - 1)
         s.require(pid not in seen)
         seen.add(pid)
         s.number(process['ppid'], 0, 2**31 - 1)
-        name(process['comm'])
+        name(process['comm'], kernel_comm=True)
         if process['exe'] is not None:
             name(process['exe'])
         codes(process['flags'], FLAGS)
@@ -107,6 +120,15 @@ def encode_evidence(evidence):
                 s.number(process[key])
             else:
                 s.require(not complete, '完整网络覆盖不能包含未知网络计数')
+        for key, bounds in DIRECTIONAL_COUNTS.items():
+            if key not in process:
+                continue  # Preserve legacy V1 evidence without inventing zeroes.
+            value = process[key]
+            if value is None:
+                s.require(not complete, '完整网络覆盖不能包含未知网络计数')
+            else:
+                s.number(value)
+                s.require(all(process[bound] is not None and value <= process[bound] for bound in bounds))
         if process['public_peers'] is not None and process['peers'] is not None:
             s.require(process['public_peers'] <= process['peers'])
         ports = items(process['remote_ports_sample'], MAX_PORTS)

@@ -65,6 +65,44 @@ class Validation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 i.encode_evidence(dict(complete, **change))
 
+    def test_optional_directional_counts_and_bounds(self):
+        legacy = evidence()
+        self.assertEqual(json.loads(i.encode_evidence(legacy)), legacy)
+        directional = dict(tcp_syn_peers=0, tcp_syn_remote_ports=0, tcp_out_peers=2, tcp_out_remote_ports=1)
+        row = dict(legacy['processes'][0], **directional)
+        enriched = dict(legacy, processes=[row])
+        self.assertEqual(json.loads(i.encode_evidence(enriched)), enriched)
+        complete = dict(enriched, process_count=1, truncated=False, limitations=[], network_coverage='complete',
+                        processes=[dict(row, udp=0)])
+        self.assertEqual(json.loads(i.encode_evidence(complete)), complete)
+        # Individually omitted optional fields are unknown, not synthesized zeroes.
+        mixed = dict(complete, processes=[{k: v for k, v in complete['processes'][0].items() if k != 'tcp_out_peers'}])
+        self.assertEqual(json.loads(i.encode_evidence(mixed)), mixed)
+        unavailable = dict(enriched, processes=[dict(row, **{k: None for k in directional})])
+        self.assertEqual(json.loads(i.encode_evidence(unavailable)), unavailable)
+        with self.assertRaises(ValueError):
+            i.encode_evidence(dict(complete, processes=[dict(complete['processes'][0], tcp_syn_peers=None)]))
+        for change in (dict(tcp_syn_peers=1), dict(tcp_syn_remote_ports=1), dict(tcp_out_peers=3),
+                       dict(tcp_out_remote_ports=2), dict(tcp_out_peers=True), dict(tcp_out_remote_ports=-1),
+                       dict(tcp_out_peers=1.5), dict(tcp_out_peers='2'), dict(tcp_out=None),
+                       dict(peers=1), dict(tcp_out_addresses=['10.0.0.1'])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                i.encode_evidence(dict(enriched, processes=[dict(row, **change)]))
+
+    def test_kernel_worker_label_is_comm_only_and_strictly_bounded(self):
+        valid = evidence()
+        row = valid['processes'][0]
+        for comm in ('kworker/u8:2', 'kworker/0:1H', 'kworker/12:345H'):
+            with self.subTest(comm=comm):
+                item = dict(row, comm=comm, exe='python3', flags=['name_mismatch'])
+                self.assertEqual(json.loads(i.encode_evidence(dict(valid, processes=[item])))['processes'][0], item)
+                with self.assertRaises(ValueError):
+                    i.encode_evidence(dict(valid, processes=[dict(row, exe=comm)]))
+        for comm in ('/etc/passwd', 'kworker/..', 'kworker/../x', 'kworker/secret', 'kworker/u8:2/x',
+                     'kworker/u8:2.txt', 'kworker/u12345:12345', 'kworker/u8:2\n', 'kworker/10.0.0.1'):
+            with self.subTest(comm=comm), self.assertRaises(ValueError):
+                i.encode_evidence(dict(valid, processes=[dict(row, comm=comm)]))
+
     def test_encoded_size_limit(self):
         valid = evidence()
         p = dict(valid['processes'][0], listen=[dict(proto='tcp', scope='public', port=n) for n in range(1, 129)])
@@ -92,6 +130,8 @@ class Protocol(unittest.TestCase):
         self.request = dict(id=1, target='p/ct', uuid=self.uid)
 
     def report(self, *instances, token=None, response=True):
+        # Every simulated heartbeat represents a fresh sample, not a replay.
+        self.ts += 1
         with s.connect(self.path, True) as db:
             return s.report(db, token or self.token, dict(instances=list(instances), sampled=self.ts,
                             version='test', arch='test'), response=response)
@@ -197,6 +237,20 @@ class Protocol(unittest.TestCase):
         self.assertIsNone(self.jobs()[0]['evidence'])
         with self.assertRaises(ValueError):
             self.load(task['id'])
+
+    def test_directional_evidence_round_trip_and_legacy_jobs(self):
+        self.report(self.instance)
+        task = self.enqueue()
+        self.report(self.instance)
+        enriched = evidence(self.ts)
+        enriched['processes'][0].update(tcp_syn_peers=0, tcp_syn_remote_ports=0, tcp_out_peers=2, tcp_out_remote_ports=1)
+        self.assertEqual(self.result(task['id'], ok=True, evidence=enriched), {'ok': True})
+        self.assertEqual(self.load(task['id']), enriched)
+        # The upgraded controller still accepts old agents' unextended V1 rows.
+        self.ts += 15
+        legacy_id = self.complete()
+        self.assertNotEqual(legacy_id, task['id'])
+        self.assertEqual(self.load(legacy_id), evidence(self.ts))
 
     def test_capture_time_and_clock_skew(self):
         self.report(self.instance)
@@ -437,6 +491,7 @@ class API(unittest.TestCase):
                 request('inspection/status', 401, dict(id=job['id']), admin=True, audit=False)
                 self.assertEqual(request('inspection/status', 200, dict(id=job['id']), admin=True), job)
                 self.assertEqual(request('report', 200, payload, token=tokens[1]), {'interval': 15})
+                payload['sampled'] += 1  # A fresh heartbeat from the first node.
                 self.assertEqual(request('report', 200, payload, token=tokens[0])['inspection'],
                                  dict(id=job['id'], project='p', name='ct', uuid=uid, expires=job['expires']))
                 ack = dict(id=job['id'], ok=True, evidence=evidence(s.now()))

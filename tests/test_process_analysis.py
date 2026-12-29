@@ -28,7 +28,8 @@ class ProcessAnalysis(unittest.TestCase):
                     listen=[{'proto':'tcp','port':3128,'scope':'wildcard'}]),
             process(3, comm='ssh', exe='ssh', flags=['tunnel_args'], tcp_out=1),
             process(4, comm='poller', exe='poller', tcp_out=25, tcp_syn=30, peers=25, remote_ports=20,
-                    remote_ports_sample=[22,443]),
+                    remote_ports_sample=[22,443], tcp_syn_peers=15, tcp_syn_remote_ports=10,
+                    tcp_out_peers=10, tcp_out_remote_ports=5),
             process(5, comm='worker', exe='python3', flags=['name_mismatch','exe_deleted']),
             process(6, comm='ordinary', exe='ordinary', tcp_syn=0, peers=80, remote_ports=1, tcp_out=80),
         ])
@@ -42,6 +43,72 @@ class ProcessAnalysis(unittest.TestCase):
         self.assertEqual(evidence['signals'][0]['pid'], 4)
         self.assertIn('未验证', next(x['summary'] for x in evidence['signals'] if x['code']=='proxy_listener'))
         self.assertNotIn('signals',snap)
+
+    def test_scan_thresholds_use_only_matching_directional_counts(self):
+        mixed = process(tcp_syn=20, tcp_out=25, tcp_in=30, udp=10, peers=60, remote_ports=50,
+                        remote_ports_sample=[54321], tcp_syn_peers=1, tcp_syn_remote_ports=1,
+                        tcp_out_peers=1, tcp_out_remote_ports=1)
+        cases = [
+            ({}, []),  # Many mixed peers/ports, only one actual outbound destination.
+            (dict(tcp_syn=19, tcp_syn_peers=15, tcp_syn_remote_ports=15), []),
+            (dict(tcp_syn_peers=14, tcp_syn_remote_ports=14), []),
+            (dict(tcp_syn_peers=15), [('scan_syn_fanout', 'high')]),
+            (dict(tcp_syn_remote_ports=15), [('scan_syn_ports', 'high')]),
+            (dict(tcp_syn_peers=15, tcp_syn_remote_ports=None), [('scan_syn_fanout', 'high')]),
+            (dict(tcp_syn_peers=None, tcp_syn_remote_ports=15), [('scan_syn_ports', 'high')]),
+            (dict(tcp_syn=None, tcp_syn_peers=15, tcp_syn_remote_ports=15), []),
+            (dict(tcp_out_peers=24, tcp_out_remote_ports=20), []),
+            (dict(tcp_out_peers=25, tcp_out_remote_ports=19), []),
+            (dict(tcp_out_peers=25, tcp_out_remote_ports=20), [('scan_peer_port_fanout', 'medium')]),
+            (dict(tcp_out_peers=25, tcp_out_remote_ports=None), []),
+            (dict(tcp_out=None, tcp_out_peers=25, tcp_out_remote_ports=20), []),
+        ]
+        for changes, expected in cases:
+            with self.subTest(changes=changes):
+                ev = pa.derived_evidence(snapshot([mixed | changes]))
+                self.assertEqual([(r['code'], r['severity']) for r in ev['signals']], expected)
+                for signal in ev['signals']:
+                    # Aggregate remote ports can be inbound ephemeral ports; do not cite them as scan targets.
+                    joined = ' '.join(signal['observed'])
+                    self.assertNotIn('54321', joined)
+                    self.assertNotIn(' 60', joined)
+                    self.assertNotIn(' 50', joined)
+
+    def test_legacy_and_unavailable_directional_evidence_abstains(self):
+        keys = ('tcp_syn_peers', 'tcp_syn_remote_ports', 'tcp_out_peers', 'tcp_out_remote_ports')
+        legacy = process(tcp_syn=40, tcp_out=40, peers=40, remote_ports=40,
+                         flags=['scanner_tool'], comm='nmap', exe='nmap')
+        fresh = process(3, tcp_syn=30, peers=20, remote_ports=16, tcp_syn_peers=20,
+                        tcp_syn_remote_ports=16, tcp_out_peers=0, tcp_out_remote_ports=0)
+        for row in (legacy, legacy | {k: None for k in keys}):
+            with self.subTest(row=row):
+                ev = pa.derived_evidence(snapshot([row, fresh]))
+                self.assertEqual({(s['pid'], s['code']) for s in ev['signals']},
+                                 {(2, 'scanner_indicators'), (3, 'scan_syn_fanout')})
+                self.assertEqual(ev['processes'][0], row)  # No rewrite of historical evidence.
+                model = pa.model_evidence(ev)
+                old, new = [dict(zip(model['process_columns'], values)) for values in model['process_rows']]
+                self.assertEqual([old[k] for k in keys], [None] * 4)
+                self.assertEqual([new[k] for k in keys], [20, 16, 0, 0])
+        for key in (*keys, 'remote_ports_sample'):
+            self.assertIn(key, pa.PROCESS_PROMPT)
+
+    def test_prompt_explains_socket_metrics_and_unavailable_raw_records(self):
+        for expected in ('tcp 为已建立 TCP 套接字数', 'tcp_in/tcp_out 为按方向估计的已建立 TCP 套接字数',
+                         '非去重会话数', '同容器回环连接的两端套接字可各计一次',
+                         'listen_count 为不同 TCP 监听端口数', 'window_seconds=0 表示最近已采样指标，非零秒观测',
+                         '系统未保存逐套接字的本地/远端地址与端口配对', '未保存原始连接日志或原始流量日志',
+                         '不得建议从本系统查询这些不存在的记录', '需由授权管理员另行提供'):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, pa.PROCESS_PROMPT)
+
+    def test_worker_comm_retained_in_qualified_evidence(self):
+        p = process(comm='kworker/u8:2', exe='python3', flags=['name_mismatch'])
+        ev = pa.derived_evidence(snapshot([p]))
+        self.assertEqual([s['code'] for s in ev['signals']], ['name_mismatch'])
+        self.assertIn('kworker/u8:2', ' '.join(ev['signals'][0]['observed']))
+        model = pa.model_evidence(ev)
+        self.assertEqual(model['process_rows'][0][model['process_columns'].index('comm')], 'kworker/u8:2')
 
     def test_partial_is_not_zero_and_no_false_positive_from_only_ports(self):
         ev = pa.derived_evidence(snapshot([process(10, tcp_syn=None, peers=None, remote_ports=None, tcp_out=None,

@@ -19,7 +19,7 @@ from urllib.parse import urlencode, urlsplit
 
 from agent_inspection import InspectionError, collect as collect_inspection
 
-VERSION = '0.7.0'
+VERSION = '0.7.1'
 TCP_ID_LIMIT = 10000
 TCP_BASELINE_LIMIT = 100000
 RESULT_CACHE_LIMIT = 4
@@ -126,7 +126,17 @@ def tcp_profile(pid, root=Path('/proc'), record_peers=False, identities=None):
                         continue
                     counts['tcp_total'] += 1
                     if state == b'01':
-                        established.append((port, remote.split(b':')[0]))
+                        # Normalize before counting distinct peers or truncating the
+                        # optional details; mapped IPv6 and IPv4 are the same IP.
+                        raw = remote.split(b':')[0]
+                        if len(raw) not in (8, 32):
+                            return {}
+                        # /proc encodes each 32-bit word in host byte order.
+                        packed = b''.join(int(raw[i:i+8], 16).to_bytes(4, sys.byteorder)
+                                          for i in range(0, len(raw), 8))
+                        address = ipaddress.ip_address(packed)
+                        ip = str(getattr(address, 'ipv4_mapped', None) or address)
+                        established.append((port, ip))
                         if observed is not None:
                             # Socket inode distinguishes reused endpoint tuples. Invalid
                             # identities invalidate only the abuse metric, not TCP count.
@@ -144,7 +154,7 @@ def tcp_profile(pid, root=Path('/proc'), record_peers=False, identities=None):
         except FileNotFoundError:
             if not suffix or not folder.exists():
                 return {}
-        except (OSError, ValueError, IndexError):
+        except (OSError, ValueError, IndexError, OverflowError):
             return {}
     counts['tcp'] = len(established)
     counts['listen'] = sorted(listeners)[:128]
@@ -155,13 +165,7 @@ def tcp_profile(pid, root=Path('/proc'), record_peers=False, identities=None):
     for key, addresses in peers.items():
         counts[key + '_count'] = len(addresses)
         if record_peers:
-            counts[key] = {}
-            for raw, n in addresses.most_common(16):
-                # /proc encodes each 32-bit word in host byte order.
-                packed = b''.join(int(raw[i:i+8], 16).to_bytes(4, sys.byteorder) for i in range(0, len(raw), 8))
-                address = ipaddress.ip_address(packed)
-                ip = str(getattr(address, 'ipv4_mapped', None) or address)
-                counts[key][ip] = counts[key].get(ip, 0) + n
+            counts[key] = dict(addresses.most_common(16))
     if identities is not None and observed is not None:
         identities.append((observed, families))
     return counts
@@ -777,6 +781,7 @@ class Sampler:
         self.allow_inspection = self.inspection_available = False
         self.allow_auto_ban = False
         self.tcp_previous = {}
+        self.sampled = None
 
     def collect(self):
         info = incus_get('/1.0', self.sock)
@@ -793,7 +798,11 @@ class Sampler:
         except (InspectionError, AttributeError, TypeError):
             pass
         entries = incus_get('/1.0/instances?all-projects=true&recursion=2', self.sock)
-        return self.measure(entries, member, time.monotonic())
+        # The report's wall-clock endpoint and elapsed-time baseline describe
+        # the same collection epoch, not the later processing/HTTP send time.
+        at = time.monotonic()
+        self.sampled = int(time.time())
+        return self.measure(entries, member, at)
 
     def measure(self, entries, member, now):
         rows, baseline, tcp_baseline = [], {}, {}
@@ -1046,9 +1055,17 @@ def run(sampler, host, config, once=False):
     cache = OrderedDict()
     while True:
         try:
+            # collect() still returns just rows. A substituted collector that
+            # does not expose its epoch gets a fresh fallback, never last run's.
+            fallback_sampled = int(time.time())
+            if hasattr(sampler, 'sampled'):
+                sampler.sampled = None
             rows = sampler.collect()
+            sampled = getattr(sampler, 'sampled', None)
+            if type(sampled) is not int:
+                sampled = fallback_sampled
             result = post(config['url'], '/api/v1/report', config['token'], dict(
-                instances=rows, sampled=int(time.time()), version=VERSION, arch=platform.machine(),
+                instances=rows, sampled=sampled, version=VERSION, arch=platform.machine(),
                 host=dict(host.collect(), mode=os.getenv('IA_AGENT_MODE', 'native'), record_peers=sampler.record_peers)))
             # Only the authenticated, successfully returned report can supply a
             # command. Disabled agents acknowledge denial without touching Incus.

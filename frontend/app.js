@@ -1032,7 +1032,7 @@ function paintEvidence(panel, e) {
     ${evidenceMetrics({ "采集时间": e.sampled ? date(e.sampled) : null, "耗时 (ms)": e.duration_ms, "进程总数": e.process_count, "已扫描": e.scanned, "已保存进程": Array.isArray(e.processes) ? processes.length : null, "证据版本": e.version })}
     <div class="evidence-limits"><b>覆盖范围与局限</b>${evidenceDetail({ "是否截断": e.truncated, "采集限制": explainEvidenceCodes(e.limitations), "未归属连接": e.unattributed, "网络覆盖": e.network_coverage === "partial" ? "部分覆盖 (partial)" : e.network_coverage === "complete" ? "完整覆盖 (complete)" : e.network_coverage })}<small>— 表示缺失或未上报，不等于 0。${e.truncated === true ? "采集结果已截断；未列出的进程和连接不可推断。" : "采集仅反映当时可观测范围。"}</small></div>
     <div class="evidence-signals"><h3>规则信号 <span class="badge gray">${signals.length} / ${ev(e.signals_total)}</span></h3>${e.signals_truncated ? '<p class="note">规则信号已截断，仅展示保存的部分。</p>' : ""}${signalList || `<p>${Array.isArray(e.signals) ? "未保存规则信号，不代表不存在风险。" : "此证据未提供规则信号。"}</p>`}</div>
-    <section class="evidence-processes"><h3>进程明细</h3><p>连接和端口是采样统计，无法据此确认业务内容或违规行为。表格可横向滚动。</p>
+    <section class="evidence-processes"><h3>进程明细</h3><p>TCP 为套接字数，回环两端可能各计一次；方向目标数不可用时不以混合对端数替代。AI 成功仅表示模型返回了报告，结论仍须核对证据。表格可横向滚动。</p>
       <div class="evidence-tools"><label>筛选进程<input type="search" data-process-filter placeholder="PID / 名称 / 端口 / 标记"></label><label>排序<select data-process-sort>${options({pid:"PID ↑",tcp_out:"TCP 出站 ↓",tcp_syn:"SYN ↓",peers:"对端数 ↓",public_peers:"公网对端数 ↓",listen:"监听端口数 ↓",comm:"名称 ↑"}, "pid")}</select></label></div><small data-process-count></small>
       <div class="scroll evidence-table" tabindex="0" aria-label="进程取证表，可横向滚动"><table><thead><tr>${["PID / PPID", "名称 / 可执行文件", "标记", "TCP 入 / 出 / SYN", "UDP", "对端 / 公网对端", "远端端口 / 样本", "监听端口 (协议 · 端口 · 范围)"].map(x => `<th>${x}</th>`).join("")}</tr></thead><tbody></tbody></table></div></section>`;
   const filter = panel.querySelector("[data-process-filter]"), sort = panel.querySelector("[data-process-sort]"), tbody = panel.querySelector("tbody");
@@ -1046,7 +1046,7 @@ function paintEvidence(panel, e) {
       return num(b) - num(a);
     });
     panel.querySelector("[data-process-count]").textContent = `显示 ${rows.length} / ${processes.length} 条已保存记录`;
-    tbody.innerHTML = rows.map(p => `<tr><td><b>${ev(p.pid)}</b><small>PPID ${ev(p.ppid)}</small></td><td><b>${ev(p.comm)}</b><small>${ev(p.exe)}</small></td><td>${ev(p.flags)}</td><td>${ev(p.tcp_in)} / ${ev(p.tcp_out)} / ${ev(p.tcp_syn)}</td><td>${ev(p.udp)}</td><td>${ev(p.peers)} / ${ev(p.public_peers)}</td><td>${ev(p.remote_ports)}<small>${ev(p.remote_ports_sample)}</small></td><td>${ev(listens(p))}</td></tr>`).join("") || '<tr><td colspan="8">无可显示的进程记录。</td></tr>';
+    tbody.innerHTML = rows.map(p => `<tr><td><b>${ev(p.pid)}</b><small>PPID ${ev(p.ppid)}</small></td><td><b>${ev(p.comm)}</b><small>${ev(p.exe)}</small></td><td>${ev(p.flags)}</td><td>${ev(p.tcp_in)} / ${ev(p.tcp_out)} / ${ev(p.tcp_syn)}<small>出向目标 IP / 端口：${ev(p.tcp_out_peers)} / ${ev(p.tcp_out_remote_ports)}</small><small>SYN 目标 IP / 端口：${ev(p.tcp_syn_peers)} / ${ev(p.tcp_syn_remote_ports)}</small></td><td>${ev(p.udp)}</td><td>${ev(p.peers)} / ${ev(p.public_peers)}</td><td>${ev(p.remote_ports)}<small>${ev(p.remote_ports_sample)}</small></td><td>${ev(listens(p))}</td></tr>`).join("") || '<tr><td colspan="8">无可显示的进程记录。</td></tr>';
   };
   filter.oninput = render;
   sort.onchange = render;

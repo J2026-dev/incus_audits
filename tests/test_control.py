@@ -30,8 +30,13 @@ class Queue(unittest.TestCase):
         self.request = dict(id=1, target='p/ct', uuid=self.uuid, action='ban', confirm='p/ct')
 
     def report(self, *instances, token=None):
+        token = token or self.token
         with s.connect(self.path, True) as db:
-            return s.report(db, token or self.token, dict(instances=list(instances),
+            # Each call here simulates a new sample, not a retransmission.
+            previous = db.execute('SELECT sampled FROM nodes WHERE hash=?', (s.digest(token),)).fetchone()
+            if previous and previous[0] is not None and self.ts <= previous[0]:
+                self.ts = previous[0] + 1
+            return s.report(db, token, dict(instances=list(instances),
                             version='test', arch='test', sampled=self.ts), response=True)
 
     def enqueue(self, **changes):
@@ -248,13 +253,20 @@ class Queue(unittest.TestCase):
 
 class API(unittest.TestCase):
     def test_auth_confirmation_and_agent_contract(self):
-        with tempfile.TemporaryDirectory() as tmp, Controller(Path(tmp) / 'api.db', 'test', 0, {}) as api:
+        clock = [s.now()]
+        with patch('audit.store.now', side_effect=lambda: clock[0]), \
+                tempfile.TemporaryDirectory() as tmp, Controller(Path(tmp) / 'api.db', 'test', 0, {}) as api:
             serve = threading.Thread(target=api.serve_forever, daemon=True)
             serve.start()
             cookie = None
 
             def request(route, status, payload=None, *, admin=False, token=None, audit=True):
                 nonlocal cookie
+                if route == 'report':
+                    # Advance collection and controller receive time together,
+                    # even when the report fixture reuses the same body.
+                    clock[0] += 1
+                    payload = dict(payload, sampled=clock[0])
                 headers = {'Content-Type': 'application/json'}
                 if admin and cookie:
                     headers['Cookie'] = cookie
