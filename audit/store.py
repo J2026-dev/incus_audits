@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS pairing(hash TEXT PRIMARY KEY, name TEXT UNIQUE, expi
 CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY, name TEXT UNIQUE, hash TEXT UNIQUE,
  created INTEGER, seen INTEGER, sampled INTEGER, interval INTEGER DEFAULT 15, version TEXT, arch TEXT,
  snapshot TEXT DEFAULT '[]');
+CREATE TABLE IF NOT EXISTS host_snapshot(node INTEGER PRIMARY KEY, sampled INTEGER, metrics TEXT);
 CREATE TABLE IF NOT EXISTS samples(ts INTEGER, node INTEGER, target TEXT, metrics TEXT);
 CREATE INDEX IF NOT EXISTS samples_time ON samples(ts);
 CREATE INDEX IF NOT EXISTS samples_target ON samples(node,target,ts);
@@ -88,6 +89,16 @@ def configure(db, data):
 def issue(db, name):
     text(name, 48)
     require(not db.execute('SELECT 1 FROM nodes WHERE name=?', (name,)).fetchone(), '节点名称已存在')
+    return pairing_code(db, name)
+
+
+def rebind(db, data):
+    node = db.execute('SELECT name FROM nodes WHERE id=?', (number(data['id']),)).fetchone()
+    require(node and node[0] == data.get('confirm'), '请输入完整节点名称确认重新绑定')
+    return pairing_code(db, node[0])
+
+
+def pairing_code(db, name):
     code = secrets.token_urlsafe(24)
     db.execute('INSERT INTO pairing VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET hash=excluded.hash,expires=excluded.expires', (digest(code), name, now() + 600))
     log(db, '创建配对码 · ' + name)
@@ -100,7 +111,15 @@ def enroll(db, code):
         raise Denied
     db.execute('DELETE FROM pairing WHERE name=?', (row[0],))
     token = secrets.token_urlsafe(32)
-    db.execute('INSERT INTO nodes(name,hash,created) VALUES(?,?,?)', (row[0], digest(token), now()))
+    # Only the confirmed rebind action can issue a code for an existing name.
+    existing = db.execute('SELECT id FROM nodes WHERE name=?', (row[0],)).fetchone()
+    if existing:
+        db.execute("UPDATE nodes SET hash=?,created=?,seen=NULL,sampled=NULL,snapshot='[]',arch=NULL,version=NULL WHERE id=?",
+                   (digest(token), now(), existing[0]))
+        db.execute('DELETE FROM host_snapshot WHERE node=?', (existing[0],))
+        log(db, '重新绑定，旧令牌已失效 · ' + row[0])
+    else:
+        db.execute('INSERT INTO nodes(name,hash,created) VALUES(?,?,?)', (row[0], digest(token), now()))
     log(db, '节点配对 · ' + row[0])
     return token
 
@@ -113,12 +132,21 @@ def update_node(db, data):
     ident = number(data['id'])
     row = db.execute('SELECT name FROM nodes WHERE id=?', (ident,)).fetchone()
     require(row, '节点不存在')
-    if 'interval' in data:
+    if 'name' in data:
+        name = text(data['name'], 48)
+        require(not db.execute('SELECT 1 FROM nodes WHERE name=? AND id<>?', (name, ident)).fetchone(), '节点名称已存在')
+        require(not db.execute('SELECT 1 FROM pairing WHERE name=? AND expires>?', (name, now())).fetchone(), '名称存在待用配对码，请先取消')
+        db.execute('DELETE FROM pairing WHERE name IN (?,?)', (row[0], name))
+        db.execute('UPDATE nodes SET name=? WHERE id=?', (name, ident))
+        log(db, f'重命名节点 · {row[0]} → {name}')
+    elif 'interval' in data:
         interval = number(data['interval'], 5, 300)
         db.execute('UPDATE nodes SET interval=? WHERE id=?', (interval, ident))
         log(db, f'更新周期 · {row[0]} · {interval}s')
     else:
         require(data.get('confirm') == row[0], '请输入完整节点名称确认撤销')
+        db.execute('DELETE FROM host_snapshot WHERE node=?', (ident,))
+        db.execute('DELETE FROM pairing WHERE name=?', (row[0],))
         db.execute('DELETE FROM nodes WHERE id=?', (ident,))
         db.execute('UPDATE events SET ended=? WHERE node=? AND ended IS NULL', (now(), ident))
         log(db, '撤销节点 · ' + row[0])
@@ -198,6 +226,22 @@ def transition(db, node, target, kind, detail, severity, ts):
     db.execute('INSERT INTO outbox(ts,body) VALUES(?,?)', (ts, msg))
 
 
+def clean_host(raw):
+    require(isinstance(raw, dict))
+    result = {}
+    for key in ('cores', 'cpu', 'load1', 'load5', 'load15', 'uptime', 'memory', 'memory_total',
+                'swap', 'swap_total', 'disk', 'disk_total', 'rx_rate', 'tx_rate', 'tcp'):
+        value = raw.get(key)
+        if value is not None:
+            require(type(value) in (int, float) and 0 <= value <= (100 if key == 'cpu' else 2**63-1))
+            result[key] = value
+    if raw.get('mode') in ('native', 'docker'):
+        result['mode'] = raw['mode']
+    if type(raw.get('record_peers')) is bool:
+        result['record_peers'] = raw['record_peers']
+    return result
+
+
 def report(db, token, data):
     node = db.execute('SELECT * FROM nodes WHERE hash=?', (digest(token),)).fetchone()
     if not node:
@@ -209,6 +253,9 @@ def report(db, token, data):
     db.execute('UPDATE nodes SET snapshot=?,version=?,arch=?,seen=?,sampled=? WHERE id=?',
                (json.dumps(rows, separators=(',', ':')), text(data['version'], 32), text(data['arch'], 32),
                 ts, number(data['sampled']), ident))
+    db.execute('INSERT INTO host_snapshot(node,sampled,metrics) VALUES(?,?,?) '
+               'ON CONFLICT(node) DO UPDATE SET sampled=excluded.sampled,metrics=excluded.metrics',
+               (ident, data['sampled'], json.dumps(clean_host(data.get('host', {})))))
     transition(db, node, '', 'offline', '节点重新上线', None, ts)
     cfg, targets = settings(db), set()
     for r in rows:
@@ -275,10 +322,13 @@ def records(db, sql, params=()):
 
 def dashboard(db):
     ts = now()
-    nodes = records(db, 'SELECT id,name,seen,sampled,interval,version,arch,snapshot FROM nodes ORDER BY id DESC')
+    nodes = records(db, 'SELECT n.id,n.name,n.seen,n.sampled,n.interval,n.version,n.arch,n.snapshot,h.metrics '
+                        'FROM nodes n LEFT JOIN host_snapshot h ON h.node=n.id AND n.sampled=h.sampled ORDER BY n.id DESC')
     for node in nodes:
-        node.update(online=online(node, ts), instances=json.loads(node.pop('snapshot')))
+        node.update(online=online(node, ts), instances=json.loads(node.pop('snapshot')),
+                    host=json.loads(node.pop('metrics') or '{}'))
     return dict(nodes=nodes, ts=ts, settings=settings(db),
+                pending=records(db, 'SELECT name,expires FROM pairing WHERE expires>? ORDER BY expires DESC LIMIT 100', (ts,)),
                 trend=records(db, '''SELECT hour,CAST(sum(peak) AS BIGINT) peak,CAST(sum(rx) AS BIGINT) rx,CAST(sum(tx) AS BIGINT) tx FROM hourly
                                       WHERE hour>=? GROUP BY hour ORDER BY hour''', (ts-ts%3600-167*3600,)),
                 events=records(db, 'SELECT * FROM events ORDER BY ended IS NULL DESC,last DESC LIMIT 500'),

@@ -33,9 +33,11 @@ services:
       PGDATABASE: incusaudits
       PGPASSWORD: ${PG_APP_PASSWORD:?missing application password}
       CONFIG_FILE: /run/ia/config.json
+      INTEGRATIONS_FILE: /run/integrations/settings.json
       TMPDIR: /scratch
     volumes:
       - ${IA_CONF:-/etc/incus-audits}/config.json:/run/ia/config.json:ro
+      - ${IA_CONF:-/etc/incus-audits}/integrations:/run/integrations:rw
       - scratch:/scratch
     networks: [storage, web]
     security_opt: [no-new-privileges:true]

@@ -13,7 +13,11 @@
 | GET `/dashboard` | 只读一致性快照，结构见下文 |
 | POST `/network` | `{"id":1,"target":"default/ct-01","hours":1}` 查询单实例，窗口 1/24/168/336 小时，返回 `rows,step,retention,peers,limited`。按时间倒序聚合，`step` 单位秒，`retention` 单位小时，`traffic` 为有效样本双向增量之和，`speed` 为同次双向合计峰值，`deltas` 表示完整流量样本数。`peers` 是各对端并发峰值或 null。 |
 | POST `/pair` | `{"name":"node-01"}` → `{"code":"..."}`，10 分钟，一次性；重发作废同名未用配对码 |
-| POST `/node` | `{"id":1,"interval":15}` 修改采集周期（5–300），或 `{"id":1,"confirm":"node-01"}` 撤销 |
+| POST `/rebind` | `{"id":1,"confirm":"node-01"}` → 10 分钟内有效的单次 `code`。兑换时旧令牌失效、当前快照清空，保留 ID 与历史 |
+| POST `/pair/cancel` | `{"name":"node-01","expires":1700000600}` 取消对应的待用配对码 |
+| GET `/integrations` | 分组返回 `ai,tg,dav` 非密钥字段和 `has_secret` 布尔值，仅管理员 |
+| POST `/integrations` | `{"service":"ai","action":"save","fields":{"AI_BASE_URL":"https://example.com/v1","AI_MODEL":"example","AI_API_KEY":"..."}}`；`tg` 用 `TG_USER_ID,TG_TOKEN`，`dav` 用 `DAV_URL,DAV_USER,DAV_PASSWORD`。字段均为字符串。密钥留空保留，换地址或账户须重填。`test` 只测试草稿，`disable` 需加 `confirm` 等于服务标识。 |
+| POST `/node` | `{"id":1,"interval":15}` 修改采集周期（5–300），`{"id":1,"name":"new-name"}` 重命名，或 `{"id":1,"confirm":"node-01"}` 撤销 |
 | POST `/ack` | `{"id":7}` 确认未恢复且尚未确认的事件 |
 | POST `/audit` | `{"id":1,"target":"default/ct-01","level":"snapshot"}`，级别为 `snapshot`、`hour` 或 `day`。同步返回，成功后刷新 reports |
 | POST `/settings` | 如 `{"tcp":1500,"raw_hours":24}`，只更新传入的整数项。支持的字段与范围以 `audit/store.py` 的 RULES 为准 |
@@ -23,7 +27,8 @@
 `dashboard` 顶层键：
 
 - `ts`、`version`、`demo`：服务器时间、主控版本、是否演示；`services: {ai,dav,tg}` 仅表示本机配置是否齐全。
-- `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances`。`seen` 为接收时间，`sampled` 为采样时间，未上报可为 null。离线节点保留最后一次快照，不应加入当前实时总速率。
+- `pending[]`：待用配对码的 `name,expires`，不含明文或摘要。
+- `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances,host`。`seen` 为接收时间，`sampled` 为采样时间，未上报可为 null。离线节点保留最后一次快照，不应加入当前实时总速率。
 - `trend[]`：最近 168 个 UTC 小时中有数据的桶 `hour,peak,rx,tx`。缺桶不要补零。`active` 为未恢复事件总数。
 - `events[]`：活动优先、最多 500 条，字段 `id,node,host,target,kind,severity,detail,first,last,hits,ack,ended`。`ack`、`ended` 为时间或 null。
 - `reports[]`：最近 30 条 `id,ts,host,target,level,body`，模型响应不可信，作为纯文本渲染。`logs[]` 为最近 30 条 `{ts,action}`。
@@ -49,5 +54,7 @@
   }]
 }
 ```
+
+上报可附带 `host`（缺省 `{}`）：`mode` 为 `native` 或 `docker`，`record_peers` 为布尔值，数值字段有 `cpu`（整机 0–100）、`cores,uptime,load1,load5,load15,memory,memory_total,swap,swap_total,disk,disk_total,rx_rate,tx_rate,tcp`。仅保留最新整机快照，不叠加至实例流量。
 
 `project,name,status` 必填；未知数值可省略或为 null，禁止用 0 代替未知。`rx/tx` 为网卡累计，`*_bytes` 为本周期增量。`info` 只允许镜像、存储池、配额、CPU、内存和网卡展示字段。主控可补充 `cpu_pct`、`rx_pct`、`tx_pct` 作为套餐占用率。`processes` 为进程数，`tcp` 为 ESTABLISHED，`tcp_total` 不含监听，`syn` 为握手状态合计，`time_wait` 为等待关闭计时的数量。`listen` 为最多 128 个 TCP 监听端口，`listen_count` 是实际端口数。`src_count`、`dst_count` 为估计来源/去向的不同 IP 数量。仅在被控显式开启时提交 `src`、`dst`（各最多 16 个 IP 到并发数的映射），不提交原始连接表、载荷、密码或完整配置。

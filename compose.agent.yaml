@@ -13,7 +13,17 @@ services:
     cpus: 0.15
     mem_limit: 192m
     pids_limit: 32
+    environment:
+      IA_AGENT_MODE: docker
+      IA_DISK_ANCHOR: /run/host-fs
     volumes:
+      # statvfs on a single host file, not the container overlay or a host root mount.
+      - type: bind
+        source: /etc/debian_version
+        target: /run/host-fs
+        read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: ${IA_INCUS_SOCKET:-/var/lib/incus/unix.socket}
         target: /var/lib/incus/unix.socket

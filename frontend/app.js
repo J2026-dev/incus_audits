@@ -286,12 +286,32 @@ function overview() {
       .slice(0, 5)
       .map(
         (n) =>
-          `<div class="row line"><span class="node-icon">${icon("nodes")}</span><div><b>${esc(n.name)}</b><small>${n.instances.length} 个实例 · ${esc(n.arch || "未知架构")}</small></div><div class="spacer"></div><small>${date(n.seen)}</small>${status(n)}${btn('<span aria-label="节点详情">' + icon("arrow") + "</span>", "select", n.id, "link")}</div>`,
+          `<div class="row line"><span class="node-icon">${icon("nodes")}</span><div><b>${esc(n.name)}</b><small>${n.instances.length} 个实例 · ${esc(n.arch || "未知架构")}${n.host?.cpu != null ? ` · CPU ${unit(n.host.cpu, "%")} · 内存 ${bytes(n.host.memory)} / ${bytes(n.host.memory_total)}` : ""}</small></div><div class="spacer"></div><small>${date(n.seen)}</small>${status(n)}${btn('<span aria-label="节点详情">' + icon("arrow") + "</span>", "select", n.id, "link")}</div>`,
       )
       .join("") ||
     empty("尚未接入节点", btn("添加第一个节点", "pair", "", "primary"))
   }</div></section>`;
 }
+function hostPanel(n) {
+  const h = n.host;
+  if (!h || !Object.keys(h).length)
+    return `<div class="note">${n.seen ? "暂无宿主机指标，请将被控 Agent 更新到 0.3.0 或更高版本。" : "等待被控首次上报宿主机状态。"}</div>`;
+  const span = h.uptime == null ? "—" : `${Math.floor(h.uptime / 86400)} 天 ${Math.floor(h.uptime / 3600) % 24} 时 ${Math.floor(h.uptime / 60) % 60} 分`;
+  const ratio = k => h[k] == null || !h[k + "_total"] ? null : h[k] / h[k + "_total"] * 100;
+  const resource = (name, k) => [name, k === "swap" && h.swap_total === 0 ? "未启用" : unit(ratio(k), "%"), `${bytes(h[k])} / ${bytes(h[k + "_total"])}`, ratio(k)];
+  const values = [
+    ["CPU", unit(h.cpu, "%"), unit(h.cores, " 个逻辑核心"), h.cpu],
+    resource("内存", "memory"), resource("系统盘", "disk"), resource("Swap", "swap"),
+    ["系统负载", [h.load1, h.load5, h.load15].map(x => unit(x)).join(" / "), "1 / 5 / 15 分钟"],
+    ["下行", h.rx_rate == null ? "—" : bytes(h.rx_rate)+"/s", "默认出口网卡"],
+    ["上行", h.tx_rate == null ? "—" : bytes(h.tx_rate)+"/s", "默认出口网卡"],
+    ["运行时长", span, `宿主网络 TCP 已建立 ${unit(h.tcp)}`],
+  ];
+  return `<div class="row host-title"><b>宿主机状态</b>${tag(n.online ? "整机采样" : "离线快照", n.online ? "" : "gray")}</div>
+    <div class="host-grid">${values.map(([title, value, note, pct]) => `<div><small>${title}</small><b>${value}</b><small>${note}</small>${pct == null ? "" : `<div class="meter"><i style="width:${Math.min(100,pct)}%"></i></div>`}</div>`).join("")}</div>
+    <small>CPU 以整机为 100%，速率使用两次采样的差值。— 表示未取得数据。</small>`;
+}
+
 function nodes() {
   const n = node();
   if (!n)
@@ -303,6 +323,7 @@ function nodes() {
     ) +
     `<div class="split"><div class="card nodes">${state.nodes.map((a) => btn(`<span class="node-icon">${icon("nodes")}</span><div>${esc(a.name)}<small class="dot ${a.online ? "" : "off"}">#${a.id} · ${a.instances.length} 实例</small></div>`, "select", a.id, n.id === a.id ? "active" : "")).join("")}</div>
   <section class="card"><div class="row">${head(esc(n.name))}<div class="spacer"></div>${status(n)}</div><p>${n.online ? "最近上报" : "以下为历史快照"} · ${date(n.seen)}</p>
+  ${hostPanel(n)}<div class="host-title"><b>容器实例 · ${n.instances.length}</b></div>
   <div class="toolbar"><input id="search" aria-label="搜索实例" placeholder="搜索实例、项目或 IP" value="${esc(query)}"><select aria-label="运行状态" id="filter">${options({ "": "全部状态", Running: "运行中", Stopped: "已停止" }, filter)}</select><select id="sort" aria-label="降序排列">${options({ rx_rate: "下行 ↓", tx_rate: "上行 ↓", cpu: "CPU ↓", memory: "内存 ↓", disk: "磁盘 ↓", tcp: "连接数 ↓" }, sort)}</select></div><div class="scroll" id="instances">${instances()}</div></section></div>`
   );
 }
@@ -433,15 +454,41 @@ function detail(i) {
   );
   profile(n, r);
 }
-function agents() {
-  return (
-    title(
-      "配对码 10 分钟内仅可用一次。独立令牌可随时撤销。",
-      btn(icon("plus") + "添加节点", "pair", "", "primary"),
-    ) +
-    `<section class="card">${head("节点版本与采集策略")}<div class="list">${state.nodes.map((n) => `<div class="line row"><div class="node-icon">${icon("agents")}</div><div><b>${esc(n.name)}</b> ${status(n)}<small>#${n.id} · ${esc(n.arch || "—")} · ${date(n.seen)} · ${n.interval}s</small></div><div class="spacer"></div>${n.seen && Math.abs(n.sampled - n.seen) > 90 ? tag("时钟偏差", "warn") : ""}${tag(n.version ? "v" + n.version : "未上报", n.version === state.version ? "" : "warn")}${btn("采集周期", "interval", n.id)}${btn("撤销", "revoke", n.id, "danger")}</div>`).join("") || empty("请添加节点并安装 Agent")}</div></section><section class="card">${head("被控接入")}<p>在被控宿主机以 root 执行，向导将检查依赖。建议先安装至配对提示，再生成配对码。</p><code>${agentCommand()}</code><small>主控版本 v${state.version} · 被控主动上报，无需开放端口。</small></section>`
-  );
+function commandBox(text, key) {
+  return `<div class="command-box"><code id="${key}">${text}</code>${btn("复制", "copy", key)}</div>`;
 }
+function agents() {
+  const n = node(), total = state.nodes.length, online = state.nodes.filter(x => x.online).length;
+  const running = n?.instances.filter(r => r.status === "Running") || [];
+  const readable = running.filter(r => r.tcp != null && r.udp != null).length;
+  const mode = {native: "原生 systemd", docker: "Docker"}[n?.host?.mode] || "未上报";
+  const pending = state.pending || [];
+  const summary = n ? `<section class="card">
+    <div class="line row agent-heading"><div><h2>节点管理</h2><small>${total} 个节点 · ${online} 在线 · ${total-online} 离线或等待</small></div><div class="spacer"></div>
+    <select id="agent-select" aria-label="选择管理节点">${state.nodes.map(a=>`<option value="${a.id}" ${a.id === n.id ? "selected" : ""}>${esc(a.name)} · ${a.online ? "在线" : "离线或等待"}</option>`).join("")}</select></div>
+    <div class="row agent-heading"><span class="node-icon">${icon("agents")}</span><b>${esc(n.name)}</b>${status(n)}${tag(n.version ? "v"+n.version : "等待上报", n.version === state.version ? "" : "warn")}${n.seen && Math.abs(n.sampled-n.seen)>90 ? tag("时钟偏差", "warn") : ""}<div class="spacer"></div>${btn("整机状态", "select", n.id)}${btn("重命名", "rename", n.id)}</div>
+    <div class="host-grid agent-metrics">
+    <div><small>运行方式</small><b>${mode}</b><small>${esc(n.arch || "—")} · 主控 v${state.version}</small></div>
+    <div><small>上报周期</small><b>${n.interval} 秒</b><small>${n.host?.record_peers == null ? "对端策略未上报" : n.host.record_peers ? "记录对端 IP" : "仅统计对端数量"}</small></div>
+    <div><small>运行容器 / 全部</small><b>${running.length} / ${n.instances.length}</b><small>${running.length ? `${readable} 个可读取 TCP/UDP` : "暂无运行实例"}</small></div>
+    <div><small>上次收到报告</small><b>${n.seen ? unit(Math.max(0,state.ts-n.seen), " 秒前") : "等待首次上报"}</b><small>${date(n.seen)}</small></div></div>
+    <div class="row agent-heading"><div><b>验证 Agent 连接</b><small>检查主控最近收到的认证上报，不依赖服务启动状态。</small></div><div class="spacer"></div>${btn("采集周期", "interval", n.id)}${btn("验证连接", "verify", n.id, "primary")}</div>
+    </section>` : "";
+  return title("被控主动上报，主控不在宿主机执行远程命令。", btn(icon("plus") + "添加节点", "pair", "", "primary")) + summary +
+    `<div class="agent-steps">
+      <section class="card"><small class="step">01 · 安装或重新绑定</small><h2>在被控宿主机执行</h2>
+      <p>以 root 运行安装向导，选择原生或 Docker 模式。到达配对提示后再生成一次性配对码。</p>
+      ${commandBox(agentCommand(), "install-command")}
+      <div class="row agent-heading">${btn("新节点配对", "pair")}${n ? btn("重新绑定此节点", "rebind", n.id) : ""}</div></section>
+      <section class="card"><small class="step">02 · 检查与维护</small><h2>本机维护命令</h2><p>在对应被控终端运行。诊断会核对本地实例和连接可见性，不会修改 Incus。</p>
+      <small>检查采集环境</small>${commandBox("sudo iaudit probe", "probe-command")}<small>更新 Agent 并保留配对</small>${commandBox("sudo iaudit update", "update-command")}</section>
+    </div>
+    ${pending.length ? `<section class="card">${head("待使用的配对码")}${pending.map((p,i)=>`<div class="line row"><b>${esc(p.name)}</b><small>有效至 ${date(p.expires)}</small><div class="spacer"></div>${btn("取消配对码", "cancelPair", i, "danger")}</div>`).join("")}</section>` : ""}
+    ${n ? `<section class="card"><div class="row agent-heading"><h2>卸载与解绑 · ${esc(n.name)}</h2><div class="spacer"></div>${btn("解除绑定", "revoke", n.id, "danger")}</div>
+    <p>先在被控终端卸载 Agent，再解除绑定。主控会撤销令牌并移除当前快照，保留历史记录。不会删除或停止 Incus 实例。</p>
+    ${commandBox("sudo iaudit uninstall-agent", "remove-command")}<small>重新绑定和卸载命令需要 Agent 0.3.0 及以上版本。旧版请先更新。</small></section>` : ""}`;
+}
+
 function events() {
   const rows = state.events.filter(
     (e) =>
@@ -484,7 +531,7 @@ function review(i) {
       `<form id="review"><label>审计对象<select name="index">${options(
         list.map((x) => x.label),
         String(pre),
-      )}</select></label><label>分析范围<select name="level">${options(levels, "snapshot")}</select></label><p>仅向已配置的模型发送数值指标与统计摘要，不发送名称、IP、文件或命令。报告仅作参考，不自动处置。可能产生 API 费用。</p>${state.services.ai ? '<button class="primary">生成报告</button>' : '<div class="note">请先在主控配置 AI_BASE_URL、AI_MODEL 和 AI_API_KEY。</div>'}</form>`,
+      )}</select></label><label>分析范围<select name="level">${options(levels, "snapshot")}</select></label><p>仅向已配置的模型发送数值指标与统计摘要，不发送名称、IP、文件或命令。报告仅作参考，不自动处置。可能产生 API 费用。</p>${state.services.ai ? '<button class="primary">生成报告</button>' : '<div class="note">请先在「系统设置 → 外部服务」配置模型。</div>'}</form>`,
   );
 }
 function audit() {
@@ -503,6 +550,74 @@ function audit() {
       )}</div><section class="card"><div class="row">${head("最近 30 份报告")}<div class="spacer"></div>${tag(state.services.ai ? "模型已配置" : "模型未配置", state.services.ai ? "" : "warn")}</div><div class="list">${state.reports.map((r) => `<details><summary>${esc(r.host)} · ${esc(r.target)} · ${levels[r.level]} · ${date(r.ts)}</summary><pre>${esc(r.body)}</pre></details>`).join("") || empty("还没有审计报告")}</div></section>`
   );
 }
+const integrations = {
+  ai: {
+    title: "兼容 OpenAI 的模型", summary: "配置模型地址、模型名称和 API Key，用于容器审计。",
+    guide: "填写服务商提供的 HTTPS 基础地址（通常以 /v1 结尾），不要追加 /chat/completions。模型名称须与服务商一致。",
+    note: "测试只发送一条简短提示，不含容器数据，可能产生费用。",
+    fields: [["AI_BASE_URL", "Base URL", "https://api.example.com/v1", "url"], ["AI_MODEL", "模型名称", "服务商的模型 ID"], ["AI_API_KEY", "API Key", "输入 API 密钥", "password"]],
+  },
+  tg: {
+    title: "Telegram Bot", summary: "接收告警与恢复通知，通过私聊指令管理节点。",
+    guide: "在 Telegram 向 @BotFather 发送 /newbot 创建机器人，复制 Token，再向自己的机器人发送 /start。填入你的数字用户 ID，不是 @用户名或群组 ID。",
+    note: "测试会发送一条私聊消息。保存后发送 /help 查看命令。更换接收人或机器人会清空待发通知。",
+    fields: [["TG_USER_ID", "私聊用户 ID", "例如 123456789"], ["TG_TOKEN", "Bot Token", "由 BotFather 提供", "password"]],
+  },
+  dav: {
+    title: "WebDAV 备份", summary: "设置远端备份目录、用户名和应用密码。",
+    guide: "先在 WebDAV 服务中创建备份目录，填写完整 HTTPS 目录地址，不要填分享链接。建议使用仅能访问该目录的应用密码。",
+    note: "测试只检查目录。保存后用「立即备份」验证写入，在「告警阈值与保留策略」设置自动备份小时数。",
+    fields: [["DAV_URL", "WebDAV 目录地址", "https://dav.example.com/backups/", "url"], ["DAV_USER", "用户名", "WebDAV 账户"], ["DAV_PASSWORD", "应用密码", "输入 WebDAV 密码", "password"]],
+  },
+};
+async function editIntegration(id) {
+  const info = integrations[id], saved = (await api("integrations"))[id];
+  const inputs = info.fields.map(([key, title, hint, type = "text"]) => {
+    const secret = type === "password", keep = secret && saved.has_secret;
+    return `<label>${title}<input type="${type}" name="${key}" autocomplete="${secret ? "new-password" : "off"}" spellcheck="false" maxlength="2048" ${keep ? "" : "required"} value="${secret ? "" : esc(saved[key])}" placeholder="${keep ? "已保存，留空保留" : hint}"></label>`;
+  }).join("");
+  show(`<h2>${info.title}</h2><p>${info.guide}</p>
+    <form id="integration" data-service="${id}" autocomplete="off">${inputs}
+    ${saved.has_secret ? "<small>更改服务地址或账户时，须重新输入密钥或密码。</small>" : ""}
+    <small>${info.note}</small><div class="note" role="status" ${state.demo ? "" : "hidden"}>演示模式仅预览，请勿输入真实凭据。</div>
+    <div class="integration-actions">
+      <button class="primary" value="save" ${state.demo ? "disabled" : ""}>保存配置</button>
+      <button value="test" ${state.demo ? "disabled" : ""}>测试连接</button>
+      ${saved.has_secret ? '<button type="button" class="danger" data-action="disableIntegration" data-id="'+id+'">禁用</button>' : ""}
+    </div></form>`);
+  const f = $("#integration");
+  f.oninput = () => {
+    $("#modal .error").hidden = true;
+    if (!state.demo) f.querySelector('[role="status"]').hidden = true;
+  };
+}
+async function updateIntegration(f, button, fields) {
+  const service = f.dataset.service, action = button.value || "save";
+  const buttons = [...f.querySelectorAll("button")];
+  const old = button.textContent;
+  buttons.forEach(b => b.disabled = true);
+  button.textContent = action === "test" ? "测试中…" : "保存中…";
+  $("#modal .error").hidden = true;
+  const result = f.querySelector('[role="status"]');
+  if (result) result.hidden = true;
+  try {
+    const reply = await api("integrations", { service, action, fields, confirm: action === "disable" ? service : undefined });
+    if (action === "test") {
+      result.textContent = reply.message + " 测试不会保存修改。";
+      result.hidden = false;
+    } else {
+      if (f.isConnected) modal.close();
+      await refresh();
+      toast(integrations[service].title + (reply.enabled ? "已保存" : "已禁用"));
+    }
+  } catch (err) {
+    if (f.isConnected) failure(err);
+  } finally {
+    buttons.forEach(b => b.disabled = false);
+    button.textContent = old;
+  }
+}
+
 function settings() {
   const c = state.settings;
   return (
@@ -517,17 +632,10 @@ function settings() {
       .join(
         "",
       )}</div><div class="row line"><p>套餐占用取可识别的 CPU、单网卡上下行配额占用中的最大值。</p><div class="spacer"></div><button class="primary">保存设置</button></div></form></section>
-  <section class="card">${head("外部服务")}<div class="list">${[
-    ["ai", "兼容 OpenAI 的模型", "AI_BASE_URL · AI_MODEL · AI_API_KEY"],
-    ["tg", "Telegram Bot", "TG_TOKEN · TG_USER_ID · 私聊 /help 获取命令"],
-    ["dav", "WebDAV 备份", "DAV_URL · DAV_USER · DAV_PASSWORD"],
-  ]
-    .map(
-      ([k, v, d]) =>
-        `<div class="line row"><div><b>${v}</b><small>${d}</small></div><div class="spacer"></div>${tag(state.services[k] ? "已配置" : "未配置", state.services[k] ? "" : "gray")}</div>`,
-    )
-    .join("")}</div></section>
-  <section class="card">${head("数据管理")}<div class="row line"><div><b>上传一致性快照</b><small>上次成功：${c.backup_ts ? date(c.backup_ts) : "暂无记录"}</small></div><div class="spacer"></div>${btn("立即备份", "backup")}</div><div class="row line"><div><b>清除历史数据</b><small>保留节点、最新快照、活动事件、操作日志和配置。</small></div><div class="spacer"></div>${btn("清除历史", "purge", "", "danger")}</div></section>
+  <section class="card">${head("外部服务")}<div class="list">${Object.entries(integrations).map(([id, info]) =>
+    `<div class="line row service-row"><div><b>${info.title}</b><small>${info.summary}</small></div><div class="spacer"></div>${tag(state.services[id] ? "已配置" : "未配置", state.services[id] ? "" : "gray")}${btn(state.services[id] ? "编辑" : "配置", "integration", id)}</div>`
+  ).join("")}</div></section>
+  <section class="card">${head("数据管理")}<div class="row line"><div><b>上传一致性快照</b><small>上次成功：${c.backup_ts ? date(c.backup_ts) : "暂无记录"}</small></div><div class="spacer"></div>${state.services.dav ? btn("立即备份", "backup") : btn("配置 WebDAV", "integration", "dav")}</div><div class="row line"><div><b>清除历史数据</b><small>保留节点、最新快照、活动事件、操作日志和配置。</small></div><div class="spacer"></div>${btn("清除历史", "purge", "", "danger")}</div></section>
   <section class="card">${head("最近操作")}${state.logs.map((r) => `<div class="line row"><small>${date(r.ts)}</small>${esc(r.action)}</div>`).join("") || empty("暂无操作记录")}</section>`
   );
 }
@@ -551,7 +659,10 @@ $("#theme").onclick = () => {
   if ($("#night")) $("#night").checked = localStorage.theme === "dark";
 };
 $("#close").onclick = () => modal.close();
-modal.onclose = () => $("#modal").replaceChildren();
+modal.onclose = () => {
+  $("#modal").replaceChildren();
+  if (state && page === "agents") refresh();
+};
 document.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-action]");
   if (!b) return;
@@ -585,6 +696,37 @@ document.addEventListener("click", async (e) => {
       case "review":
         review(id);
         return;
+      case "copy": {
+        const el = document.getElementById(id);
+        try {
+          await navigator.clipboard.writeText(el.textContent);
+          b.textContent = "已复制";
+          setTimeout(() => b.textContent = "复制", 1800);
+        } catch {
+          window.getSelection().selectAllChildren(el);
+          b.textContent = "请手动复制";
+        }
+        return;
+      }
+      case "verify": {
+        const fresh = await api("dashboard"), current = fresh.nodes.find(x=>x.id === +id);
+        if (!current) throw Error("节点已被移除");
+        state = fresh;
+        render();
+        const age = current.seen ? Math.max(0, fresh.ts-current.seen) : null;
+        show(`<h2>${esc(current.name)} · ${current.online ? "连接正常" : "未收到近期上报"}</h2><p>最近认证上报：${date(current.seen)}${age == null ? "" : `（${age} 秒前）`}。在线判定窗口为 ${Math.max(60,current.interval*3+15)} 秒。</p><p>${current.online ? `主控已接收 ${current.instances.length} 个实例的快照。` : "请检查被控服务、主控域名解析、证书和配对状态。"}</p>${commandBox("sudo iaudit probe", "verify-command")}`);
+        return;
+      }
+      case "rename":
+        form("rename", "重命名节点", `<input type="hidden" name="id" value="${n.id}"><label>新名称<input name="name" value="${esc(n.name)}" maxlength="48" required></label><small>不改变历史记录和令牌。尚未使用的重新绑定码会失效。</small>`, "保存名称");
+        return;
+      case "rebind":
+        form("rebind", "重新绑定", `<input type="hidden" name="id" value="${n.id}"><p>保留节点 ID、周期及历史。新码兑换后旧令牌失效，当前快照重置。仅为同一宿主机使用；替换机器请添加新节点。</p><label>输入 ${esc(n.name)} 确认<input name="confirm" required></label>`, "生成重新绑定码");
+        return;
+      case "cancelPair":
+        await api("pair/cancel", state.pending[+id]);
+        toast("配对码已取消");
+        break;
       case "pair":
         form(
           "pair",
@@ -621,6 +763,12 @@ document.addEventListener("click", async (e) => {
         await api("ack", { id: +id });
         toast("已确认事件");
         break;
+      case "integration":
+        await editIntegration(id);
+        return;
+      case "disableIntegration":
+        show(`<h2>禁用 ${integrations[id].title}？</h2><p>将移除该服务的配置及密钥，重新启用需要再次填写。不删除已有报告或远端备份。</p><form id="integration" data-service="${id}"><button class="danger" value="disable">确认禁用</button></form>`);
+        return;
       case "backup":
         b.disabled = true;
         b.textContent = "备份中…";
@@ -641,27 +789,31 @@ document.addEventListener("click", async (e) => {
 document.addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target,
+    formId = f.getAttribute("id"),
     d = Object.fromEntries(new FormData(f)),
     b = f.querySelector("button"),
     old = b.textContent;
+  if (formId === "integration") return updateIntegration(f, e.submitter || b, d);
   b.disabled = true;
   b.textContent = "处理中…";
   try {
-    switch (f.id) {
+    switch (formId) {
       case "sign":
         await api("login", d);
         f.reset();
         $("#error").textContent = "";
         break;
+      case "rename":
+        await api("node", {id: +d.id, name: d.name});
+        break;
+      case "rebind":
       case "pair": {
-        const res = await api("pair", d);
-        show(
-          "<h2>配对码已生成</h2><p>10 分钟内有效，仅显示一次。在被控端以 root 执行：</p><code>" +
-            agentCommand() +
-            "</code><p>将下方配对码粘贴到终端提示中：</p><code>" +
-            esc(res.code) +
-            "</code>",
-        );
+        const rebound = formId === "rebind";
+        const res = await api(formId, rebound ? {id: +d.id, confirm: d.confirm} : d);
+        show(`<h2>${esc(rebound ? d.confirm : d.name)} · 配对码已生成</h2>
+          <p>10 分钟内仅可使用一次。${rebound ? "在已安装 Agent 的原被控执行下方命令；若为重装系统，请使用完整安装命令。" : "在被控端以 root 执行安装命令。"}</p>
+          ${commandBox(rebound ? "sudo iaudit rebind" : agentCommand(), "pair-install")}
+          <p>将下方配对码粘贴到终端提示中。关闭后不再显示。</p>${commandBox(esc(res.code), "pair-secret")}`);
         return;
       }
       case "config":
@@ -688,9 +840,9 @@ document.addEventListener("submit", async (e) => {
     }
     modal.close();
     await refresh();
-    if (f.id !== "sign") toast("操作完成");
+    if (formId !== "sign") toast("操作完成");
   } catch (err) {
-    if (f.id === "sign") $("#error").textContent = err.message;
+    if (formId === "sign") $("#error").textContent = err.message;
     else failure(err);
   } finally {
     b.disabled = false;
@@ -713,7 +865,8 @@ document.addEventListener("change", (e) => {
     localStorage.pause = e.target.checked ? "no" : "yes";
     return;
   }
-  if (id === "sort") sort = value;
+  if (id === "agent-select") selected = +value;
+  else if (id === "sort") sort = value;
   else if (id === "filter") filter = value;
   else if (id === "severity") severity = value;
   else if (id === "phase") phase = value;

@@ -8,7 +8,8 @@ import re
 import secrets
 import sys
 import tempfile
-from urllib.parse import urlsplit
+from audit import integrations
+from audit.integrations import https, user_id
 
 
 def domain(value):
@@ -18,13 +19,6 @@ def domain(value):
             not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', x) for x in labels)):
         raise ValueError('请输入完整域名，不含协议、端口和路径')
     return value
-
-
-def https(value):
-    url = urlsplit(value)
-    if url.scheme != 'https' or not url.hostname or url.username or url.query or url.fragment:
-        raise ValueError('请使用 HTTPS 地址，不含账户、查询参数及锚点')
-    return value.rstrip('/')
 
 
 def ask(label, validate=str, hidden=False, current=None):
@@ -78,10 +72,21 @@ def set_password(settings, keep=False):
     settings.pop('ADMIN_PASSWORD', None)
 
 
+def split_settings(folder, settings):
+    target = folder / 'integrations' / 'settings.json'
+    if target.parent.is_dir():
+        separate = {k: settings.pop(k) for k in integrations.KEYS if k in settings}
+        save(target, json.dumps(separate), 10001)
+
+
 def update_password(folder, migrate=False):
     path = folder / 'config.json'
     settings = json.loads(path.read_text(encoding='utf8'))
     if migrate:
+        if integrations.KEYS.intersection(settings) and (folder / 'integrations').is_dir():
+            settings.update(integrations.load(folder / 'integrations' / 'settings.json', settings))
+            split_settings(folder, settings)
+            save(path, json.dumps(settings), 10001)
         if 'ADMIN_PASSWORD' not in settings:
             return
         password = settings.pop('ADMIN_PASSWORD')
@@ -97,6 +102,7 @@ def configure(folder):
     env = folder / 'compose.env'
     file = folder / 'config.json'
     settings = json.loads(file.read_text(encoding='utf8')) if file.exists() else {}
+    settings.update(integrations.load(folder / 'integrations' / 'settings.json', settings))
     values = dict(line.split('=',1) for line in env.read_text().splitlines()) if env.exists() else {}
     print('主控设置 · 请先将域名的 A/AAAA 解析指向此机器，放行 TCP 80 和 443。')
     values['AUDIT_DOMAIN'] = ask('审计域名（例如 audit.example.com）', domain, current=values.get('AUDIT_DOMAIN'))
@@ -116,13 +122,8 @@ def configure(folder):
             for key, prompt, check in fields:
                 settings[key] = ask(prompt,check,key.endswith(('PASSWORD','TOKEN','KEY')),settings.get(key))
     save(env,''.join(f'{k}={v}\n' for k,v in values.items()))
+    split_settings(folder, settings)
     save(file,json.dumps(settings),10001)
-
-
-def user_id(value):
-    if not re.fullmatch('[1-9][0-9]{0,15}',value) or int(value) > 2**53:
-        raise ValueError('请输入有效的用户 ID')
-    return value
 
 
 if __name__ == '__main__':

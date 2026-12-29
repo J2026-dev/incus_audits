@@ -237,9 +237,14 @@ class Contract(unittest.TestCase):
                 req('/api/v1/login',401,{'password':'test'})
                 headers['X-Audit']='1'
                 req('/api/v1/login',401,{'password':'incorrect'})
-                for route in ('network', 'backup', 'settings', 'pair'):
+                req('/api/v1/integrations',401)
+                for route in ('network', 'backup', 'settings', 'pair', 'integrations', 'rebind', 'pair/cancel'):
                     req('/api/v1/' + route, 401, {})
                 req('/api/v1/login',200,{'password':'test'})
+                api.services.file = Path(tmp)/'settings.json'
+                req('/api/v1/integrations',200,dict(service='tg',action='save',fields=dict(TG_USER_ID='123',TG_TOKEN='123:fake-token')))
+                self.assertEqual(req('/api/v1/integrations',200)['tg'], {'TG_USER_ID':'123', 'has_secret':True})
+                self.assertNotIn('fake-token', str(req('/api/v1/dashboard',200)))
                 code=req('/api/v1/pair',200,{'name':'one'})['code']
                 origin='http://127.0.0.1:'+str(api.server_port)
                 token=agent.post(origin,'/api/v1/enroll',code,{})['token']

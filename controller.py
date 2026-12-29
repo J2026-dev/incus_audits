@@ -13,7 +13,7 @@ import threading
 
 from audit import store as s
 from audit.services import Services
-from audit import VERSION, auth
+from audit import VERSION, auth, integrations
 
 
 class Controller(ThreadingHTTPServer):
@@ -86,6 +86,9 @@ class Handler(BaseHTTPRequestHandler):
                 with s.connect(app.path) as db:
                     db.execute('SELECT 1').fetchone()
                 return self.send({'ok': True})
+            if path == '/api/v1/integrations':
+                self.session()
+                return self.send(integrations.public(app.services.env))
             if path == '/api/v1/dashboard':
                 self.session()
                 with s.connect(app.path) as db:
@@ -117,6 +120,9 @@ class Handler(BaseHTTPRequestHandler):
             with app.lock:
                 app.sessions.pop(sid, None)
             return self.send({}, cookie='')
+        if path == '/api/v1/integrations':
+            s.require(not app.demo, '演示模式不保存凭据，也不会连接外部服务')
+            return self.send(app.services.configure(data))
         if path == '/api/v1/network':
             with s.connect(app.path) as db:
                 return self.send(s.network(db, data))
@@ -128,6 +134,13 @@ class Handler(BaseHTTPRequestHandler):
             with s.connect(app.path, True) as db:
                 if path == '/api/v1/pair':
                     result['code'] = s.issue(db, data['name'])
+                elif path == '/api/v1/rebind':
+                    result['code'] = s.rebind(db, data)
+                elif path == '/api/v1/pair/cancel':
+                    name = s.text(data['name'], 48)
+                    s.require(db.execute('DELETE FROM pairing WHERE name=? AND expires=?',
+                                         (name, s.number(data['expires']))).rowcount, '配对码已变更或已使用')
+                    s.log(db, '取消配对码 · ' + name)
                 elif path == '/api/v1/node':
                     s.update_node(db, data)
                 elif path == '/api/v1/ack':

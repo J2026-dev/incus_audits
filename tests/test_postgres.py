@@ -22,10 +22,11 @@ class PostgreSQL(unittest.TestCase):
             s.issue(db,'pending')
             s.configure(db,{'disk':70})
             for i in range(2):
-                s.report(db,token,dict(arch='x86_64',version='test',sampled=s.now(),instances=[dict(
+                s.report(db,token,dict(arch='x86_64',version='test',sampled=s.now(),host=dict(cpu=42),instances=[dict(
                     name='demo',project='default',status='Running',disk=8,disk_total=10,tcp=25+i,rx_bytes=9,tx_bytes=3)]))
             s.maintain(db)
             data = s.dashboard(db)
+            self.assertEqual(data['nodes'][0]['host']['cpu'],42)
             self.assertEqual(data['events'][0]['hits'],2)
             self.assertEqual(sum(x['rx'] for x in data['trend']),18)
             self.assertIn('series',evidence(db,1,'default/demo','hour')[1])

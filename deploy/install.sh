@@ -68,6 +68,7 @@ for port in (80,443):
         except OSError: raise SystemExit(f'TCP {port} 已占用，未修改当前 Web 服务。')
 PY
     fi
+    install -d -m 700 -o 10001 -g 10001 "$conf/integrations"
     if [[ $upgrade == no ]]; then
         python3 -B -m deploy.wizard "$conf"
     else

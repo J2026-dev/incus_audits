@@ -14,9 +14,10 @@ import random
 import re
 import socket
 import time
+import tempfile
 from urllib.parse import urlsplit
 
-VERSION = '0.2.0'
+VERSION = '0.3.0'
 SOCKET = os.getenv('IA_INCUS_SOCKET', '/var/lib/incus/unix.socket')
 
 
@@ -165,6 +166,68 @@ def delta(current, previous):
         return current - previous
 
 
+class HostSampler:
+    """Host counters, independent of instance totals and the agent's network namespace."""
+    def __init__(self, root=Path('/proc'), disk='/'):
+        self.root, self.disk = root, disk
+        self.cpu = self.net = None
+
+    def collect(self):
+        out = {}
+        for fn in (self.processor, self.memory, self.filesystem, self.network, self.system_load, self.uptime):
+            try:
+                fn(out)
+            except (OSError, ValueError, IndexError, KeyError, StopIteration):
+                continue  # Unavailable host metrics must not interrupt container reporting.
+        out['tcp'] = socket_count(1, 'tcp', self.root)
+        return out
+
+    def processor(self, out):
+        lines = (self.root / 'stat').read_text().splitlines()
+        ticks = [int(x) for x in lines[0].split()[1:9]]  # guest time already included in user/nice
+        total, idle = sum(ticks), ticks[3] + ticks[4]
+        out['cores'] = sum(bool(re.match(r'^cpu\d+ ', row)) for row in lines)
+        if self.cpu:
+            elapsed, rest = total - self.cpu[0], idle - self.cpu[1]
+            if elapsed > 0 and 0 <= rest <= elapsed:
+                out['cpu'] = round(100 * (elapsed - rest) / elapsed, 2)
+        self.cpu = total, idle
+
+    def memory(self, out):
+        mem = {key.rstrip(':'): int(value) * 1024 for key, value, *_ in
+               (line.split() for line in (self.root / 'meminfo').read_text().splitlines())}
+        out.update(memory_total=mem['MemTotal'], memory=max(0, mem['MemTotal'] - mem['MemAvailable']))
+        out.update(swap_total=mem['SwapTotal'], swap=max(0, mem['SwapTotal'] - mem['SwapFree']))
+
+    def filesystem(self, out):
+        fs = os.statvfs(self.disk)
+        out.update(disk_total=fs.f_blocks * fs.f_frsize, disk=(fs.f_blocks - fs.f_bfree) * fs.f_frsize)
+
+    def system_load(self, out):
+        a, b, c = (self.root / 'loadavg').read_text().split()[:3]
+        out.update(load1=float(a), load5=float(b), load15=float(c))
+
+    def uptime(self, out):
+        out['uptime'] = int(float((self.root / 'uptime').read_text().split()[0]))
+
+    def network(self, out):
+        net = self.root / '1/net'
+        routes = [row.split() for row in (net / 'route').read_text().splitlines()[1:]]
+        defaults = [(int(r[6]), r[0]) for r in routes if r[1] == r[7] == '00000000' and int(r[3], 16) & 1]
+        if not defaults:
+            routes = [row.split() for row in (net / 'ipv6_route').read_text().splitlines()]
+            defaults = [(int(r[5], 16), r[-1]) for r in routes if r[1] == '00' and r[-1] != 'lo']
+        interface = min(defaults)[1]
+        counters = next(row.rsplit(':', 1)[1].split() for row in (net / 'dev').read_text().splitlines()
+                        if row.rsplit(':', 1)[0].strip() == interface)
+        now, rx, tx = time.monotonic(), int(counters[0]), int(counters[8])
+        if self.net and self.net[0] == interface:
+            elapsed = now - self.net[1]
+            if elapsed > 0 and rx >= self.net[2] and tx >= self.net[3]:
+                out.update(rx_rate=round((rx-self.net[2])/elapsed, 2), tx_rate=round((tx-self.net[3])/elapsed, 2))
+        self.net = interface, now, rx, tx
+
+
 class Sampler:
     def __init__(self, sock=SOCKET, connections=True, proc_root=Path('/proc')):
         self.proc_root = proc_root
@@ -252,6 +315,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=Path, default=Path('/etc/incus-audits/agent.json'))
     parser.add_argument('--pair', metavar='URL')
+    parser.add_argument('--rebind', action='store_true')
     parser.add_argument('--record-peers', action='store_true')
     parser.add_argument('--socket', default=SOCKET)
     parser.add_argument('--detect-socket', nargs='+')
@@ -263,6 +327,19 @@ def main():
     if args.detect_socket:
         print(detect_socket(args.detect_socket))
         return
+    if args.rebind:
+        config = json.loads(args.config.read_text())
+        code = getpass.getpass('新的配对码: ').strip()
+        tmp = tempfile.NamedTemporaryFile('w', dir=args.config.parent, delete=False)
+        try:
+            with tmp:
+                result = post(config['url'], '/api/v1/enroll', code, {})
+                config['token'] = result['token']
+                json.dump(config, tmp)
+            os.replace(tmp.name, args.config)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+        return
     if args.pair:
         os.umask(0o077)
         if args.config.exists():
@@ -273,13 +350,14 @@ def main():
             json.dump(dict(url=args.pair, token=result['token'], record_peers=args.record_peers), f)
         return
     sampler = Sampler(args.socket, not args.no_connections, args.proc_root)
+    host = HostSampler(args.proc_root, os.getenv('IA_DISK_ANCHOR', '/'))
     if args.probe:
         import hashlib
         rows = sampler.collect()
         keys = sorted((r['project'], r['name'], r['status']) for r in rows)
         running = [r for r in rows if r['status'] == 'Running']
         readable = sum(r.get('tcp') is not None and r.get('udp') is not None for r in running)
-        print(json.dumps({'count': len(keys), 'running': len(running), 'readable': readable,
+        print(json.dumps({'host': host.collect(), 'count': len(keys), 'running': len(running), 'readable': readable,
                           'inventory': hashlib.sha256(json.dumps(keys).encode()).hexdigest()}))
         return
     config = json.loads(args.config.read_text())
@@ -289,7 +367,8 @@ def main():
         try:
             rows = sampler.collect()
             result = post(config['url'], '/api/v1/report', config['token'], dict(
-                instances=rows, sampled=int(time.time()), version=VERSION, arch=platform.machine()))
+                instances=rows, sampled=int(time.time()), version=VERSION, arch=platform.machine(),
+                host=dict(host.collect(), mode=os.getenv('IA_AGENT_MODE', 'native'), record_peers=sampler.record_peers)))
             if args.once:
                 print(f'Reported {len(rows)} containers')
                 return

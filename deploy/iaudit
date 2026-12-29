@@ -57,6 +57,30 @@ case $cmd in
                 *) "${dc[@]}" "$cmd";;
             esac
         fi;;
+    rebind|uninstall-agent)
+        [[ $mode == docker || $mode == native ]] || { echo '该命令仅限被控'; exit 1; }
+        if [[ $cmd == rebind ]]; then
+            if [[ $mode == docker ]]; then
+                "${dc[@]}" run --rm --no-deps -v "$conf/sampler:/pair:rw" agent --config /pair/agent.json --rebind
+                "${dc[@]}" up -d --force-recreate --wait
+            else
+                python3 -B agent.py --config "$conf/sampler/agent.json" --rebind
+                systemctl restart "$unit"
+            fi
+            echo '已替换本机配对凭据，请在主控验证连接。'
+        else
+            read -rp '仅移除本机 Agent 服务、配对令牌和快捷命令，保留源码、Docker 与 Incus。输入 REMOVE 确认：' confirm
+            [[ $confirm == REMOVE ]] || exit 1
+            if [[ $mode == docker ]]; then
+                "${dc[@]}" down
+            else
+                systemctl disable --now "$unit"
+                rm -f -- "/etc/systemd/system/$unit"
+                systemctl daemon-reload
+            fi
+            rm -f -- "$conf/sampler/agent.json" "$conf/agent-socket.env" "$conf/mode" /usr/local/bin/iaudit
+            echo '本机 Agent 已移除。请回主控解绑节点，吊销旧令牌。'
+        fi;;
     update)
         if [[ $mode == controller ]]; then "$0" backup; fi
         if [[ -s $conf/source ]]; then
@@ -85,6 +109,11 @@ PY
 import json,sys
 host,agent=map(json.loads,sys.argv[1:])
 print('实例',agent['count'],'运行中',agent['running'],'可读取 TCP/UDP',agent['readable'])
+stats=agent.get('host', {})
+print('宿主机逻辑核心',stats.get('cores','—'),'内存容量',stats.get('memory_total','—'),'文件系统容量',stats.get('disk_total','—'))
+for key in ('cores','memory_total','disk_total'):
+    if stats.get(key) != host.get('host',{}).get(key):
+        print('注意：宿主机与 Agent 读取到的容量不同，请检查挂载或命名空间：', key)
 if host['inventory'] != agent['inventory']:
     raise SystemExit('宿主机与 Agent 实例清单不一致，请检查 Incus socket 或在实例状态稳定后重试。')
 if agent['running'] != agent['readable']:
@@ -111,7 +140,7 @@ PY
                 "${dc[@]}" exec -T postgres pg_restore --list < "$path" >/dev/null
                 echo "备份已验证：$path";;
             dav)
-                "${dc[@]}" exec -T api python -B -c 'import json; from audit.services import Services; print(Services(None,json.load(open("/run/ia/config.json"))).backup())';;
+                "${dc[@]}" exec -T api python -B -c 'from audit.services import Services; print(Services(None).backup())';;
             restore)
                 file=${2:?请指定来自可信主控的绝对路径 .dump 文件}
                 [[ $file == /* && -f $file ]] || exit 1
@@ -123,5 +152,5 @@ PY
                 "$0" backup
                 "${dc[@]}" exec -T postgres pg_restore -U postgres --role=auditor --no-owner --no-acl --clean --if-exists --single-transaction --exit-on-error -d incusaudits < "$file";;
         esac;;
-    *) echo 'iaudit status | start | stop | restart | logs | update | probe | config | passwd | backup | dav | restore /绝对路径.dump'; exit 1;;
+    *) echo 'iaudit status | start | stop | restart | logs | update | probe | rebind | uninstall-agent | config | passwd | backup | dav | restore /绝对路径.dump'; exit 1;;
 esac

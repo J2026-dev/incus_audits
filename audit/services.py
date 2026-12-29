@@ -13,19 +13,26 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from . import store as s
+from . import integrations, store as s
 from .database import dump_postgres
 
 LEVELS = {'snapshot': 0, 'hour': 3600, 'day': 86400}
 
 
-def request(url, data, headers=None, size=None):
+def dav_headers(env):
+    auth = base64.b64encode((env['DAV_USER'] + ':' + env['DAV_PASSWORD']).encode()).decode()
+    return {'Authorization': 'Basic ' + auth}
+
+
+def request(url, data, headers=None, size=None, method=None):
     u = urlsplit(url)
     s.require(u.scheme == 'https' and u.hostname and not u.username and not u.fragment and not u.query,
               '外部服务需要不含凭据与查询参数的 HTTPS 地址')
     conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=120 if size else 45)
     try:
-        if size:
+        if method == 'PROPFIND':
+            conn.request('PROPFIND', u.path, headers={**headers, 'Depth': '0', 'Content-Length': '0'})
+        elif size:
             conn.request('PUT', u.path, data, {**headers, 'Content-Length': str(size),
                                               'Content-Type': 'application/octet-stream'})
         else:
@@ -34,6 +41,10 @@ def request(url, data, headers=None, size=None):
         response = conn.getresponse()
         if not 200 <= response.status < 300:
             raise OSError(f'HTTP {response.status}')  # Never follow a redirect carrying a secret.
+        if method == 'PROPFIND':
+            if response.status != 207:
+                raise OSError('Expected DAV multistatus')
+            return None
         return None if size else json.loads(response.read(2_000_000))
     finally:
         conn.close()
@@ -108,17 +119,67 @@ def telegram_command(db, message, allowed):
 class Services:
     def __init__(self, path, env=None):
         self.path = Path(path) if path is not None else None
-        self.env = os.environ if env is None else env
+        source = os.environ if env is None else env
+        self.file = source.get('INTEGRATIONS_FILE')
+        self.env = integrations.load(self.file, source)
+        self.config_lock = threading.Lock()
         self.backup_lock = threading.Lock()
         self.ai_lock = threading.Lock()
-        self.enabled = {key: all(self.env.get(k) for k in keys) for key, keys in {
-            'ai': ['AI_BASE_URL', 'AI_API_KEY', 'AI_MODEL'],
-            'dav': ['DAV_URL', 'DAV_USER', 'DAV_PASSWORD'],
-            'tg': ['TG_TOKEN', 'TG_USER_ID']}.items()}
         if self.enabled['tg']:
             s.number(int(self.env['TG_USER_ID']), 1)
 
+    @property
+    def enabled(self):
+        env = self.env
+        return {k: all(env.get(field) for field in keys) for k, keys in integrations.FIELDS.items()}
+
+    def configure(self, data):
+        group, action = data.get('service'), data.get('action')
+        s.require(group in integrations.FIELDS and action in ('save', 'test', 'disable'))
+        if action == 'test':
+            fields = integrations.proposed(self.env, group, data.get('fields'))
+            return self.test_connection(group, fields)
+        with self.config_lock:
+            if action == 'disable':
+                fields = {}
+                s.require(data.get('confirm') == group, '请确认禁用服务')
+            else:
+                fields = integrations.proposed(self.env, group, data.get('fields'))
+            updated = {k: v for k, v in self.env.items() if k not in integrations.FIELDS[group]} | fields
+            with s.connect(self.path, True) as db:
+                if group == 'tg' and updated != self.env:
+                    s.put(db, 'offset', 0)
+                    db.execute('DELETE FROM outbox')
+                s.log(db, ('禁用' if action == 'disable' else '更新') + '外部服务 · ' + integrations.NAMES[group])
+                integrations.save(self.file, updated)
+            self.env = updated
+        return {'enabled': self.enabled[group]}
+
+    @staticmethod
+    def test_connection(group, fields):
+        try:
+            if group == 'ai':
+                reply = request(fields['AI_BASE_URL'] + '/chat/completions',
+                                {'model': fields['AI_MODEL'], 'messages': [{'role': 'user', 'content': 'Reply only OK.'}]},
+                                {'Authorization': 'Bearer ' + fields['AI_API_KEY']})
+                if not reply['choices'][0]['message']['content'].strip():
+                    raise ValueError
+                return {'message': '模型已返回文本，未发送审计数据。'}
+            if group == 'tg':
+                reply = request('https://api.telegram.org/bot' + fields['TG_TOKEN'] + '/sendMessage',
+                                {'chat_id': int(fields['TG_USER_ID']), 'text': 'Incus Audits · 通知测试成功'})
+                if not reply['ok']:
+                    raise ValueError
+                return {'message': '已向指定私聊发送测试消息。'}
+            request(fields['DAV_URL'] + '/', None, dav_headers(fields), method='PROPFIND')
+            return {'message': '目录可访问。保存后请用「立即备份」验证写入权限。'}
+        except Exception:
+            raise ValueError({'ai': '测试失败，请核对地址、模型名称、密钥及额度。',
+                              'tg': '发送失败，请检查 Token、私聊 ID，并先向机器人发送 /start。',
+                              'dav': '目录检查失败，请核对地址、账户、应用密码和 PROPFIND 权限。'}[group]) from None
+
     def analyze(self, data):
+        env = self.env
         s.require(self.enabled['ai'], '请先配置模型服务')
         s.require(self.ai_lock.acquire(False), '正在生成其他审计报告，请稍后再试')
         try:
@@ -128,10 +189,10 @@ class Services:
             prompt = ('仅根据匿名容器指标用中文给出风险等级、证据、局限和不影响业务的排查建议。'
                       'CPU 为单核百分比，容量与流量为字节，rate 为字节/秒，TCP 为已建立连接数，UDP 为套接字数。'
                       '不得凭资源使用量断定违规。缺失不等于零。短期分析关注突增，全天分析关注持续性与周期。')
-            body = {'model': self.env['AI_MODEL'], 'messages': [dict(role='system', content=prompt),
+            body = {'model': env['AI_MODEL'], 'messages': [dict(role='system', content=prompt),
                     dict(role='user', content=json.dumps(payload))]}
-            result = request(self.env['AI_BASE_URL'].rstrip('/') + '/chat/completions', body,
-                             {'Authorization': 'Bearer ' + self.env['AI_API_KEY']})
+            result = request(env['AI_BASE_URL'].rstrip('/') + '/chat/completions', body,
+                             {'Authorization': 'Bearer ' + env['AI_API_KEY']})
             content = result['choices'][0]['message']['content']
             s.require(isinstance(content, str) and content.strip(), '模型未返回文本')
             with s.connect(self.path, True) as db:
@@ -142,6 +203,7 @@ class Services:
             self.ai_lock.release()
 
     def backup(self):
+        env = self.env
         s.require(self.enabled['dav'], '请先配置 WebDAV')
         s.require(self.backup_lock.acquire(False), '备份进行中')
         try:
@@ -166,10 +228,9 @@ class Services:
                     finally:
                         src.close()
                         dest.close()
-                auth = base64.b64encode((self.env['DAV_USER'] + ':' + self.env['DAV_PASSWORD']).encode()).decode()
                 with path.open('rb') as f:
-                    request(self.env['DAV_URL'].rstrip('/') + '/' + name, f,
-                            {'Authorization': 'Basic ' + auth, 'If-None-Match': '*'}, path.stat().st_size)
+                    request(env['DAV_URL'].rstrip('/') + '/' + name, f,
+                            {**dav_headers(env), 'If-None-Match': '*'}, path.stat().st_size)
             with s.connect(self.path, True) as db:
                 s.put(db, 'backup_ts', s.now())
                 s.log(db, 'WebDAV 备份完成 · ' + name)
@@ -181,30 +242,37 @@ class Services:
         finally:
             self.backup_lock.release()
 
-    def telegram(self, method, **data):
-        res = request('https://api.telegram.org/bot' + self.env['TG_TOKEN'] + '/' + method, data)
+    def telegram(self, method, token, **data):
+        res = request('https://api.telegram.org/bot' + token + '/' + method, data)
         if not res['ok']:
             raise OSError('Telegram error')
         return res['result']
 
     def poll(self):
-        user = int(self.env['TG_USER_ID'])
+        env = self.env
+        if not env.get('TG_TOKEN') or not env.get('TG_USER_ID'):
+            return
+        user, token = int(env['TG_USER_ID']), env['TG_TOKEN']
         with s.connect(self.path) as db:
             cfg = s.settings(db)
             pending = s.records(db, 'SELECT * FROM outbox ORDER BY id LIMIT 8')
         for row in pending:
+            if env is not self.env:
+                return
             if row['ts'] >= max(cfg.get('mute', 0), s.now() - 900):
-                self.telegram('sendMessage', chat_id=user, text=row['body'])
+                self.telegram('sendMessage', token, chat_id=user, text=row['body'])
             with s.connect(self.path, True) as db:
                 db.execute('DELETE FROM outbox WHERE id=?', (row['id'],))
-        updates = self.telegram('getUpdates', offset=cfg.get('offset', 0), timeout=3, allowed_updates=['message'])
+        updates = self.telegram('getUpdates', token, offset=cfg.get('offset', 0), timeout=3, allowed_updates=['message'])
         for item in updates:
-            with s.connect(self.path, True) as db:
+            with self.config_lock, s.connect(self.path, True) as db:
+                if env is not self.env:
+                    return
                 msg = item.get('message', {})
                 reply = telegram_command(db, msg, user) if msg.get('date', 0) > s.now() - 300 else None
                 s.put(db, 'offset', item['update_id'] + 1)
             if reply:
-                self.telegram('sendMessage', chat_id=user, text=reply)
+                self.telegram('sendMessage', token, chat_id=user, text=reply)
 
     def tick(self):
         with s.connect(self.path, True) as db:
@@ -232,5 +300,4 @@ class Services:
                     time.sleep(10)
                 time.sleep(delay)
         threading.Thread(target=run, args=(self.tick, 30), daemon=True).start()
-        if self.enabled['tg']:
-            threading.Thread(target=run, args=(self.poll, 1), daemon=True).start()
+        threading.Thread(target=run, args=(self.poll, 1), daemon=True).start()
