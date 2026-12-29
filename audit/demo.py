@@ -30,13 +30,14 @@ def seed(path):
                              info=dict(image='Debian 13', pool='pool-01', quota='20GiB', cpu_limit='2', network='eth0 · incusbr0'),
                              ips=[f'192.0.2.{j*20+i+2}'], cpu=rng.randrange(8, 145), memory=rng.randrange(2, 18)*10**8,
                              memory_total=2**31, disk=(19 if not i and j == 3 else 4+i)*2**30, disk_total=20*2**30,
-                             tcp=rng.randrange(12, 200), udp=rng.randrange(1, 30), rx=(i+4)*10**9, tx=(i+2)*10**9,
+                             processes=31+i, syn=0, time_wait=2, listen=[22,443], listen_count=2, src_count=1, dst_count=1,
+                             src={"192.0.2.1": 3}, dst={"2001:db8::1": 2}, tcp_total=7, tcp=5, udp=rng.randrange(1, 30), rx=(i+4)*10**9, tx=(i+2)*10**9,
                              rx_rate=rng.randrange(15, 275)*1000, tx_rate=rng.randrange(5, 120)*1000,
                              rx_bytes=1800000, tx_bytes=600000)
                     rows.append(r)
                 if j == 0 or db.execute('SELECT 1 FROM nodes WHERE hash=?',(s.digest(token),)).fetchone() is None:
                     continue
-                s.report(db, token, dict(instances=rows, sampled=s.now(), arch='x86_64', version='0.1.0'))
+                s.report(db, token, dict(instances=rows, sampled=s.now(), arch='x86_64', version='0.2.0'))
     refresh()
 
     def loop():

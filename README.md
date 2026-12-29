@@ -4,18 +4,20 @@
 
 ## 首次安装
 
-在 Linux 主机执行。推荐具备 systemd、Python 3.10+ 和 Git 的 Debian 12/13 或 Ubuntu 22.04/24.04。请选择可信、已审查的仓库版本。首次安装命令：
+支持使用 systemd 的 Debian 12/13 和 Ubuntu 22.04/24.04。用 root 执行下方命令（普通用户先 `sudo -i`），仅运行可信源码。在线入口会自动安装缺失的 Git 和 CA 证书，检出到 `/opt/incus-audits-src`。若系统连 curl 或 CA 都没有，先执行 `apt-get update && apt-get install -y --no-remove curl ca-certificates`。
 
 ```bash
-sudo git clone https://github.com/J2026-dev/incus_audits.git /opt/incus-audits-src && sudo bash /opt/incus-audits-src/install.sh
+setup=$(curl -fsSL https://raw.githubusercontent.com/J2026-dev/incus_audits/main/install.sh) && bash -c "$setup" --
 ```
+
+向导按角色检测 Python 3.10+、SSL、CA 和 Docker 组件，列出缺项，经确认后用 APT 安装、启动并复查。新装 Docker 使用官方软件源。已有 `docker.io` 时仅尝试同发行版的插件，不替换引擎；源中缺少足够新的插件或包冲突时停止。原生 Agent 不装 Docker。已有 Incus 必须由开通平台管理，向导不会自动初始化它。
 
 已有源码时，在仓库根目录运行 `sudo bash install.sh`。主控和被控分别安装，同一台机器只选择一个角色。安装器不会删除已有 Incus、代理或数据库。
 
 ### 主控
 
 1. 准备专用域名，A/AAAA 正确解析，且公网可访问 TCP 80 和 443。若端口已占用先规划独立主控，不要覆盖原有站点。
-2. 选择 `1` 主控。已有 Docker 时复用 Docker Engine 和 Compose v2；没有 Docker 时，会询问是否通过官方软件源安装。需要支持 `docker compose up --wait` 的现代 Compose 插件。
+2. 选择 `1` 主控。自动检查 Docker Engine、Buildx 及支持 `docker compose up --wait-timeout` 的 Compose 插件。
 3. 输入域名（不带协议和路径）、管理员密码（至少 16 位），按需配置 WebDAV、AI 和 Telegram。密码在终端隐藏输入，数据库密码自动生成。不要把真实配置放入仓库。
 4. 安装器启动 `incusaudits-poastgresql`（PostgreSQL 17）、`incusaudits-api` 和 `incusaudits-frontend`。仅 Caddy 发布公网端口，自动申请并续期 HTTPS，证书保存在独立卷。首次签发可能需要等待，执行 `sudo iaudit probe` 检查，失败时查看日志及 DNS、端口。生产环境建议另加访问控制、限流与监控。
 5. 登录 `https://你的域名`，进入「Agent 管理 → 添加节点」获得 10 分钟内有效的一次性配对码。
@@ -23,7 +25,7 @@ sudo git clone https://github.com/J2026-dev/incus_audits.git /opt/incus-audits-s
 ### 被控
 
 ```bash
-sudo bash install.sh agent https://audit.example.com
+setup=$(curl -fsSL https://raw.githubusercontent.com/J2026-dev/incus_audits/main/install.sh) && bash -c "$setup" -- agent https://audit.example.com
 ```
 
 若未传入地址，向导会询问。被控主动通过 HTTPS 上报，不需要对审计主控开放 Incus 8443。首次配对时在提示下输入配对码，不在命令行传入令牌。默认 15 秒上报，管理端可调 5–300 秒。
@@ -36,6 +38,12 @@ sudo bash install.sh agent https://audit.example.com
 安装前运行探测：从宿主机和 Docker Agent 分别读取跨项目的本地实例，对项目、名称、状态摘要进行比对，并检查全部运行实例的 TCP/UDP 可读性。只有确实存在运行中容器时才可验证连接可见性。安装后用 `sudo iaudit probe` 重测。若 AppArmor、hidepid、用户命名空间或权限策略阻止读取，请先用原生方式验证；不要直接授予 privileged。Incus 重启替换 socket 后，若出现连接错误，执行 `sudo iaudit restart` 重新挂载。安装 Docker 本身可能影响宿主转发规则，业务机请先评估。
 
 **重要权限边界**：Incus 管理 socket 权限很高，`:ro` 仅约束挂载，不强制 API 只读。代码只发送 GET，不进入实例、不读容器文件或流量载荷、不执行模型建议。共享宿主 PID 空间会扩大可见范围，只在信任镜像时启用。Agent 不存历史数据库，不接收 shell 或控制容器的指令。采集使用有上限的套接字统计，CPU 默认限额为单核的 15%，内存上限 192 MiB，大规模节点请先压测。
+
+## 实例网络审计
+
+点击实例名称查看 TCP 非监听、已建立、握手中、TIME_WAIT、UDP 套接字、监听端口和资源峰值。按本地监听端口估计已建立连接的来源 / 去向；这是周期快照而不是逐包日志，短连接可能错过。默认仅计算不同地址数。经授权后可在被控配对时开启对端 IP 明细，每方向每次最多 16 个地址，历史按地址取并发峰值，最多展示 1024 个，绝不将地址或端口发送给模型。启用后数据库与备份含对端 IP，请限制访问与保留期。未提供 GeoIP 数据库时不推断地理位置。
+
+原始样本保留 1–336 小时（默认 24），历史查询不超过实际保留期。流量为上下行均可用的增量之和，缺测不补零。支持设置 CPU、内存百分比、进程数、TCP、磁盘、带宽及套餐阈值。安装 Docker 可能改变防火墙；在 Incus 宿主机首次安装且没有 Docker 配置时，向导设置 `ip-forward-no-drop`，不覆盖已有 daemon.json。
 
 ## 运维快捷命令
 

@@ -1,5 +1,8 @@
 """Read-only Incus sampler. This file is the entire agent distribution."""
 import argparse
+from collections import Counter
+import ipaddress
+import sys
 import getpass
 import http.client
 import json
@@ -13,7 +16,7 @@ import socket
 import time
 from urllib.parse import urlsplit
 
-VERSION = '0.1.0'
+VERSION = '0.2.0'
 SOCKET = '/var/lib/incus/unix.socket'
 
 
@@ -53,6 +56,55 @@ def socket_count(pid, proto, root=Path('/proc')):
         except (OSError, IndexError):
             return None
     return total
+
+
+def tcp_profile(pid, root=Path('/proc'), record_peers=False):
+    """Read namespace-local TCP tables once. Listener matching is directional estimation."""
+    if type(pid) is not int or pid <= 0:
+        return {}
+    folder = root / str(pid) / 'net'
+    listeners, established = set(), []
+    counts = dict(tcp=0, syn=0, time_wait=0, tcp_total=0)
+    for suffix in ('', '6'):
+        try:
+            with (folder / ('tcp' + suffix)).open('rb') as f:
+                next(f, None)
+                for i, line in enumerate(f):
+                    if i >= 50000:
+                        return {}
+                    local, remote, state = line.split(None, 4)[1:4]
+                    port = int(local.split(b':')[1], 16)
+                    if state == b'0A':
+                        listeners.add(port)
+                        continue
+                    counts['tcp_total'] += 1
+                    if state == b'01':
+                        established.append((port, remote.split(b':')[0]))
+                    elif state in (b'02', b'03', b'0C'):
+                        counts['syn'] += 1
+                    elif state == b'06':
+                        counts['time_wait'] += 1
+        except FileNotFoundError:
+            if not suffix or not folder.exists():
+                return {}
+        except (OSError, ValueError, IndexError):
+            return {}
+    counts['tcp'] = len(established)
+    counts['listen'] = sorted(listeners)[:128]
+    counts['listen_count'] = len(listeners)
+    peers = {'src': Counter(), 'dst': Counter()}
+    for port, addr in established:
+        peers['src' if port in listeners else 'dst'][addr] += 1
+    for key, addresses in peers.items():
+        counts[key + '_count'] = len(addresses)
+        if record_peers:
+            counts[key] = {}
+            for raw, n in addresses.most_common(16):
+                # /proc encodes each 32-bit word in host byte order.
+                packed = b''.join(int(raw[i:i+8], 16).to_bytes(4, sys.byteorder) for i in range(0, len(raw), 8))
+                address = ipaddress.ip_address(packed)
+                counts[key][str(getattr(address, 'ipv4_mapped', None) or address)] = n
+    return counts
 
 
 def available(value):
@@ -98,6 +150,7 @@ class Sampler:
         self.proc_root = proc_root
         self.sock, self.connections = sock, connections
         self.previous = {}
+        self.record_peers = False
 
     def collect(self):
         env = incus_get('/1.0', self.sock)['environment']
@@ -122,10 +175,11 @@ class Sampler:
             memory = state.get('memory') or {}
             disks = state.get('disk') or {}
             disk = disks.get(root) or {}
-            row.update(memory=available(memory.get('usage')), memory_total=size_bytes(row['info'].get('memory_limit')) or available(memory.get('total')) or None,
+            row.update(processes=available(state.get('processes')), memory=available(memory.get('usage')), memory_total=size_bytes(row['info'].get('memory_limit')) or available(memory.get('total')) or None,
                        disk=available(disk.get('usage')), disk_total=size_bytes(row['info'].get('quota')) or available(disk.get('total')) or None)
             if self.connections:
-                row.update(tcp=socket_count(pid, 'tcp', self.proc_root), udp=socket_count(pid, 'udp', self.proc_root))
+                row.update(tcp_profile(pid, self.proc_root, self.record_peers))
+                row['udp'] = socket_count(pid, 'udp', self.proc_root)
             interfaces = {k: v for k, v in (state.get('network') or {}).items()
                           if k != 'lo' and v.get('type') != 'loopback'}
             row['ips'] = [a['address'] for v in interfaces.values() for a in v.get('addresses') or []
@@ -178,6 +232,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=Path, default=Path('/etc/incus-audits/agent.json'))
     parser.add_argument('--pair', metavar='URL')
+    parser.add_argument('--record-peers', action='store_true')
     parser.add_argument('--socket', default=SOCKET)
     parser.add_argument('--no-connections', action='store_true')
     parser.add_argument('--proc-root', type=Path, default=Path('/proc'))
@@ -191,7 +246,7 @@ def main():
         code = getpass.getpass('配对码: ').strip()
         result = post(args.pair, '/api/v1/enroll', code, {})
         with args.config.open('x') as f:
-            json.dump(dict(url=args.pair, token=result['token']), f)
+            json.dump(dict(url=args.pair, token=result['token'], record_peers=args.record_peers), f)
         return
     sampler = Sampler(args.socket, not args.no_connections, args.proc_root)
     if args.probe:
@@ -204,6 +259,7 @@ def main():
                           'inventory': hashlib.sha256(json.dumps(keys).encode()).hexdigest()}))
         return
     config = json.loads(args.config.read_text())
+    sampler.record_peers = config.get('record_peers') is True
     backoff = 5
     while True:
         try:

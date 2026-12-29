@@ -53,10 +53,12 @@ const levels = { snapshot: "快照审计", hour: "1 小时趋势", day: "24 小�
 const fields = {
   quota_pct: "套餐占用率 (%)",
   cpu: "CPU 单核使用率 (%)",
+  memory_pct: "内存使用率 (%)",
+  processes: "进程数 (个)",
   disk: "系统盘使用率 (%)",
   tcp: "已建立 TCP 连接 (个)",
   mbps: "上下行合计 (Mbps)",
-  raw_hours: "明细保留 (1–168 小时)",
+  raw_hours: "明细保留 (1–336 小时)",
   trend_days: "趋势保留 (7–365 天)",
   event_days: "事件与报告 (1–365 天)",
   backup_hours: "自动备份 (小时，0 关闭)",
@@ -319,6 +321,67 @@ function instances() {
     ? `<table><thead><tr><th>容器 / 项目</th><th>CPU / 内存</th><th>系统盘</th><th>实时速率</th><th>连接</th><th>累计收发</th></tr></thead><tbody>${rows.map((r) => `<tr><td>${btn(esc(r.name), "detail", r.i, "link")}<small class="dot ${r.status === "Running" ? "" : "off"}">${esc(r.project)} · ${esc(r.ips[0] || r.status)}</small></td><td>${unit(r.cpu, "%")}<small>${bytes(r.memory)}</small></td><td>${bytes(r.disk)}<small>/ ${bytes(r.disk_total)}</small></td><td>↓ ${bytes(r.rx_rate)}/s<small>↑ ${bytes(r.tx_rate)}/s</small></td><td>TCP ${unit(r.tcp)}<small>UDP ${unit(r.udp)}</small></td><td>↓ ${bytes(r.rx)}<small>↑ ${bytes(r.tx)}</small></td></tr>`).join("")}</tbody></table>`
     : empty("没有匹配的容器");
 }
+function historyTable(result) {
+  if (!result.rows.length) return empty("所选时段还没有采样");
+  const span = (b, k) => `${unit(b[k + "_min"])} / ${unit(b[k])}`;
+  const rows = result.rows.map((b) => `<tr>
+    <td>${new Date(b.ts * 1000).toLocaleString("zh-CN", {month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hour12:false})}</td>
+    <td>${bytes(b.traffic)}${b.deltas < b.samples ? " *" : ""}<small>${bytes(b.speed)}/s</small></td>
+    <td>CPU ${unit(b.cpu, "%")} · ${unit(b.processes)} 进程<small>内存 ${bytes(b.memory)} · 磁盘 ${bytes(b.disk)}</small></td>
+    <td>${span(b, "tcp")}<small>UDP 峰值 ${unit(b.udp)}</small></td>
+    <td>来源 ${span(b, "src_count")}<small>去向 ${span(b, "dst_count")}</small></td>
+    <td>${b.samples}</td></tr>`).join("");
+  return `<div class="scroll history"><table><thead><tr><th>时间</th><th>区间流量 / 峰速</th><th>资源峰值</th><th>TCP 低 / 峰</th><th>IP 低 / 峰</th><th>样本</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+function profile(n, r) {
+  const panel = $("#network");
+  const range = $("#history-range");
+  const speed = r.rx_rate == null || r.tx_rate == null ? null : r.rx_rate + r.tx_rate;
+  const metrics = {"当前总速率":bytes(speed)+"/s", "下行 / 上行":`${bytes(r.rx_rate)}/s · ${bytes(r.tx_rate)}/s`,
+    "累计接收":bytes(r.rx), "累计发送":bytes(r.tx), "CPU":unit(r.cpu,"%"), 内存:bytes(r.memory), 磁盘:bytes(r.disk), 进程:unit(r.processes),
+    "TCP 非监听":unit(r.tcp_total), "UDP 套接字":unit(r.udp), ESTABLISHED:unit(r.tcp),
+    "TIME_WAIT / SYN":`${unit(r.time_wait)} / ${unit(r.syn)}`, "来源 IP":unit(r.src_count), "去向 IP":unit(r.dst_count)};
+  $("#net-metrics").innerHTML = Object.entries(metrics).map(([k,v]) => `<div><small>${k}</small><b>${v}</b></div>`).join("");
+  let sequence = 0;
+  async function load() {
+    const request = ++sequence;
+    panel.innerHTML = "<small>正在读取采样…</small>";
+    try {
+      const data = await api("network", { id:n.id, target:target(r), hours:+range.value });
+      if (request !== sequence || !panel.isConnected) return;
+      panel.innerHTML = `<small>每 ${data.step / 60} 分钟一行 · 明细保留 ${data.retention} 小时 · * 部分采样缺少流量增量</small>
+        ${historyTable(data)}
+        <div class="row"><b>连接分布</b><div class="spacer"></div><select aria-label="统计窗口" id="peer-range"><option value="now">当前快照</option><option value="period">所选历史时段</option></select></div>
+        <div class="row"><select aria-label="连接方向" id="peer-side"><option value="src">来源 IP</option><option value="dst">去向 IP</option></select><input id="peer-filter" aria-label="筛选对端" placeholder="筛选 IPv4 / IPv6"></div>
+        <div id="peer-list"></div><small>按本地 TCP 监听端口推断方向，可能受 NAT、端口复用影响。历史显示各地址同时在线峰值，不累计重复采样。</small>
+        <div><b>TCP 监听端口 · ${unit(r.listen_count)}</b><p>${r.listen?.map((p)=>tag(p)).join(" ") || (r.listen ? "无" : "未采集")}${r.listen_count > 128 ? "（仅前 128 个）" : ""}</p></div>`;
+      function peers() {
+        const k = $("#peer-side").value, current = $("#peer-range").value === "now";
+        const list = current ? r[k] : data.peers?.[k];
+        const out = $("#peer-list");
+        if (!list) {
+          out.innerHTML = "<small>此时段无对端明细。被控默认只记录地址数量，需在配对时开启 IP 明细。</small>";
+          return;
+        }
+        const q = $("#peer-filter").value.trim().toLowerCase();
+        const entries = Object.entries(list).filter(([ip]) => ip.includes(q)).sort((a,b)=>b[1]-a[1]);
+        const limited = current ? r[k+"_count"] > Object.keys(list).length : data.limited;
+        out.innerHTML = `<small>匹配 ${entries.length} 个地址${limited ? " · 仅列出部分地址" : ""}</small><div class="scroll peers">${entries.map(([ip,c])=>`<div class="row line"><b>${esc(ip)}</b><div class="spacer"></div>${current ? "当前" : "峰值"} ${unit(c)} 条</div>`).join("")}</div>`;
+      }
+      $("#peer-side").onchange = $("#peer-range").onchange = $("#peer-filter").oninput = peers;
+      peers();
+    } catch (e) {
+      if (request === sequence && panel.isConnected) panel.textContent = e.message;
+    }
+  }
+  range.onchange = load;
+  load();
+}
+function agentCommand() {
+  const url = location.protocol === "https:" ? location.origin : "https://audit.example.com";
+  return esc(`setup=$(curl -fsSL https://raw.githubusercontent.com/J2026-dev/incus_audits/main/install.sh) && bash -c "$setup" -- agent ${url}`);
+}
+
 function detail(i) {
   const n = node(),
     r = n.instances[i],
@@ -337,20 +400,23 @@ function detail(i) {
     网卡: a.network,
     "下行 / 上行": bytes(r.rx_rate) + "/s · " + bytes(r.tx_rate) + "/s",
     带宽配额占用: unit(r.rx_pct, "%") + " / " + unit(r.tx_pct, "%"),
-    "TCP 已建立": unit(r.tcp),
-    "UDP 套接字": unit(r.udp),
+
   };
   show(
     head(esc(r.name)) +
-      `<div class="details">${Object.entries(values)
+      `<small>${esc(r.project)} · ${esc(n.name)} · ${esc(r.status)} · 上报于 ${date(n.seen)}${n.online ? "" : " · 离线快照"}</small>
+      <div id="net-metrics"></div><div class="row"><b>网络历史与峰值</b><div class="spacer"></div>
+      <select id="history-range" aria-label="网络历史范围"><option value="1">最近 60 分钟</option><option value="24">最近 24 小时</option><option value="168">最近 7 天</option><option value="336">最近 14 天</option></select></div>
+      <div id="network"></div><details><summary>实例配置与套餐</summary><div class="details">${Object.entries(values)
         .map(([k, v]) => `<span>${k}</span><b>${esc(v || "—")}</b>`)
         .join(
           "",
-        )}</div><p>累计收发是当前网卡计数，不是套餐月流量。— 表示数据不可用。</p>` +
+        )}</div></details><p>累计收发是当前网卡计数，不是套餐月流量。— 表示数据不可用。</p>` +
       (n.online && r.status === "Running"
         ? btn("选择审计级别", "review", i, "primary")
         : ""),
   );
+  profile(n, r);
 }
 function agents() {
   return (
@@ -358,7 +424,7 @@ function agents() {
       "配对码 10 分钟内仅可用一次。独立令牌可随时撤销。",
       btn(icon("plus") + "添加节点", "pair", "", "primary"),
     ) +
-    `<section class="card">${head("节点版本与采集策略")}<div class="list">${state.nodes.map((n) => `<div class="line row"><div class="node-icon">${icon("agents")}</div><div><b>${esc(n.name)}</b> ${status(n)}<small>#${n.id} · ${esc(n.arch || "—")} · ${date(n.seen)} · ${n.interval}s</small></div><div class="spacer"></div>${n.seen && Math.abs(n.sampled - n.seen) > 90 ? tag("时钟偏差", "warn") : ""}${tag(n.version ? "v" + n.version : "未上报", n.version === state.version ? "" : "warn")}${btn("采集周期", "interval", n.id)}${btn("撤销", "revoke", n.id, "danger")}</div>`).join("") || empty("请添加节点并安装 Agent")}</div></section><section class="card">${head("被控接入")}<p>在被控端项目根目录执行，按提示输入一次性配对码。跨机器请使用主控的 HTTPS 域名。</p><code>sudo bash install.sh agent ${esc(location.protocol === "https:" ? location.origin : "https://audit.example.com")}</code><small>主控版本 v${state.version} · 被控主动上报，无需开放端口。</small></section>`
+    `<section class="card">${head("节点版本与采集策略")}<div class="list">${state.nodes.map((n) => `<div class="line row"><div class="node-icon">${icon("agents")}</div><div><b>${esc(n.name)}</b> ${status(n)}<small>#${n.id} · ${esc(n.arch || "—")} · ${date(n.seen)} · ${n.interval}s</small></div><div class="spacer"></div>${n.seen && Math.abs(n.sampled - n.seen) > 90 ? tag("时钟偏差", "warn") : ""}${tag(n.version ? "v" + n.version : "未上报", n.version === state.version ? "" : "warn")}${btn("采集周期", "interval", n.id)}${btn("撤销", "revoke", n.id, "danger")}</div>`).join("") || empty("请添加节点并安装 Agent")}</div></section><section class="card">${head("被控接入")}<p>在被控宿主机以 root 执行，向导将检查依赖。建议先安装至配对提示，再生成配对码。</p><code>${agentCommand()}</code><small>主控版本 v${state.version} · 被控主动上报，无需开放端口。</small></section>`
   );
 }
 function events() {
@@ -572,12 +638,8 @@ document.addEventListener("submit", async (e) => {
       case "pair": {
         const res = await api("pair", d);
         show(
-          "<h2>配对码已生成</h2><p>10 分钟内有效，仅显示一次。在被控端项目根目录执行：</p><code>sudo bash install.sh agent " +
-            esc(
-              location.protocol === "https:"
-                ? location.origin
-                : "https://audit.example.com",
-            ) +
+          "<h2>配对码已生成</h2><p>10 分钟内有效，仅显示一次。在被控端以 root 执行：</p><code>" +
+            agentCommand() +
             "</code><p>将下方配对码粘贴到终端提示中：</p><code>" +
             esc(res.code) +
             "</code>",

@@ -28,9 +28,10 @@ CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY,ts INTEGER,body TEXT);
 '''
 # default, minimum, maximum
 RULES = {'quota_pct': (90, 1, 100), 'cpu': (180, 1, 100000), 'disk': (85, 1, 100), 'tcp': (1000, 1, 10000000),
-         'mbps': (500, 1, 1000000), 'raw_hours': (24, 1, 168), 'trend_days': (7, 7, 365),
+         'memory_pct': (90, 1, 100), 'processes': (512, 1, 1000000), 'mbps': (500, 1, 1000000), 'raw_hours': (24, 1, 336), 'trend_days': (7, 7, 365),
          'event_days': (30, 1, 365), 'backup_hours': (0, 0, 720)}
 METRICS = ('cpu', 'memory', 'memory_total', 'disk', 'disk_total', 'tcp', 'udp',
+           'processes', 'tcp_total', 'syn', 'time_wait', 'src_count', 'dst_count', 'listen_count',
            'rx', 'tx', 'rx_bytes', 'tx_bytes', 'rx_rate', 'tx_rate')
 
 
@@ -137,9 +138,18 @@ def clean(raw):
     for k in METRICS:
         v = raw.get(k)
         require(v is None or (type(v) in (int, float) and 0 <= v <= 2**63-1 and math.isfinite(v)))
-        if k in ('tcp', 'udp', 'rx_bytes', 'tx_bytes') and v is not None:
+        if k in ('tcp', 'udp', 'rx_bytes', 'tx_bytes', 'processes', 'tcp_total', 'syn', 'time_wait', 'src_count', 'dst_count', 'listen_count') and v is not None:
             number(v, 0, 10**15)
         row[k] = v
+    if 'listen' in raw:
+        ports = raw['listen']
+        require(isinstance(ports, list) and len(ports) <= 128)
+        row['listen'] = sorted(set(number(p, 1, 65535) for p in ports))
+    for key in ('src', 'dst'):
+        if key in raw:
+            peers = raw[key]
+            require(isinstance(peers, dict) and len(peers) <= 16)
+            row[key] = {str(ipaddress.ip_address(text(ip, 45))): number(n, 1, 100000) for ip, n in peers.items()}
     # Only infer quota occupancy for unambiguous single-core allowances.
     info = row['info']
     allowance = re.fullmatch(r'(\d{1,3})%', info.get('cpu_allowance', ''))
@@ -155,13 +165,15 @@ def clean(raw):
 
 
 def checks(row):
-    disk = row['disk_total']
+    disk, memory = row['disk_total'], row['memory_total']
     rx, tx = row['rx_rate'], row['tx_rate']
     ratios = {k: row[k] for k in ('cpu_pct','rx_pct','tx_pct') if k in row}
     top = max(ratios, key=ratios.get) if ratios else None
     title = {'cpu_pct':'CPU', 'rx_pct':'下行', 'tx_pct':'上行'}.get(top, '')
     return {'quota_pct': (ratios.get(top), title + ' 套餐占用率', '%'),
             'cpu': (row['cpu'], 'CPU 使用率', '%'),
+            'memory_pct': (100 * row['memory'] / memory if memory and row['memory'] is not None else None, '内存使用率', '%'),
+            'processes': (row['processes'], '进程数', ' 个'),
             'tcp': (row['tcp'], 'TCP 连接数', ' 个'),
             'disk': (100 * row['disk'] / disk if disk and row['disk'] is not None else None, '磁盘使用率', '%'),
             'mbps': ((rx + tx) / 125000 if None not in (rx, tx) else None, '总带宽', ' Mbps')}
@@ -205,7 +217,7 @@ def report(db, token, data):
         targets.add(target)
         if r['status'] != 'Running':
             continue
-        metrics = {k: r[k] for k in METRICS if r[k] is not None}
+        metrics = {k: r[k] for k in (*METRICS, 'src', 'dst') if r.get(k) is not None}
         db.execute('INSERT INTO samples VALUES(?,?,?,?)', (ts, ident, target, json.dumps(metrics)))
         for kind, (value, title, unit) in checks(r).items():
             if value is None:
@@ -273,3 +285,47 @@ def dashboard(db):
                 active=db.execute('SELECT count(*) FROM events WHERE ended IS NULL').fetchone()[0],
                 reports=records(db, 'SELECT * FROM reports ORDER BY ts DESC,id DESC LIMIT 30'),
                 logs=records(db, 'SELECT ts,action FROM logs ORDER BY id DESC LIMIT 30'))
+
+
+def network(db, data):
+    """Aggregate one instance on demand, never reporting missing measurements as zero."""
+    ident, target = number(data['id']), text(data['target'], 257)
+    hours = number(data['hours'])
+    require(hours in (1, 24, 168, 336))
+    node = db.execute('SELECT snapshot FROM nodes WHERE id=?', (ident,)).fetchone()
+    require(node and any(r['project'] + '/' + r['name'] == target for r in json.loads(node[0])), '实例不存在')
+    retention = settings(db)['raw_hours']
+    step = {1: 60, 24: 900, 168: 3600, 336: 7200}[hours]
+    start = now() - min(hours, retention) * 3600
+    query = 'SELECT ts,metrics FROM samples WHERE node=? AND target=? AND ts>=? ORDER BY ts DESC'
+    rows = getattr(db, 'stream', db.execute)(query, (ident, target, start))
+    buckets, peaks, limited = {}, {'src': {}, 'dst': {}}, False
+    recorded = False
+    for row in rows:
+        t = row['ts'] // step * step
+        m = json.loads(row['metrics'])
+        b = buckets.setdefault(t, dict(ts=t, samples=0, deltas=0))
+        b['samples'] += 1
+        if 'rx_bytes' in m and 'tx_bytes' in m:
+            b['traffic'] = b.get('traffic', 0) + m['rx_bytes'] + m['tx_bytes']
+            b['deltas'] += 1
+        if 'rx_rate' in m and 'tx_rate' in m:
+            b['speed'] = max(b.get('speed', 0), m['rx_rate'] + m['tx_rate'])
+        for key in ('cpu', 'disk', 'memory', 'processes', 'tcp', 'udp', 'syn', 'time_wait', 'src_count', 'dst_count'):
+            if key in m:
+                b[key] = max(b.get(key, 0), m[key])
+                if key in ('tcp', 'src_count', 'dst_count'):
+                    b[key + '_min'] = min(b.get(key + '_min', m[key]), m[key])
+        for key, group in peaks.items():
+            if key not in m:
+                continue
+            recorded = True
+            if m.get(key + '_count', 0) > len(m[key]):
+                limited = True
+            for ip, count in m[key].items():
+                if len(group) >= 1024 and ip not in group:
+                    limited = True
+                    continue
+                group[ip] = max(group.get(ip, 0), count)
+    return dict(rows=list(buckets.values()), step=step, retention=retention,
+                peers=peaks if recorded else None, limited=limited)

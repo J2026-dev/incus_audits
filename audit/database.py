@@ -21,6 +21,11 @@ class Postgres:
     def __init__(self, conn):
         self.conn = conn
 
+    def stream(self, sql, args):
+        with self.conn.cursor(name='instance_history') as cursor:
+            cursor.execute(sql.replace('?', '%s'), args)
+            yield from cursor
+
     def execute(self, sql, args=()):
         return self.conn.execute(sql.replace('?', '%s'), args)
 

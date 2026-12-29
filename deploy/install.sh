@@ -48,34 +48,11 @@ fi
 if [[ ! -f $conf/mode && -e /usr/local/bin/iaudit ]]; then
     echo '快捷命令 iaudit 已被占用，未覆盖。'; exit 1
 fi
-need_docker() {
-    if ! command -v docker >/dev/null; then
-        echo '安装 Docker 可能改变网络转发规则，请勿在未评估影响的业务机上继续。'
-        read -rp '安装 Docker Engine、Buildx、Compose 插件并启动服务？[y/N] ' accept
-        [[ $accept == y ]] || exit 1
-        source /etc/os-release
-        case $ID in ubuntu|debian) ;; *) echo '请先安装 Docker Engine 和 Compose v2'; exit 1;; esac
-        apt-get update
-        apt-get install -y ca-certificates curl
-        install -d -m 0755 /etc/apt/keyrings
-        curl -fsSL "https://download.docker.com/linux/$ID/gpg" -o /etc/apt/keyrings/incusaudits-docker.asc
-        chmod 0644 /etc/apt/keyrings/incusaudits-docker.asc
-        printf 'deb [arch=%s signed-by=/etc/apt/keyrings/incusaudits-docker.asc] https://download.docker.com/linux/%s %s stable\n' "$(dpkg --print-architecture)" "$ID" "${UBUNTU_CODENAME:-$VERSION_CODENAME}" >/etc/apt/sources.list.d/incusaudits-docker.list
-        chmod 644 /etc/apt/sources.list.d/incusaudits-docker.list
-        apt-get update
-        apt-get install -y --no-remove docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-        systemctl enable --now docker
-    fi
-    docker info >/dev/null
-    docker compose version >/dev/null || { echo '缺少 Docker Compose v2 插件。'; exit 1; }
+source deploy/prerequisites.sh
+[[ -d /run/systemd/system ]] && command -v systemctl >/dev/null || {
+    echo '需要运行 systemd 的 Linux 宿主机。' >&2; exit 1;
 }
-if ! command -v python3 >/dev/null; then
-    read -rp '安装向导需要 Python 3，是否通过 apt 安装？[y/N] ' accept
-    [[ $accept == y ]] || exit 1
-    apt-get update && apt-get install -y python3 ca-certificates
-fi
-python3 -c 'import sys;assert sys.version_info >= (3,10), "Python >= 3.10 required"'
-[[ $mode == native ]] || need_docker
+prepare_environment "$mode"
 install -d -m 700 "$conf"
 if [[ $mode == controller ]]; then
     if [[ ! -e $conf/mode ]]; then
@@ -95,7 +72,7 @@ fi
 if [[ $src != "$base" ]]; then
     install -d -m 755 "$base" "$base/deploy"
     install -m 755 install.sh "$base/"
-    install -m 755 deploy/{install.sh,iaudit} "$base/deploy/"
+    install -m 755 deploy/{install.sh,prerequisites.sh,iaudit} "$base/deploy/"
     install -m 644 deploy/{wizard.py,Dockerfile,agent.Dockerfile} "$base/deploy/"
     install -m 644 .dockerignore compose*.yaml "$base/"
     if [[ $mode == controller ]]; then
@@ -122,7 +99,10 @@ if [[ $mode != controller ]]; then
     if [[ ! -f $conf/sampler/agent.json ]]; then
         url=${2:-}
         [[ -n $url ]] || read -rp '主控地址（https://域名）: ' url
-        python3 -B agent.py --config "$conf/sampler/agent.json" --pair "$url"
+        privacy=()
+        read -rp '记录已建立 TCP 对端 IP？每方向最多 16 个，进入明细和备份，默认只统计数量。[y/N] ' peers
+        if [[ $peers == y || $peers == Y ]]; then privacy+=(--record-peers); fi
+        python3 -B agent.py --config "$conf/sampler/agent.json" --pair "$url" "${privacy[@]}"
     else
         echo '保留已配对的主控地址及令牌。'
     fi

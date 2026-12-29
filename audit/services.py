@@ -45,7 +45,7 @@ def evidence(db, node_id, target, level):
     s.require(node and s.online(node, s.now()), '请先等待节点上线')
     row = next((r for r in json.loads(node['snapshot']) if r['project'] + '/' + r['name'] == target), None)
     s.require(row and row['status'] == 'Running', '仅支持运行中的容器')
-    metrics = {k: row[k] for k in s.METRICS if row[k] is not None}
+    metrics = {k: row[k] for k in s.METRICS if row.get(k) is not None}
     s.require(metrics, '暂未取得指标')
     window = LEVELS[level]
     payload = {'current': metrics, 'window_seconds': window}

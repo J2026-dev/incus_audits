@@ -913,3 +913,32 @@ summary {
     animation: none !important;
   }
 }
+
+dialog:has(#network) {
+  width: min(960px, 96vw);
+  max-height: 90dvh;
+}
+#modal:has(#network), #network {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+#net-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(158px, 45%), 1fr));
+  gap: 8px;
+}
+#net-metrics > div {
+  padding: 12px;
+  border-radius: 16px;
+  background: var(--bg);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+#net-metrics > div:first-child { background: var(--select); color: var(--blue); }
+#network select { width: auto; }
+#peer-filter { min-width: 0; flex: 1; }
+.history, .peers { max-height: 32vh; font-variant-numeric: tabular-nums; }
+.history th { position: sticky; top: 0; background: var(--surface); }
+.history td { padding-block: 10px; }
+.peers b { overflow-wrap: anywhere; }

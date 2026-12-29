@@ -115,6 +115,9 @@ class Handler(BaseHTTPRequestHandler):
             with app.lock:
                 app.sessions.pop(sid, None)
             return self.send({}, cookie='')
+        if path == '/api/v1/network':
+            with s.connect(app.path) as db:
+                return self.send(s.network(db, data))
         if path == '/api/v1/audit':
             app.services.analyze(data)
         elif path == '/api/v1/backup':

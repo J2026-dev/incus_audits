@@ -51,6 +51,26 @@ class Sampling(unittest.TestCase):
             self.assertEqual(agent.socket_count(20,'udp',root),2)
             self.assertIsNone(agent.socket_count(21,'tcp',root))
 
+    def test_tcp_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            net = root/'30'/'net'
+            net.mkdir(parents=True)
+            (net/'tcp').write_text('header\n0: 00000000:0050 00000000:0000 0A x\n'
+                                   '1: 0100007F:0050 0100007F:AC00 01 x\n'
+                                   '2: 0100007F:AC00 0100007F:0050 01 x\n'
+                                   '3: 0100007F:AC00 0100007F:0050 06 x\n'
+                                   '4: 0100007F:AC00 0100007F:0050 02 x\n')
+            basic = agent.tcp_profile(30, root)
+            self.assertEqual((basic['tcp'], basic['tcp_total'], basic['syn'], basic['time_wait']), (2,4,1,1))
+            self.assertEqual(basic['listen'], [80])
+            self.assertNotIn('src', basic)
+            (net/'tcp6').write_text('header\n0: 00:AC01 00000000000000000000000001000000:0050 01 x\n')
+            peers = agent.tcp_profile(30, root, True)
+            self.assertEqual(peers['src'], {'127.0.0.1': 1})
+            self.assertEqual(peers['dst'], {'127.0.0.1': 1, '::1': 1})
+            self.assertEqual(agent.tcp_profile(31, root), {})
+
     def test_plaintext_rejected(self):
         with self.assertRaises(ValueError):
             agent.post('http://example.invalid','/','fake',{})
@@ -105,6 +125,20 @@ class Store(unittest.TestCase):
             self.assertTrue(out['nodes'][0]['instances'])
             self.assertTrue(out['logs'])
 
+    def test_network_history_and_alerts(self):
+        with patch('audit.store.now', return_value=s.now() // 60 * 60):
+            self.push(tcp=5, processes=700, memory=95, memory_total=100, src={'192.0.2.1': 2}, src_count=1)
+            self.push(tcp=3, processes=20, memory=10, memory_total=100, src={'192.0.2.1': 2}, src_count=1,
+                      tx_bytes=42, rx_rate=5, tx_rate=7)
+        with s.connect(self.path) as db:
+            h = s.network(db, dict(id=1, target='p/private-ct', hours=1))
+            b = h['rows'][0]
+            self.assertEqual((b['tcp_min'],b['tcp'],b['traffic'],b['speed'],b['deltas'],b['samples']), (3,5,62,12,1,2))
+            self.assertEqual(h['peers']['src'], {'192.0.2.1': 2})
+            self.assertEqual({e['kind'] for e in s.dashboard(db)['events'] if e['ended']}, {'memory_pct','processes'})
+            with self.assertRaises(ValueError):
+                s.network(db, dict(id=1, target='p/private-ct', hours=123))
+
     def test_offline_and_recovery(self):
         self.push()
         with s.connect(self.path, True) as db:
@@ -116,7 +150,7 @@ class Store(unittest.TestCase):
             self.assertEqual(s.dashboard(db)['active'],0)
 
     def test_ai_privacy(self):
-        self.push(tcp=12)
+        self.push(tcp=12, src={'192.0.2.1': 1}, listen=[5555])
         service = Services(self.path, dict(AI_API_KEY='mock',AI_BASE_URL='https://example.invalid/v1',AI_MODEL='test'))
         with patch('audit.services.request', return_value={'choices':[{'message':{'content':'ok'}}]}) as request:
             for level in ['snapshot','hour','day']:
@@ -125,6 +159,7 @@ class Store(unittest.TestCase):
                 self.assertTrue(url.endswith('/v1/chat/completions'))
                 self.assertNotIn('private', str(body))
                 self.assertNotIn('10.9.8.7', str(body))
+                self.assertNotIn('192.0.2.1', str(body))
                 self.assertEqual('series' in str(body),level!='snapshot')
         with s.connect(self.path) as db:
             self.assertEqual(len(s.dashboard(db)['reports']),3)
