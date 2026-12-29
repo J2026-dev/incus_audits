@@ -26,7 +26,6 @@ case $role in
 esac
 mode=controller
 if [[ $role == agent ]]; then
-    [[ -S /var/lib/incus/unix.socket ]] || { echo '缺少本地 Incus socket，请确认在宿主机执行'; exit 1; }
     if [[ $upgrade == yes ]]; then
         if [[ $installed == native ]]; then choice=1; else choice=2; fi
     else
@@ -53,6 +52,10 @@ source deploy/prerequisites.sh
 [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null || {
     echo '需要运行 systemd 的 Linux 宿主机。' >&2; exit 1;
 }
+if [[ $role == agent ]]; then
+    python_ready || prepare_environment native
+    detect_incus_socket "$conf"
+fi
 prepare_environment "$mode"
 install -d -m 700 "$conf"
 if [[ $mode == controller ]]; then
@@ -94,6 +97,7 @@ fi
 cd "$base"
 if [[ $mode != controller ]]; then
     install -d -m 700 "$conf/sampler"
+    printf 'IA_INCUS_SOCKET=%s\n' "$IA_INCUS_SOCKET" > "$conf/agent-socket.env"
     if [[ $mode == native ]]; then
         install -m 644 deploy/incus-audits-agent.service /etc/systemd/system/
         systemctl daemon-reload

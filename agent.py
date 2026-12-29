@@ -17,7 +17,7 @@ import time
 from urllib.parse import urlsplit
 
 VERSION = '0.2.0'
-SOCKET = '/var/lib/incus/unix.socket'
+SOCKET = os.getenv('IA_INCUS_SOCKET', '/var/lib/incus/unix.socket')
 
 
 def incus_get(path, sock):
@@ -33,6 +33,25 @@ def incus_get(path, sock):
         return json.load(response)['metadata']
     finally:
         conn.close()
+
+
+def detect_socket(paths):
+    for path in dict.fromkeys(paths):
+        # Persist only unambiguous absolute paths for systemd and Compose.
+        if not re.fullmatch(r'/[A-Za-z0-9_./+@-]+', path):
+            raise SystemExit('请使用不含空格和特殊字符的绝对 socket 路径。')
+        if not Path(path).is_socket():
+            print(f'{path}：不存在或不是 Unix socket', file=sys.stderr)
+            continue
+        try:
+            info = incus_get('/1.0', path)
+            if info.get('auth') == 'trusted' and info.get('environment', {}).get('server') == 'incus':
+                return path
+            print(f'{path}：不是已授权的 Incus 管理接口', file=sys.stderr)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, http.client.HTTPException) as exc:
+            print(f'{path}：Incus 接口不可用（{type(exc).__name__}）', file=sys.stderr)
+    raise SystemExit('未找到可用的本机 Incus 管理接口。请在宿主机执行 systemctl status incus.socket incus.service 和 incus list local:，'
+                     '自定义路径请先 export INCUS_SOCKET=/实际路径/unix.socket 再重试。仅安装客户端或连接远程 Incus 不足以采集宿主机指标。')
 
 
 def socket_count(pid, proto, root=Path('/proc')):
@@ -235,11 +254,15 @@ def main():
     parser.add_argument('--pair', metavar='URL')
     parser.add_argument('--record-peers', action='store_true')
     parser.add_argument('--socket', default=SOCKET)
+    parser.add_argument('--detect-socket', nargs='+')
     parser.add_argument('--no-connections', action='store_true')
     parser.add_argument('--proc-root', type=Path, default=Path('/proc'))
     parser.add_argument('--probe', action='store_true')
     parser.add_argument('--once', action='store_true')
     args = parser.parse_args()
+    if args.detect_socket:
+        print(detect_socket(args.detect_socket))
+        return
     if args.pair:
         os.umask(0o077)
         if args.config.exists():

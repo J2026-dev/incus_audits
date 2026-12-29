@@ -27,6 +27,12 @@ elif [[ ! -d $src/.git || -L $src || -L $src/.git ]] ||
      find "$src" "$src/.git" -maxdepth 0 -perm /022 | grep -q . ||
      [[ $(git -C "$src" remote get-url origin) != "$repo" ]]; then
     echo "源码路径已占用或不可信，未覆盖：$src" >&2; exit 1
+elif [[ ! -e /etc/incus-audits/mode ]]; then
+    echo '重试安装，正在更新未完成安装的源码。'
+    [[ -z $(git -C "$src" status --porcelain) && $(git -C "$src" branch --show-current) == main ]] || {
+        echo '源码有本地修改或不在 main 分支，请手动检查。' >&2; exit 1;
+    }
+    git -C "$src" pull --ff-only origin main
 else
     echo '复用现有项目源码。安装完成后可用 iaudit update 更新。'
 fi

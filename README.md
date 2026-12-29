@@ -33,7 +33,9 @@ setup=$(curl -fsSL https://raw.githubusercontent.com/J2026-dev/incus_audits/main
 | 模式 | 如何读取宿主机 | 限制 |
 |---|---|---|
 | 1 原生（默认） | systemd 运行单文件 Python Agent，从本机 Incus socket 和 `/proc/<PID>/net` 读取 | 不安装 Docker，不新建网桥，优先用于已有业务的宿主机 |
-| 2 Docker | 绑定宿主机 `/var/lib/incus/unix.socket`，使用 `pid: host` 让 Incus 返回的宿主 PID 与容器看到的 `/proc` 对应 | 只读根文件系统、移除 capabilities、不用 privileged 或 host 网络，不挂载宿主根目录与 docker.sock |
+| 2 Docker | 绑定探测到的宿主机 Incus 管理 socket，使用 `pid: host` 让 Incus 返回的宿主 PID 与容器看到的 `/proc` 对应 | 只读根文件系统、移除 capabilities、不用 privileged 或 host 网络，不挂载宿主根目录与 docker.sock |
+
+安装器验证 `/run/incus/unix.socket`、`/var/lib/incus/unix.socket` 及 systemd `incus.socket` 的监听路径。自定义路径可在执行安装命令前 `export INCUS_SOCKET=/实际路径/unix.socket`，也支持 `INCUS_DIR`。显式指定的接口不会回退到其他实例。路径保存在 `/etc/incus-audits/agent-socket.env`，供原生服务、Docker 挂载和维护命令使用。找不到时用 `systemctl status incus.socket incus.service` 和 `incus list local:` 检查本地守护进程；仅有 CLI 或远端连接不够。安装器不初始化或重启 Incus。
 
 安装前运行探测：从宿主机和 Docker Agent 分别读取跨项目的本地实例，对项目、名称、状态摘要进行比对，并检查全部运行实例的 TCP/UDP 可读性。只有确实存在运行中容器时才可验证连接可见性。安装后用 `sudo iaudit probe` 重测。若 AppArmor、hidepid、用户命名空间或权限策略阻止读取，请先用原生方式验证；不要直接授予 privileged。Incus 重启替换 socket 后，若出现连接错误，执行 `sudo iaudit restart` 重新挂载。安装 Docker 本身可能影响宿主转发规则，业务机请先评估。
 

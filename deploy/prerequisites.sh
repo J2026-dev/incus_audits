@@ -39,7 +39,31 @@ docker_repo() {
 
 ca_ready() { [[ -s /etc/ssl/certs/ca-certificates.crt ]]; }
 load_os() { source /etc/os-release; }
-new_incus_host() { [[ -S /var/lib/incus/unix.socket && ! -e /etc/docker/daemon.json ]]; }
+new_incus_host() { [[ ! -e /etc/docker/daemon.json && ( -S ${IA_INCUS_SOCKET:-/run/incus/unix.socket} || -S /var/lib/incus/unix.socket ) ]]; }
+
+detect_incus_socket() {
+    local conf=$1 saved='' path
+    local -a candidates=()
+    if [[ -s $conf/agent-socket.env ]]; then
+        saved=$(sed -n 's/^IA_INCUS_SOCKET=//p' "$conf/agent-socket.env")
+    fi
+    if [[ -n ${INCUS_SOCKET:-} ]]; then
+        candidates+=("$INCUS_SOCKET")
+    elif [[ -n ${INCUS_DIR:-} ]]; then
+        candidates+=("${INCUS_DIR%/}/unix.socket")
+    elif [[ -n $saved && $saved != /run/incus/unix.socket && $saved != /var/lib/incus/unix.socket ]]; then
+        candidates+=("$saved")
+    else
+        if [[ -n $saved ]]; then candidates+=("$saved"); fi
+        candidates+=(/run/incus/unix.socket /var/lib/incus/unix.socket)
+        while read -r path; do
+            [[ -n $path ]] && candidates+=("$path")
+        done < <(systemctl show incus.socket --property=Listen --value 2>/dev/null | sed -n 's/ (Stream)$//p')
+    fi
+    IA_INCUS_SOCKET=$(python3 -B agent.py --detect-socket "${candidates[@]}") || return 1
+    export IA_INCUS_SOCKET
+    echo "已验证本机 Incus 管理接口：$IA_INCUS_SOCKET"
+}
 
 protect_forwarding() {
     # Docker's post-install hook can start the daemon before apt returns.

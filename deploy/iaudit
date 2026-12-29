@@ -12,6 +12,10 @@ if [[ $cmd == probe-install ]]; then
 else
     mode=$(cat "$conf/mode")
 fi
+if [[ $mode != controller && -s $conf/agent-socket.env ]]; then
+    IA_INCUS_SOCKET=$(sed -n 's/^IA_INCUS_SOCKET=//p' "$conf/agent-socket.env")
+    export IA_INCUS_SOCKET
+fi
 case $mode in
     controller) dc=(docker compose --env-file "$conf/compose.env" -f compose.yaml) ;;
     docker)

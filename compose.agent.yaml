@@ -15,7 +15,7 @@ services:
     pids_limit: 32
     volumes:
       - type: bind
-        source: /var/lib/incus/unix.socket
+        source: ${IA_INCUS_SOCKET:-/var/lib/incus/unix.socket}
         target: /var/lib/incus/unix.socket
         read_only: true
         bind:

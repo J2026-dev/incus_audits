@@ -13,6 +13,22 @@ from controller import Controller
 
 
 class Sampling(unittest.TestCase):
+    def test_socket_detection(self):
+        valid = {'auth': 'trusted', 'environment': {'server': 'incus'}}
+        paths = ['/run/missing', '/run/stale', '/run/stale', '/run/other', '/run/incus/unix.socket']
+        with (patch.object(Path, 'is_socket', side_effect=[False, True, True, True]),
+              patch.object(agent, 'incus_get', side_effect=[ConnectionRefusedError(), {}, valid]) as get,
+              patch('builtins.print')):
+            self.assertEqual(agent.detect_socket(paths), paths[-1])
+            self.assertEqual(get.call_count, 3)
+            get.assert_called_with('/1.0', paths[-1])
+        with (patch.object(Path, 'is_socket', return_value=True), patch('builtins.print'),
+              patch.object(agent, 'incus_get', return_value=dict(valid, auth='untrusted'))):
+            with self.assertRaisesRegex(SystemExit, 'INCUS_SOCKET'):
+                agent.detect_socket(['/srv/custom/unix.socket'])
+            with self.assertRaisesRegex(SystemExit, '绝对'):
+                agent.detect_socket(['relative'])
+
     def test_counters_and_allowance(self):
         counters = {'bytes_received': 32, 'bytes_sent': 123}
         state = dict(status='Running', pid=91, cpu={'usage': 1000000000},
