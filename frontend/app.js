@@ -62,6 +62,7 @@ const fields = {
   processes: "进程数 (个)",
   disk: "系统盘使用率 (%)",
   tcp: "已建立 TCP 连接 (个)",
+  subnet_scan: "同 /24 定向端口风险 (不同 IP 数)",
   src_count: "不同来源 IP (个)",
   dst_count: "不同去向 IP (个)",
   mbps: "上下行合计 (Mbps)",
@@ -484,7 +485,7 @@ function instances() {
       return descending ? y - x : x - y;
     });
   return rows.length
-    ? `<table><thead><tr><th>容器 / 项目</th><th>CPU / 内存</th><th>系统盘</th><th>实时速率</th><th>连接</th><th>来源 / 去向 IP</th><th>累计收发</th><th>手动处置</th></tr></thead><tbody>${rows.map((r) => `<tr data-action="detail" data-id="${r.i}"><td>${btn(esc(r.name), "detail", r.i, "link")}<small class="dot ${r.status === "Running" ? "" : "off"}">${esc(r.project)} · ${esc(r.ips[0] || r.status)}</small></td><td>${unit(r.cpu, "%")}<small>${bytes(r.memory)}</small></td><td>${bytes(r.disk)}<small>/ ${bytes(r.disk_total)}</small></td><td>${r.speed == null ? "—" : bytes(r.speed)+"/s"}<small>↓ ${bytes(r.rx_rate)}/s<br>↑ ${bytes(r.tx_rate)}/s</small></td><td>${unit(r.connections)}<small>TCP ${unit(r.tcp)} · UDP ${unit(r.udp)}<br>新增 TCP ${unit(r.new_tcp)}</small></td><td>${unit(r.src_count)} / ${unit(r.dst_count)}<small>${r.src || r.dst ? "查看已采集地址" : "仅数量或未采集"}</small></td><td>↓ ${bytes(r.rx)}<small>↑ ${bytes(r.tx)}</small></td><td class="control-cell">${controlPanel(n, r)}</td></tr>`).join("")}</tbody></table>`
+    ? `<table><thead><tr><th>容器 / 项目</th><th>CPU / 内存</th><th>系统盘</th><th>实时速率</th><th>连接</th><th>来源 / 去向 IP</th><th>累计收发</th><th>手动处置</th></tr></thead><tbody>${rows.map((r) => `<tr data-action="detail" data-id="${r.i}"><td>${btn(esc(r.name), "detail", r.i, "link")}<small class="dot ${r.status === "Running" ? "" : "off"}">${esc(r.project)} · ${esc(r.ips[0] || r.status)}</small></td><td>${unit(r.cpu, "%")}<small>${bytes(r.memory)}</small></td><td>${bytes(r.disk)}<small>/ ${bytes(r.disk_total)}</small></td><td>${r.speed == null ? "—" : bytes(r.speed)+"/s"}<small>↓ ${bytes(r.rx_rate)}/s<br>↑ ${bytes(r.tx_rate)}/s</small></td><td>${unit(r.connections)}<small>TCP ${unit(r.tcp)} · UDP ${unit(r.udp)}<br>新增 TCP ${unit(r.new_tcp)}</small>${r.subnet_scan?.destinations ? `<small>同网段 · ${unit(r.subnet_scan.destinations)} IP / ${unit(r.subnet_scan.port)} 端口</small>` : ""}</td><td>${unit(r.src_count)} / ${unit(r.dst_count)}<small>${r.src || r.dst ? "查看已采集地址" : "仅数量或未采集"}</small></td><td>↓ ${bytes(r.rx)}<small>↑ ${bytes(r.tx)}</small></td><td class="control-cell">${controlPanel(n, r)}</td></tr>`).join("")}</tbody></table>`
     : empty("没有匹配的容器");
 }
 function historyTable(result) {
@@ -496,8 +497,8 @@ function historyTable(result) {
     <td>CPU ${unit(b.cpu, "%")} · ${unit(b.processes)} 进程<small>内存 ${bytes(b.memory)} · 磁盘 ${bytes(b.disk)}</small></td>
     <td>${span(b, "tcp")}<small>UDP 峰值 ${unit(b.udp)}</small></td>
     <td>来源 ${span(b, "src_count")}<small>去向 ${span(b, "dst_count")}</small></td>
-    <td>${b.samples}</td></tr>`).join("");
-  return `<div class="scroll history"><table><thead><tr><th>时间</th><th>区间流量 / 峰速</th><th>资源峰值</th><th>TCP 低 / 峰</th><th>IP 低 / 峰</th><th>样本</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+    <td>${scanDescription(b.subnet_scan)}${b.subnet_scan?.destinations ? `<small>仅 SYN ${unit(b.subnet_scan.syn_only)} · 已建立 ${unit(b.subnet_scan.established)}</small>` : ""}<small>${b.subnet_scan_samples == null ? "" : `${unit(b.subnet_scan_samples)} 次有效采样`}</small></td><td>${b.samples}</td></tr>`).join("");
+  return `<div class="scroll history"><table><thead><tr><th>时间</th><th>区间流量 / 峰速</th><th>资源峰值</th><th>TCP 低 / 峰</th><th>IP 低 / 峰</th><th>同网段观察峰值</th><th>样本</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 function historySection() {
   return `<div class="row"><b>网络历史与峰值</b><div class="spacer"></div>
@@ -517,10 +518,52 @@ function showDetail(title, subtitle, body) {
   show(`<div class="detail-heading"><h2>${esc(title)}</h2><small>${esc(subtitle)}</small></div>
     <div class="detail-scroll" tabindex="0">${body}</div>`);
 }
+const cdnNames = {cloudflare:"Cloudflare", fastly:"Fastly", cloudfront:"Amazon CloudFront", akamai:"Akamai"};
+const cdnLabel = loc => cdnNames[loc.cdn] || loc.cdn;
 const regions = typeof Intl.DisplayNames === "function" ? new Intl.DisplayNames(["zh-CN"], {type:"region"}) : null;
 function countryName(loc) {
   if (loc.special) return "内网或保留地址";
   return (regions && /^[A-Z]{2}$/.test(loc.code) && regions.of(loc.code)) || loc.country || "未知地区";
+}
+function geoDisplay(loc) {
+  const ref = loc.ip2region || {}, referenceAvailable = Boolean(ref.code || ref.country);
+  const dbAvailable = Boolean(loc.code || loc.country || loc.region || loc.city);
+  const countryConflict = Boolean(loc.code && ref.code && loc.code !== ref.code);
+  const useRef = !loc.special && referenceAvailable && (!dbAvailable || (ref.code === "CN" && !countryConflict));
+  const shown = useRef ? ref : loc;
+  const place = x => [...new Set([countryName(x), x.region, x.city].filter(Boolean))].join(" · ");
+  return {country:countryName(shown), place:place(shown), source:loc.special ? "" : useRef ? "ip2region" : dbAvailable ? "DB-IP" : "",
+    secondary:useRef && dbAvailable ? `DB-IP 参考 · ${place(loc)}` : !useRef && referenceAvailable ? `ip2region 参考 · ${place(ref)}` : "",
+    conflict:countryConflict, isp:ref.isp || "", asn:[loc.asn ? `AS${loc.asn}` : "", loc.org].filter(Boolean).join(" · ")};
+}
+function geoLabels(loc) {
+  if (loc.special) return tag("内网 / 保留", "gray");
+  if (!loc.cdn) return tag("CDN 未确认", "gray");
+  const official = loc.cdn_source === "official_prefix";
+  return tag(`${cdnLabel(loc)} · ${official ? "官方网段" : "ASN 参考"}`, official ? "" : "gray");
+}
+function geoDetails(loc, g = geoDisplay(loc)) {
+  return `<div class="peer-place"><b>${esc(g.place)}</b>${g.source ? `<small>${esc(g.source)}</small>` : ""}</div>
+    ${g.conflict ? `<small class="geo-conflict">两库国家/地区判定不同，请结合其他证据核实。</small>` : ""}
+    ${g.isp ? `<small>运营商 · ${esc(g.isp)} <span class="geo-source">(ip2region)</span></small>` : ""}
+    ${g.asn ? `<small>ASN · ${esc(g.asn)} <span class="geo-source">(DB-IP)</span></small>` : ""}
+    ${g.secondary ? `<small>${esc(g.secondary)}</small>` : ""}`;
+}
+function instanceAddressPanel(data) {
+  if (!Array.isArray(data.instance_ips) || !data.instance_ips.length) return "";
+  const cards = data.instance_ips.map(ip => {
+    const loc = data.locations?.[ip] || {};
+    return `<div class="instance-ip"><b>${esc(ip)}</b><div class="peer-labels">${geoLabels(loc)}</div>${geoDetails(loc)}</div>`;
+  }).join("");
+  return `<div class="instance-addresses"><b>实例网卡地址 · ${unit(data.instance_ips.length)}</b><div>${cards}</div><small>仅显示已上报的网卡地址；不代表 NAT 后的公网出口。</small></div>`;
+}
+function scanDescription(scan) {
+  if (!scan || typeof scan.destinations !== "number") return "— 未采集";
+  if (!scan.destinations) return `${unit(scan.window_seconds)} 秒 · 无可见命中组`;
+  return `${unit(scan.window_seconds)} 秒 · 端口 ${unit(scan.port)} · ${unit(scan.destinations)} 个同 /24 IP`;
+}
+function scanPanel(scan) {
+  return `<div class="scan-summary"><b>同 /24 定向端口观察</b><small>${scanDescription(scan)}</small>${scan?.destinations ? `<div class="peer-totals"><span>SYN_SENT ${unit(scan.syn_sent)} 个 IP</span><span>仅 SYN ${unit(scan.syn_only)} 个 IP</span><span>已建立 ${unit(scan.established)} 个 IP</span></div>` : ""}<small>被动滑动采样，不能据此确定扫描。常见 Web 目的端口只按仅 SYN 的地址判定风险；旧版 Agent 未上报时显示 —。</small></div>`;
 }
 function peerPanel(data, prefs) {
   const side = $("#peer-side"), mode = $("#peer-range"), search = $("#peer-filter"), out = $("#peer-list");
@@ -529,7 +572,16 @@ function peerPanel(data, prefs) {
   search.value = prefs.query;
   const db = data.databases || {};
   const edition = (key, label) => `${label} ${esc(db[key]?.edition || "未就绪")}${db[key]?.checked ? " · 检查于 " + date(db[key].checked) : ""}`;
-  $("#geo-info").innerHTML = `${edition("city", "城市库")}<br>${edition("asn", "ASN 库")}<br>每日检查更新 · 位置仅供参考 · <a href="https://db-ip.com/" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a> (CC BY 4.0)`;
+  const checked = t => t ? ` · 检查于 ${date(t)}` : "";
+  const regionStatus = family => {
+    const r = db.ip2region?.[family];
+    return `${family.toUpperCase()} ${r?.ready ? "已就绪" : "未就绪"}${checked(r?.checked)}`;
+  };
+  const providerStatus = Object.keys(cdnNames).filter(p => p !== "akamai").map(p => {
+    const r = db.cdn?.providers?.[p];
+    return `${cdnNames[p]} ${r?.checked ? `${unit(r.prefixes)} 网段${checked(r.checked)}` : "未就绪"}`;
+  });
+  $("#geo-info").innerHTML = `${edition("city", "DB-IP 城市库")} · ${edition("asn", "ASN 库")}<br>ip2region · ${regionStatus("ipv4")} · ${regionStatus("ipv6")}<br>CDN · ${providerStatus.join("<br>")}<br>本地离线查询 · 每日检查更新 · 库中无匹配不等于非 CDN，归属地并非用户真实位置。<br><a href="https://db-ip.com/" target="_blank" rel="noopener noreferrer">DB-IP</a> (CC BY 4.0) · <a href="https://github.com/lionsoul2014/ip2region" target="_blank" rel="noopener noreferrer">ip2region</a>`;
   function renderPeers() {
     Object.assign(prefs, {side: side.value, mode: mode.value, query: search.value});
     const k = prefs.side, current = prefs.mode === "now", q = prefs.query.trim().toLowerCase();
@@ -540,12 +592,10 @@ function peerPanel(data, prefs) {
     }
     const values = Object.entries(list).map(([ip, count]) => {
       const loc = data.locations?.[ip] || {}, stats = data.peer_stats?.[k]?.[ip] || {};
-      const country = countryName(loc);
-      const place = [...new Set([country, loc.region, loc.city].filter(Boolean))].join(" · ");
-      const provider = [loc.asn ? `AS${loc.asn}` : "", loc.org].filter(Boolean).join(" · ");
-      return {ip, count, country, place, provider, stats, peak:data.peers?.[k]?.[ip], code:loc.code};
+      const g = geoDisplay(loc);
+      return {ip, count, loc, g, country:g.country, stats, peak:data.peers?.[k]?.[ip]};
     });
-    const entries = values.filter(x => [x.ip,x.place,x.provider,x.code].join(" ").toLowerCase().includes(q))
+    const entries = values.filter(x => [x.ip,x.g.place,x.g.asn,x.g.isp,x.g.secondary,x.loc.code,x.loc.ip2region?.code,cdnLabel(x.loc),x.loc.cdn_source].join(" ").toLowerCase().includes(q))
       .sort((a,b) => b.count - a.count || a.ip.localeCompare(b.ip));
     const total = current ? data.counts?.[k] : values.length;
     const limited = current ? total > values.length : data.limited_by_side?.[k];
@@ -562,15 +612,17 @@ function peerPanel(data, prefs) {
     const countries = [...groups].sort((a,b) => b[1].ips-a[1].ips).map(([name,g]) =>
       `<div class="country"><b>${esc(name)}</b><span>${unit(g.ips * 100 / entries.length)}%</span>
        <small>${unit(g.ips)} 个 IP · ${unit(g.count)} ${current ? "条" : "次"}${measure}</small></div>`).join("");
-    const cards = entries.map(({ip,count,place,provider,stats,peak},i) =>
-      `<div class="peer"><div class="peer-heading"><b id="peer-${i}">${esc(ip)}</b>${btn("复制","copy","peer-"+i,"link")}</div>
-       <p>${esc(place)}</p>${provider ? `<small>${esc(provider)}</small>` : ""}
+    const cdnCount = entries.filter(x => x.loc.cdn).length;
+    const cards = entries.map(({ip,count,loc,g,stats,peak},i) => {
+      return `<div class="peer"><div class="peer-heading"><b id="peer-${i}">${esc(ip)}</b>${btn("复制","copy","peer-"+i,"link")}</div>
+       <div class="peer-labels">${geoLabels(loc)}</div>${geoDetails(loc,g)}
        <div class="peer-totals">${current ? `<b>当前 ${unit(count)} 条</b>` : ""}<span>峰值 ${unit(peak)} 条</span><span>观察 ${unit(stats.observations)} 次</span></div>
-       ${stats.first ? `<small>首次 ${date(stats.first)} · 最近 ${date(stats.last)}</small>` : ""}</div>`).join("");
+       ${stats.first ? `<small>首次 ${date(stats.first)} · 最近 ${date(stats.last)}</small>` : ""}</div>`; }).join("");
     out.innerHTML = `<div class="peer-summary">
       <div><small>不同 IP</small><b>${unit(total)}${!current && limited ? "+" : ""}</b></div>
       <div><small>${q ? "筛选匹配" : "已列出"}</small><b>${unit(entries.length)}</b></div>
       <div><small>${current ? "列出连接数" : "列出观察次数"}</small><b>${unit(sum)}</b></div></div>
+      <small>已列出/筛选地址中 ${unit(cdnCount)} 个具有 CDN 网络线索；多 CDN IP 常见于网站访问，但不是无异常证明。</small>
       ${limited ? "<small>仅记录部分地址，汇总仅统计列出的明细。</small>" : ""}
       ${entries.length ? `<div class="peer-columns"><div><b>国家与地区 · IP 占比</b><div class="scroll peers">${countries}</div></div>
       <div><b>地址明细 · 按${current ? "连接数" : "并发峰值"}排序</b><div class="scroll peers">${cards}</div></div></div>` : `<small>${q ? "未匹配到地址" : "当前范围没有记录到地址"}</small>`}`;
@@ -598,8 +650,9 @@ function profile(n, r, archived = false) {
       if (request !== sequence || !panel.isConnected) return;
       panel.innerHTML = `<small>每 ${data.step / 60} 分钟一行 · 明细保留 ${data.retention} 小时 · * 部分采样缺少流量增量</small>
         ${historyTable(data)}
+        ${instanceAddressPanel(data)}
         <div class="row"><b>连接分布</b><div class="spacer"></div><select aria-label="统计窗口" id="peer-range" ${archived ? "disabled" : ""}><option value="now">${n.online ? "当前快照" : "离线快照"}</option><option value="period">所选历史时段</option></select></div>
-        <div class="row"><select aria-label="连接方向" id="peer-side"><option value="src">来源 IP</option><option value="dst">去向 IP</option></select><input id="peer-filter" aria-label="筛选对端" placeholder="IP、地区、ASN 或组织"></div>
+        <div class="row"><select aria-label="连接方向" id="peer-side"><option value="src">来源 IP</option><option value="dst">去向 IP</option></select><input id="peer-filter" aria-label="筛选对端" placeholder="IP、地区、ASN、运营商或 CDN"></div>
         <div id="peer-list"></div><small>按本地 TCP 监听端口推断方向，可能受 NAT、端口复用影响。峰值和观察次数按上方所选时段计算，同一地址每次采样最多计一次观察。</small>
         <small id="geo-info"></small>
         ${archived ? "" : `<div><b>TCP 监听端口 · ${unit(r.listen_count)}</b><p>${r.listen?.map((p)=>tag(p)).join(" ") || (r.listen ? "无" : "未采集")}${r.listen_count > 128 ? "（仅前 128 个）" : ""}</p></div>`}`;
@@ -637,7 +690,7 @@ function detail(i) {
   };
   showDetail(r.name,
     `${r.project} · ${n.name} · ${r.status} · 上报于 ${date(n.seen)}${n.online ? "" : " · 离线快照"}`,
-    `${controlPanel(n, r, true)}<div id="net-metrics"></div>${historySection()}<details><summary>实例配置与套餐</summary><div class="details">${Object.entries(values)
+    `${controlPanel(n, r, true)}<div id="net-metrics"></div>${scanPanel(r.subnet_scan)}${historySection()}<details><summary>实例配置与套餐</summary><div class="details">${Object.entries(values)
         .map(([k, v]) => `<span>${k}</span><b>${esc(v || "—")}</b>`)
         .join(
           "",
@@ -1036,17 +1089,18 @@ function paintEvidence(panel, e) {
       <div class="evidence-tools"><label>筛选进程<input type="search" data-process-filter placeholder="PID / 名称 / 端口 / 标记"></label><label>排序<select data-process-sort>${options({pid:"PID ↑",tcp_out:"TCP 出站 ↓",tcp_syn:"SYN ↓",peers:"对端数 ↓",public_peers:"公网对端数 ↓",listen:"监听端口数 ↓",comm:"名称 ↑"}, "pid")}</select></label></div><small data-process-count></small>
       <div class="scroll evidence-table" tabindex="0" aria-label="进程取证表，可横向滚动"><table><thead><tr>${["PID / PPID", "名称 / 可执行文件", "标记", "TCP 入 / 出 / SYN", "UDP", "对端 / 公网对端", "远端端口 / 样本", "监听端口 (协议 · 端口 · 范围)"].map(x => `<th>${x}</th>`).join("")}</tr></thead><tbody></tbody></table></div></section>`;
   const filter = panel.querySelector("[data-process-filter]"), sort = panel.querySelector("[data-process-sort]"), tbody = panel.querySelector("tbody");
+  const scanClues = p => Array.isArray(p.tcp_syn_ipv4_24_port_clues) ? p.tcp_syn_ipv4_24_port_clues.map(x => x && typeof x === "object" ? `TCP/${evidenceValue(x.port)} · ${evidenceValue(x.destinations)} IP · ${evidenceValue(x.syn_sockets)} SYN` : "—") : null;
   const listens = p => Array.isArray(p.listen) ? p.listen.map(l => l && typeof l === "object" ? `${evidenceValue(l.proto)} ${evidenceValue(l.port)} · ${evidenceValue(l.scope)}` : evidenceValue(l)) : p.listen;
   const render = () => {
     const q = filter.value.toLowerCase().trim(), key = sort.value;
-    const rows = processes.filter(p => !q || [p.pid,p.ppid,p.comm,p.exe,p.flags,p.remote_ports,p.remote_ports_sample,listens(p)].some(v => evidenceValue(v).toLowerCase().includes(q))).sort((a,b) => {
+    const rows = processes.filter(p => !q || [p.pid,p.ppid,p.comm,p.exe,p.flags,p.remote_ports,p.remote_ports_sample,scanClues(p),listens(p)].some(v => evidenceValue(v).toLowerCase().includes(q))).sort((a,b) => {
       if (key === "comm") return String(a.comm || "").localeCompare(String(b.comm || ""));
       const num = p => key === "listen" ? (Array.isArray(p.listen) ? p.listen.length : -1) : typeof p[key] === "number" ? p[key] : -1;
       if (key === "pid") return (num(a) < 0 ? Infinity : num(a)) - (num(b) < 0 ? Infinity : num(b));
       return num(b) - num(a);
     });
     panel.querySelector("[data-process-count]").textContent = `显示 ${rows.length} / ${processes.length} 条已保存记录`;
-    tbody.innerHTML = rows.map(p => `<tr><td><b>${ev(p.pid)}</b><small>PPID ${ev(p.ppid)}</small></td><td><b>${ev(p.comm)}</b><small>${ev(p.exe)}</small></td><td>${ev(p.flags)}</td><td>${ev(p.tcp_in)} / ${ev(p.tcp_out)} / ${ev(p.tcp_syn)}<small>出向目标 IP / 端口：${ev(p.tcp_out_peers)} / ${ev(p.tcp_out_remote_ports)}</small><small>SYN 目标 IP / 端口：${ev(p.tcp_syn_peers)} / ${ev(p.tcp_syn_remote_ports)}</small></td><td>${ev(p.udp)}</td><td>${ev(p.peers)} / ${ev(p.public_peers)}</td><td>${ev(p.remote_ports)}<small>${ev(p.remote_ports_sample)}</small></td><td>${ev(listens(p))}</td></tr>`).join("") || '<tr><td colspan="8">无可显示的进程记录。</td></tr>';
+    tbody.innerHTML = rows.map(p => `<tr><td><b>${ev(p.pid)}</b><small>PPID ${ev(p.ppid)}</small></td><td><b>${ev(p.comm)}</b><small>${ev(p.exe)}</small></td><td>${ev(p.flags)}</td><td>${ev(p.tcp_in)} / ${ev(p.tcp_out)} / ${ev(p.tcp_syn)}<small>出向目标 IP / 端口：${ev(p.tcp_out_peers)} / ${ev(p.tcp_out_remote_ports)}</small><small>SYN 目标 IP / 端口：${ev(p.tcp_syn_peers)} / ${ev(p.tcp_syn_remote_ports)}</small><small>匿名 /24 定向：${scanClues(p)?.length ? ev(scanClues(p)) : scanClues(p) ? "未命中" : "—"}</small></td><td>${ev(p.udp)}</td><td>${ev(p.peers)} / ${ev(p.public_peers)}</td><td>${ev(p.remote_ports)}<small>${ev(p.remote_ports_sample)}</small></td><td>${ev(listens(p))}</td></tr>`).join("") || '<tr><td colspan="8">无可显示的进程记录。</td></tr>';
   };
   filter.oninput = render;
   sort.onchange = render;
@@ -1084,7 +1138,7 @@ function audit() {
     <div class="report-content"><div class="report-ai"><div class="report-section-title"><h3>AI 审计报告</h3>${tag("模型分析 · 仅供参考", "gray")}</div><div class="markdown">${markdown(r.body) || "<p>无报告正文</p>"}</div></div>${hasReportEvidence(r) ? `<section class="report-evidence"><div class="report-section-title"><h3>${r.level === "auto_abuse" ? "封禁前指标与已保存证据" : "取证摘要与已保存证据"}</h3>${tag("真实证据")}</div>${btn("读取取证证据", "loadEvidence", r.id)}<div class="evidence-body" aria-live="polite"></div></section>` : '<p class="muted">指标报告不包含进程取证证据。</p>'}</div></details>`).join("") || empty("还没有审计报告")}</div></section>`;
 }
 
-const defaultAuditPrompt = "重点核查容器是否提供面向不特定公众的代理服务、是否存在恶意扫描、爆破、DDoS 或其他网络攻击、隧道/中转及进程伪装（进程名与真实可执行文件、用途、连接行为是否一致）；逐项给出可核查证据、置信度、正常业务的可能解释及缺失信息，禁止仅凭工具名、端口或连接数量定性。";
+const defaultAuditPrompt = "重点核查容器是否提供面向不特定公众的代理服务、是否存在恶意扫描、爆破、DDoS 或其他网络攻击、隧道/中转及进程伪装（进程名与真实可执行文件、用途、连接行为是否一致）；逐项给出可核查证据、置信度、正常业务的可能解释及缺失信息，区分正常 CDN 多 IP 访问与短时间同 /24 同端口扇出，禁止仅凭工具名、端口或连接数量定性。";
 const integrations = {
   tg: {
     title: "Telegram Bot", summary: "接收告警与恢复通知，通过私聊指令管理节点。",
@@ -1280,15 +1334,15 @@ async function updateIntegration(f, button, fields) {
 
 const alertKinds = {
   cpu: "CPU 使用率", memory_pct: "内存使用率", disk: "磁盘使用率", processes: "进程数",
-  tcp: "连接压力偏高", src_count: "来源 IP 分布异常", dst_count: "去向 IP 分布异常",
+  tcp: "连接压力偏高", subnet_scan: "同网段定向端口探测线索", src_count: "来源 IP 分布异常", dst_count: "去向 IP 分布异常",
   mbps: "网络速率风险", rate_limit: "限速配置提醒", quota_pct: "套餐占用率", offline: "节点离线",
 };
 function policyPanel(c) {
   const modes = {0: "关闭告警", 1: "仅站内", 2: "站内 + Telegram"};
   return `<section class="card" id="alert-policy">${head("告警与通知")}
-    <p>关闭告警仍采集指标，已有事件将标记为已停用。仅站内保留风险中心提醒，不发送 Telegram 消息。IP 分布按不同地址数量判断；限速提醒仅检查单网卡是否报告双向限速，不代表实际未限速。</p>
+    <p>关闭告警仍采集指标，已有事件将标记为已停用。仅站内保留风险中心提醒，不发送 Telegram 消息。IP 分布按不同地址数量判断；同网段定向端口探测默认为仅站内风险线索，不自动封禁；CDN 网络线索不是白名单。限速提醒仅检查单网卡是否报告双向限速，不代表实际未限速。</p>
     <form id="policies"><div class="fields">${Object.entries(alertKinds).map(([kind, label]) =>
-      `<label>${label}${["memory_pct", "src_count", "dst_count", "rate_limit"].includes(kind) ? "（默认关闭）" : ""}<select name="alert_${kind}">${options(modes, String(c["alert_"+kind]))}</select></label>`
+      `<label>${label}${["memory_pct", "src_count", "dst_count", "rate_limit"].includes(kind) ? "（默认关闭）" : kind === "subnet_scan" ? "（默认仅站内）" : ""}<select name="alert_${kind}">${options(modes, String(c["alert_"+kind]))}</select></label>`
     ).join("")}</div>
     <div class="row line"><small>${state.services.tg ? "Telegram 同时推送告警与恢复消息。" : "Telegram 尚未配置。可先保存策略，再到下方外部服务配置机器人。"}</small><div class="spacer"></div><button class="primary">保存通知策略</button></div></form></section>`;
 }
@@ -1357,7 +1411,7 @@ function settings() {
     )
       .map(
         ([k, v]) =>
-          `<label>${v}<input type="number" required name="${k}" value="${c[k]}" min="${k === "backup_hours" ? 0 : 1}"></label>`,
+          `<label>${v}<input type="number" required name="${k}" value="${c[k]}" min="${k === "backup_hours" ? 0 : 1}" ${k === "subnet_scan" ? 'max="256"' : ""}></label>`,
       )
       .join(
         "",

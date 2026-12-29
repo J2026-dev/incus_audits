@@ -25,6 +25,13 @@ MAX_SECONDS = 12
 MAX_RESULT_BYTES = 900 * 1024  # Reserve room for the result envelope and JSON spacing.
 MAX_LISTEN = 16
 MAX_PORTS = 16
+# Passive IPv4 SYN_SENT fanout evidence; keep these V1 wire limits in sync with
+# audit/inspection.py. Only counts for the strongest single /24 per port leave procfs.
+SYN_24_FIELD = 'tcp_syn_ipv4_24_port_clues'
+MAX_SYN_24_CLUES = 8
+SYN_24_MIN_DESTINATIONS = 16
+SYN_24_MIN_SOCKETS = 20
+SYN_24_WEB_PORTS = frozenset({80, 443, 8080, 8443})
 
 PROXY = {'xray', 'v2ray', 'sing-box', 'clash', 'mihomo', 'ss-server', 'ss-local',
          'tinyproxy', 'squid', '3proxy', 'danted', 'privoxy', 'trojan', 'gost', 'hysteria', 'brook'}
@@ -353,13 +360,30 @@ def tables(anchor, budget):
     return sockets
 
 
+def top_syn_24_clues(groups):
+    # groups is local-only, containing (IPv4 /24, destination port) keys and
+    # distinct last octets plus socket counts. Select ONE anonymous group per
+    # port, never sum across different /24s and never serialize their keys.
+    best = {}
+    for (_, port), (hosts, syn_sockets) in groups.items():
+        rank = (len(hosts), syn_sockets)
+        if (port not in SYN_24_WEB_PORTS and rank[0] >= SYN_24_MIN_DESTINATIONS and rank[1] >= SYN_24_MIN_SOCKETS):
+            if rank > best.get(port, (0, 0)):
+                best[port] = rank
+    ranked = sorted(best.items(), key=lambda item: (-item[1][0], -item[1][1], item[0]))
+    return [dict(port=port, destinations=rank[0], syn_sockets=rank[1])
+            for port, rank in ranked[:MAX_SYN_24_CLUES]]
+
+
 def network(row, ids, sockets, listeners, budget):
     row.update({key: None for key in NET_FIELDS}, listen=[], remote_ports_sample=[])
+    row[SYN_24_FIELD] = None
     if ids is None or sockets is None:
         return
     row.update({key: 0 for key in NET_FIELDS})
     peers, ports, binds = set(), set(), set()
     syn_peers, syn_ports, out_peers, out_ports = set(), set(), set(), set()
+    syn_24_groups = {}  # At most the already-bounded number of owned socket inodes.
     for inode in ids & sockets.keys():
         proto, local, remote, state, listening = sockets[inode]
         direction = None
@@ -382,6 +406,13 @@ def network(row, ids, sockets, listeners, budget):
             if direction == 'tcp_syn':
                 syn_peers.add(remote[0])
                 syn_ports.add(remote[1])
+                # endpoint() already normalizes IPv4-mapped IPv6; native IPv6,
+                # established TCP, UDP and common web ports are not candidates.
+                if remote[0].version == 4 and remote[1] not in SYN_24_WEB_PORTS:
+                    address = int(remote[0])
+                    group = syn_24_groups.setdefault((address >> 8, remote[1]), [set(), 0])
+                    group[0].add(address & 255)
+                    group[1] += 1
             elif direction == 'tcp_out':
                 out_peers.add(remote[0])
                 out_ports.add(remote[1])
@@ -390,6 +421,7 @@ def network(row, ids, sockets, listeners, budget):
                tcp_syn_peers=len(syn_peers), tcp_syn_remote_ports=len(syn_ports),
                tcp_out_peers=len(out_peers), tcp_out_remote_ports=len(out_ports),
                listen=[dict(proto=p, port=n, scope=s) for p, n, s in sorted(binds)[:MAX_LISTEN]])
+    row[SYN_24_FIELD] = top_syn_24_clues(syn_24_groups)
     if len(binds) > MAX_LISTEN:
         budget.truncated = True
         budget.limitations.add('socket_limit')

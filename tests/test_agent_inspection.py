@@ -141,6 +141,7 @@ class ProcInspection(unittest.TestCase):
                                    remote_ports=3, remote_ports_sample=[80, 443, 54321],
                                    tcp_syn_peers=1, tcp_syn_remote_ports=1,
                                    tcp_out_peers=1, tcp_out_remote_ports=1,
+                                   tcp_syn_ipv4_24_port_clues=[],
                                    listen=[dict(proto='tcp', port=443, scope='wildcard'),
                                            dict(proto='udp', port=53, scope='loopback')]))
         self.assertEqual(evidence['processes'][0]['ppid'], 0)
@@ -205,6 +206,97 @@ class ProcInspection(unittest.TestCase):
         signals = [s for s in process_analysis.derived_evidence(evidence)['signals'] if s['pid'] == row['pid']]
         self.assertEqual([(s['code'], s['severity']) for s in signals], [('scan_syn_fanout', 'high')])
 
+    def test_same24_syn_clues_require_same_port_and_same_ipv4_prefix(self):
+        f = Fixture()
+        f.data[201].update(comm=b'python3', exe='/fixture/python3', fds=[])
+        f.tables = {proto: [] for proto in f.tables}
+
+        def add(remote, port, *, proto='tcp', state=b'02', local_port=None, owner=201):
+            inode = 100 + sum(map(len, f.tables.values()))
+            local_ip = 'fd00::2' if proto.endswith('6') else '10.0.0.2'
+            local = (local_ip, local_port if local_port is not None else 40000 + inode)
+            f.tables[proto].append(socket_line(local, (remote, port), state, inode))
+            f.data[owner]['fds'].append(f'socket:[{inode}]')
+
+        # 16 distinct IPv4 hosts + 6 additional SYN sockets. IPv4-mapped
+        # IPv6 joins the same IPv4 group, without double-counting its address.
+        for n in range(1, 16):
+            add(f'10.40.1.{n}', 2222)
+        add('::ffff:10.40.1.16', 2222, proto='tcp6')
+        add('::ffff:10.40.1.1', 2222, proto='tcp6')
+        for _ in range(5):
+            add('10.40.1.1', 2222)
+        f.data[201]['fds'].append(f.data[201]['fds'][-1])  # Duplicate descriptor, NOT a new socket.
+        # Another /24 on the same port has an equally broad observed host set
+        # but fewer SYN sockets; it must never be merged with the first group.
+        for n in range(1, 17):
+            add(f'10.40.2.{n}', 2222)
+        for _ in range(4):
+            add('10.40.2.1', 2222)
+        add('10.40.2.1', 2222)  # 21 vs 22 sockets; the IPv4-mapped group wins.
+        # 20 hosts on one port spread across two /24s: no qualifying group.
+        # 20 hosts in one /24 spread across two ports: likewise no group.
+        for n in range(1, 11):
+            add(f'10.41.1.{n}', 3333)
+            add(f'10.41.2.{n}', 3333)
+            add(f'10.42.1.{n}', 4444)
+            add(f'10.42.1.{n+10}', 4445)
+        for n in range(1, 17):
+            add(f'10.43.1.{n}', 5555)
+        for _ in range(3):
+            add('10.43.1.1', 5555)  # 16 addresses but only 19 sockets.
+        for _ in range(20):
+            add('10.44.1.1', 6666)  # One-address retry storm.
+        for n in range(1, 21):
+            for port in (80, 443, 8080, 8443):
+                add(f'10.45.1.{n}', port)
+            add(f'fd00:1::{n}', 7777, proto='tcp6')  # Native IPv6 excluded.
+            add(f'10.46.1.{n}', 8888, proto='udp', state=b'01')
+            add(f'10.47.1.{n}', 8889, state=b'03')  # SYN_RECV excluded.
+            add(f'10.48.1.{n}', 8890, state=b'01')  # Established excluded.
+        # Both sides of the connection and different owners are separate.
+        add('0.0.0.0', 0, state=b'0A', local_port=9000)
+        for n in range(1, 21):
+            add(f'10.50.1.{n}', 8891, state=b'01', local_port=9000)  # Inbound established.
+            add(f'10.51.1.{n}', 8892, owner=201 if n <= 10 else 202)  # Split ownership.
+        # Positive control on a distinct port.
+        for n in range(1, 21):
+            add(f'10.49.1.{n}', 9999)
+        evidence = f.collect()
+        self.assertEqual(evidence['network_coverage'], 'complete')
+        self.assertEqual(json.loads(inspection.encode_evidence(evidence)), evidence)
+        row = evidence['processes'][1]
+        expected = [dict(port=9999, destinations=20, syn_sockets=20),
+                    dict(port=2222, destinations=16, syn_sockets=22)]
+        self.assertEqual(row[ins.SYN_24_FIELD], expected)
+        self.assertEqual(evidence['processes'][0][ins.SYN_24_FIELD], [])
+        self.assertEqual(evidence['processes'][2][ins.SYN_24_FIELD], [])
+        ev = process_analysis.derived_evidence(evidence)
+        signals = [s for s in ev['signals'] if s['code'] == 'scan_syn_same24_port']
+        self.assertEqual([(s['pid'], s['severity']) for s in signals], [(row['pid'], 'medium')])
+        self.assertEqual(len(signals[0]['observed']), 2)
+        for text in (json.dumps(evidence), json.dumps(process_analysis.model_evidence(ev)), json.dumps(signals)):
+            for private in ('10.40.1', '10.40.2', '10.49.1', 'fd00:1', 'socket:['):
+                self.assertNotIn(private, text)
+        self.assertEqual((ins.SYN_24_FIELD, ins.MAX_SYN_24_CLUES, ins.SYN_24_MIN_DESTINATIONS,
+                          ins.SYN_24_MIN_SOCKETS, ins.SYN_24_WEB_PORTS),
+                         (inspection.SYN_24_FIELD, inspection.MAX_SYN_24_CLUES, inspection.SYN_24_MIN_DESTINATIONS,
+                          inspection.SYN_24_MIN_SOCKETS, inspection.SYN_24_WEB_PORTS))
+
+    def test_same24_syn_clues_are_bounded_and_ranked(self):
+        # Synthetic groups only. Ranking prioritizes distinct addresses, then
+        # SYN sockets, then ascending port; distinct /24s never merge.
+        groups = {(0x0a0101, port): (set(range(1, 21)), 20) for port in range(9000, 9010)}
+        groups[(0x0a0102, 9009)] = (set(range(1, 22)), 21)
+        groups[(0x0a0101, 9008)] = (set(range(1, 21)), 22)
+        groups[(0x0a0101, 443)] = (set(range(1, 30)), 29)  # Excluded even in the final selector.
+        clues = ins.top_syn_24_clues(groups)
+        self.assertEqual(len(clues), ins.MAX_SYN_24_CLUES)
+        self.assertEqual([clue['port'] for clue in clues], [9009, 9008, *range(9000, 9006)])
+        self.assertEqual(clues[0], dict(port=9009, destinations=21, syn_sockets=21))
+        self.assertEqual(clues[1], dict(port=9008, destinations=20, syn_sockets=22))
+        self.assertTrue(all(set(clue) == {'port', 'destinations', 'syn_sockets'} for clue in clues))
+
     def test_safe_worker_comm_and_exact_udev_alias(self):
         f = Fixture()
         f.data[201].update(comm=b'systemd-udevd', exe='/usr/bin/udevadm')
@@ -234,6 +326,7 @@ class ProcInspection(unittest.TestCase):
         self.assertFalse(any(pid == 301 for pid, _ in f.sensitive_reads))
         for row in evidence['processes']:
             self.assertTrue(all(row[key] is None for key in ins.NET_FIELDS))
+            self.assertIsNone(row[ins.SYN_24_FIELD])
 
     def test_same_pid_namespace_wrong_cgroup_is_not_read(self):
         f = Fixture()
@@ -260,6 +353,7 @@ class ProcInspection(unittest.TestCase):
         e = f.collect()
         row = e['processes'][1]
         self.assertTrue(all(row[key] is None for key in ins.NET_FIELDS))
+        self.assertIsNone(row[ins.SYN_24_FIELD])
         self.assertIn('exe_unreadable', row['flags'])
         self.assertIn('fd_unreadable', e['limitations'])
         self.assertEqual(e['network_coverage'], 'partial')
@@ -269,6 +363,7 @@ class ProcInspection(unittest.TestCase):
         e = f.collect()
         self.assertIn('net_unreadable', e['limitations'])
         self.assertTrue(all(e['processes'][1][key] is None for key in ins.NET_FIELDS))
+        self.assertIsNone(e['processes'][1][ins.SYN_24_FIELD])
 
     def test_limits_and_unattributed_counts(self):
         f = Fixture()

@@ -93,6 +93,50 @@ class ProcessAnalysis(unittest.TestCase):
         for key in (*keys, 'remote_ports_sample'):
             self.assertIn(key, pa.PROCESS_PROMPT)
 
+    def test_same24_syn_signal_and_model_allowlist(self):
+        key = pa.SYN_24_FIELD
+        clue = dict(port=2222, destinations=16, syn_sockets=20)
+        row = process(tcp_syn=20, peers=16, remote_ports=1, tcp_syn_peers=16, tcp_syn_remote_ports=1,
+                      **{key: [clue]})
+        ev = pa.derived_evidence(snapshot([row]))
+        self.assertEqual({(s['code'], s['severity']) for s in ev['signals']},
+                         {('scan_syn_fanout', 'high'), ('scan_syn_same24_port', 'medium')})
+        signal = next(s for s in ev['signals'] if s['code'] == 'scan_syn_same24_port')
+        detail = ' '.join(signal['observed'])
+        self.assertIn('TCP/2222', detail)
+        self.assertIn('16', detail)
+        self.assertIn('20', detail)
+        self.assertIn('/24', detail)
+        model = pa.model_evidence(ev)
+        self.assertEqual(model['process_rows'][0][model['process_columns'].index(key)], [clue])
+        # Defense in depth at the model projection: nested extra fields cannot
+        # be sent even if a caller bypasses the controller's strict validator.
+        raw = row | {key: [clue | {'prefix': '192.0.2.0/24', 'ip': '192.0.2.8', 'path': '/secret/path'}]}
+        model = pa.model_evidence(pa.derived_evidence(snapshot([raw])))
+        self.assertEqual(model['process_rows'][0][model['process_columns'].index(key)], [clue])
+        for private in ('192.0.2.0', '192.0.2.8', '/secret/path'):
+            self.assertNotIn(private, json.dumps(model))
+
+    def test_same24_syn_signal_abstains_on_missing_weak_or_web_clues(self):
+        key = pa.SYN_24_FIELD
+        legacy = process(tcp_syn=50, peers=40, remote_ports=5, tcp_syn_peers=40, tcp_syn_remote_ports=5)
+        for clues in (None, [], [dict(port=2222, destinations=15, syn_sockets=40)],
+                      [dict(port=2222, destinations=16, syn_sockets=19)],
+                      *([dict(port=p, destinations=20, syn_sockets=20)] for p in pa.SYN_24_WEB_PORTS)):
+            with self.subTest(clues=clues):
+                ev = pa.derived_evidence(snapshot([legacy | {key: clues}]))
+                self.assertNotIn('scan_syn_same24_port', [s['code'] for s in ev['signals']])
+        ev = pa.derived_evidence(snapshot([legacy, legacy | {'pid': 3, key: None}, legacy | {'pid': 4, key: []}]))
+        self.assertNotIn('scan_syn_same24_port', [s['code'] for s in ev['signals']])
+        model = pa.model_evidence(ev)
+        idx = model['process_columns'].index(key)
+        self.assertEqual([values[idx] for values in model['process_rows']], [None, None, []])
+        for term in (key, 'destinations', 'syn_sockets', '80/443/8080/8443', 'CDN、多 IP', '不是恶意扫描或正常业务的证明',
+                     '健康检查', '服务发现', '授权资产巡检', '连接失败重试', '不能当作重复独立证据',
+                     '不得从匿名 /24 线索猜测具体网段、目标 IP、供应商或网络归属',
+                     '没有逐套接字映射可将匿名线索与这些标签对应'):
+            self.assertIn(term, pa.PROCESS_PROMPT)
+
     def test_prompt_explains_socket_metrics_and_unavailable_raw_records(self):
         for expected in ('tcp 为已建立 TCP 套接字数', 'tcp_in/tcp_out 为按方向估计的已建立 TCP 套接字数',
                          '非去重会话数', '同容器回环连接的两端套接字可各计一次',

@@ -24,6 +24,8 @@ AI_SAFETY_PROMPT = (
     '区分已观测事实、推测与未证实项，列出正常替代解释（Web/CDN、下载或备份、监控、合法 VPN/运维、服务扇出等）。'
     '没有进程快照、认证日志、包/流向信息或外部可达性验证时，不得编造或断言进程、公共代理、扫描、爆破、DDoS 或攻击源。'
     '连接数、流量、资源使用量或软件名称本身不能证明攻击或违规。缺失不等于零。'
+    '合法 CDN 网站、对象存储或服务分发可连接多个地址及 ASN。若有 dst_cdn_context，仅代表当前已记录的部分去向 IP 与公开 CDN 网段或 ASN 参考的匿名匹配，未匹配不等于非 CDN。公共 CDN 网段不代表特定服务、域名、流量内容或无风险，不得把大量 Web IP 直接定性为扫描。'
+    'subnet_scan 与 subnet_scan_peak 为当前或历史最强的一个匿名 IPv4 /24 同目的端口滑动窗口观察，非扫描速率；destinations、syn_sent、established、syn_only 都是不同目的 IP 数，可能重叠（syn_only 不与 established 重叠），不能加和重叠窗口。需考虑正常服务发现、健康检查、连接失败等解释；禁止将其作为自动封禁依据。'
     'CPU 为单核百分比，容量与流量为字节，rate 为字节/秒，TCP 为已建立套接字数（同容器回环连接两端可能各计一次，不等于去重会话）；UDP 为套接字数，listen_count 为不同 TCP 监听端口数。'
     'window_seconds=0 表示最近已采样指标而非零秒观测；短期关注突增，全天关注持续性与周期。系统不保存原始逐连接端点配对、认证日志或流量载荷；不得建议从本系统查询未采集的记录。'
     '最后给出所需证据及不影响业务的人工排查建议，不建议主动扫描外网、直接停止业务或自动封禁。'
@@ -113,7 +115,31 @@ def request(url, data, headers=None, size=None, method=None):
         conn.close()
 
 
-def evidence(db, node_id, target, level):
+def cdn_context(row, geo):
+    """Summarize recorded destinations without exporting addresses, ASN or geography."""
+    peers = row.get('dst')
+    if geo is None or not isinstance(peers, dict) or not peers:
+        return None
+    # At most the Agent's 16 retained destination addresses. No per-IP network lookup.
+    try:
+        locations = geo.lookup(peers.keys()).get('locations', {})
+        prefix = asn = 0
+        for address in peers:
+            entry = locations.get(address, {})
+            if entry.get('cdn'):
+                source = entry.get('cdn_source')
+                if source in ('prefix', 'official_prefix', 'official'):
+                    prefix += 1
+                elif source in ('asn', 'asn_hint'):
+                    asn += 1
+        return {'listed_destinations': len(peers), 'observed_destinations': row.get('dst_count'),
+                'official_prefix_matches': prefix, 'asn_reference_matches': asn,
+                'unclassified': len(peers)-prefix-asn}
+    except Exception:
+        return None  # Geographic data are optional and must not prevent AI review.
+
+
+def evidence(db, node_id, target, level, geo=None):
     s.require(level in LEVELS)
     node = db.execute('SELECT * FROM nodes WHERE id=?', (s.number(node_id),)).fetchone()
     s.require(node and s.online(node, s.now()), '请先等待节点上线')
@@ -123,19 +149,31 @@ def evidence(db, node_id, target, level):
     s.require(metrics or level == 'process', '暂未取得指标')
     window = LEVELS[level]
     payload = {'current': metrics, 'window_seconds': window}
+    if row.get('subnet_scan') is not None:
+        payload['subnet_scan'] = s.clean_subnet_scan(row['subnet_scan'])
+    context = cdn_context(row, geo)
+    if context is not None:
+        payload['dst_cdn_context'] = context
     if window:
-        buckets = {}
+        buckets, peak = {}, None
         for sample in db.execute('SELECT ts,metrics FROM samples WHERE node=? AND target=? AND ts>=? ORDER BY ts',
                                   (node_id, target, s.now() - window)):
             ts, raw = sample['ts'], sample['metrics']
             bucket = buckets.setdefault(ts // (300 if level == 'hour' else 3600), {})
-            for k, v in json.loads(raw).items():
+            observation = json.loads(raw)
+            if observation.get('subnet_scan') is not None:
+                scan = s.clean_subnet_scan(observation['subnet_scan'])
+                if peak is None or s.subnet_scan_rank(scan) > s.subnet_scan_rank(peak):
+                    peak = scan
+            for k, v in observation.items():
                 if k not in s.METRICS or type(v) not in (float, int):
                     continue
                 acc = bucket.setdefault(k, [0, 0, 0])
                 acc[0] += v
                 acc[1] += 1
                 acc[2] = max(acc[2], v)
+        if peak is not None:
+            payload['subnet_scan_peak'] = peak
         if buckets:
             payload['series'] = [{'bucket': i - min(buckets),
                                   'mean_max_count': {k: [round(a/n, 2), m, n] for k, (a, n, m) in b.items()}}
@@ -180,7 +218,8 @@ def telegram_command(db, message, allowed):
 
 
 class Services:
-    def __init__(self, path, env=None):
+    def __init__(self, path, env=None, geo=None):
+        self.geo = geo
         self.path = Path(path) if path is not None else None
         source = os.environ if env is None else env
         self.file = source.get('INTEGRATIONS_FILE')
@@ -272,7 +311,7 @@ class Services:
             level, target = data['level'], s.text(data['target'], 257)
             captured = None
             with s.connect(self.path) as db:
-                host, payload = evidence(db, data['id'], target, level)
+                host, payload = evidence(db, data['id'], target, level, self.geo)
                 if level == 'process':
                     s.require(set(data) == {'id', 'target', 'level', 'inspection'}, '进程快照需要本次取证任务')
                     captured = process_analysis.derived_evidence(inspection.for_analysis(

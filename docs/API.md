@@ -11,7 +11,7 @@
 | POST `/login` | `{"password":"..."}` → 设置 Cookie；每分钟全局至多 20 次失败 |
 | POST `/logout` | `{}` → 立即注销 |
 | GET `/dashboard` | 只读一致性快照，结构见下文 |
-| POST `/network` | `{"id":1,"target":"default/ct-01","hours":1}` 查询单实例，窗口 1/24/168/336 小时，返回 `rows,step,retention,peers,limited`。按时间倒序聚合，`step` 单位秒，`retention` 单位小时，`traffic` 为有效样本双向增量之和，`speed` 为同次双向合计峰值，`deltas` 表示完整流量样本数。`peers` 是各对端并发峰值或 null；`current`、`counts`、`limited_by_side`、`peer_stats` 按 `src/dst` 区分当前明细、当前不同地址数、历史是否截断、历史观察信息（地址 → `observations,first,last`）。`locations` 为已记录地址的本地查询结果（`code,country,region,city,asn,org` 或 `special:true`）；`databases` 含 `city/asn` 的 `edition,checked`。使用数据的页面须标注 [IP Geolocation by DB-IP](https://db-ip.com/)（CC BY 4.0）。 |
+| POST `/network` | `{"id":1,"target":"default/ct-01","hours":1}` 查询单实例，窗口 1/24/168/336 小时，返回 `rows,step,retention,peers,limited`。按时间倒序聚合，`step` 单位秒，`retention` 单位小时，`traffic` 为有效样本双向增量之和，`speed` 为同次双向合计峰值，`deltas` 表示完整流量样本数。`peers` 是各对端并发峰值或 null；`current`、`counts`、`limited_by_side`、`peer_stats` 按 `src/dst` 区分当前明细、当前不同地址数、历史是否截断、历史观察信息（地址 → `observations,first,last`）。`locations` 为已记录地址的本地查询结果（`code,country,region,city,asn,org` 或 `special:true`）；`instance_ips` 为当前上报的网卡地址；Geo `locations` 同时覆盖这些地址。`locations[ip].ip2region` 可为独立 `{code,country,region,city,isp}` 参考；CDN 匹配可含 `cdn,cdn_source,cdn_confidence`（`cloudflare/fastly/cloudfront`、`official_prefix`、`confirmed`；或 `akamai`、`asn`、`possible`）。`databases` 含 `city/asn` 的 `edition,checked`，`ip2region.ipv4/ipv6` 的 `ready,checked,updated`，以及 `cdn:{checked,providers}`（各提供商 `checked,prefixes`）。每桶可含 `subnet_scan,subnet_scan_samples`，为最强真实分组及有效采样数，而非窗口求和。使用数据的页面须标注 [IP Geolocation by DB-IP](https://db-ip.com/)（CC BY 4.0）。 |
 | POST `/pair` | `{"name":"node-01"}` → `{"code":"..."}`，10 分钟，一次性；重发作废同名未用配对码 |
 | POST `/rebind` | `{"id":1,"confirm":"node-01"}` → 10 分钟内有效的单次 `code`。兑换时旧令牌失效、当前快照清空，保留 ID 与历史 |
 | POST `/pair/cancel` | `{"name":"node-01","expires":1700000600}` 取消对应的待用配对码 |
@@ -25,7 +25,7 @@
 | POST `/inspection` | 管理员创建按需进程取证任务：`{"id":1,"target":"default/ct-01","uuid":"实例 UUID"}` → `{id,status,expires,error}`。 |
 | POST `/inspection/status` | `{"id":"取证任务 UUID"}` → 任务摘要；状态 `pending/sent/succeeded/failed/expired`。 |
 | POST `/audit/evidence` | `{"id":1}`（报告 ID） → `{"evidence":{...}}`，指标报告的 evidence 为 null。 |
-| POST `/settings` | 如 `{"tcp":1500,"raw_hours":24}`，只更新传入的整数项。`alert_` 后拼 `cpu,memory_pct,disk,processes,tcp,mbps,quota_pct,offline,src_count,dst_count,rate_limit` 中的类型；值为 `0` 关闭告警、`1` 仅站内、`2` 站内及 Telegram。`alert_memory_pct,alert_src_count,alert_dst_count,alert_rate_limit` 默认 0，其他默认 2。支持的字段与范围以 `audit/store.py` 的 RULES 为准 |
+| POST `/settings` | 如 `{"tcp":1500,"raw_hours":24}`，只更新传入的整数项。`alert_` 后拼 `cpu,memory_pct,disk,processes,tcp,mbps,quota_pct,offline,src_count,dst_count,rate_limit,subnet_scan` 中的类型；值为 `0` 关闭告警、`1` 仅站内、`2` 站内及 Telegram。`alert_memory_pct,alert_src_count,alert_dst_count,alert_rate_limit` 默认 0，`alert_subnet_scan` 默认 1，其他默认 2。支持的字段与范围以 `audit/store.py` 的 RULES 为准 |
 | POST `/backup` | `{}` → `{"name":"incus-audits-....dump"}`，同步上传 |
 | POST `/storage` | `{"node":1,"start":0,"end":null}` → 只读预览。节点 0 为全部，时间为 `[start,end)`，null 结束时间由服务端填充。返回数据库总字节 `size`、实际 `end`、首尾时间 `first,last` 和 `counts:{samples,hourly,events,reports,abuse_cases}`。只选完整小时、结束时间匹配的事件；无编号的旧报告仅参与全部节点清理。 |
 | POST `/purge` | 传入预览的 `node,start,end`（均为整数）、`counts` 和 `confirm:"清除历史"`。事务内删除记录并核对各类数量，不匹配则回滚。保留当前快照、活动告警、操作日志、配置和备份；重置自动观察窗口、取消未下发自动任务，不删除 Incus 快照。 |
@@ -58,7 +58,7 @@
 Agent 只执行只读、范围验证的取证；`POST /inspection/result` 要求同一节点 Bearer 令牌，体为 `{id,ok:true,evidence}` 或 `{id,ok:false,error}`。不接受未知字段、原始参数、任意路径或对端 IP；错误只能是固定码。结果有大小和数量限制。`evidence` V1：
 
 - `sampled,duration_ms,process_count,scanned,truncated,limitations,unattributed,network_coverage`，缺失/受限不等于零。
-- `processes[]`：`pid,ppid,comm,exe,flags,tcp_in,tcp_out,tcp_syn,udp,peers,public_peers,remote_ports,remote_ports_sample,listen`；进程名称和执行对象仅为脱敏 basename/标签，禁止上传路径、原始 argv、环境、流量内容。未知数值为 null。v0.7.1 可额外提供 `tcp_syn_peers,tcp_syn_remote_ports,tcp_out_peers,tcp_out_remote_ports`（分别是 SYN_SENT 或估计出向的已建立 TCP 套接字的独立目的 IP/端口数量）；旧 Agent 缺少方向统计时，不用混合对端数替代。安全匹配的短数字内核工作线程名称可保留斜杠，其他路径仍脱敏。监听记录 `{proto,port,scope}`（绑定范围 loopback/wildcard/private/public/link/other）。
+- `processes[]`：`pid,ppid,comm,exe,flags,tcp_in,tcp_out,tcp_syn,udp,peers,public_peers,remote_ports,remote_ports_sample,listen`；进程名称和执行对象仅为脱敏 basename/标签，禁止上传路径、原始 argv、环境、流量内容。未知数值为 null。v0.7.1 可额外提供 `tcp_syn_peers,tcp_syn_remote_ports,tcp_out_peers,tcp_out_remote_ports`（分别是 SYN_SENT 或估计出向的已建立 TCP 套接字的独立目的 IP/端口数量）；旧 Agent 缺少方向统计时，不用混合对端数替代。v0.8.0 可额外提供 `tcp_syn_ipv4_24_port_clues`，匿名 IPv4 /24 同目的端口组列表 `{port,destinations,syn_sockets}`，每进程最多 8 组、每端口一组，非 Web 端口且至少 16 个不同地址和 20 个 SYN_SENT 套接字，空列表表示未命中、缺失或 null 表示不可用。安全匹配的短数字内核工作线程名称可保留斜杠，其他路径仍脱敏。监听记录 `{proto,port,scope}`（绑定范围 loopback/wildcard/private/public/link/other）。
 - `flags` 为固定的代理/隧道/扫描工具及参数模式、名称不符、可执行文件删除/内存对象/不可读取等线索，并非违规判定。
 
 完成后管理员使用 `level:"process"` 与相同节点、实例、任务 ID 调用 `/audit`。主控重新核对身份、在线状态与证据有效期，得出固定规则线索并将必要的进程和统计字段送往模型。报告保留原始脱敏证据和本地 `signals`、`signals_total`、`signals_truncated`、`ai_status`；模型失败也可保留已采集证据及失败说明。`/audit/evidence` 按报告读取，不在仪表盘全量下发。临时取证结果约 30 分钟有效；重新绑定、撤销、范围数据清理、身份变化会使任务失效。备份排除 `inspection_jobs` 数据，恢复与控制任务表一同清除；已保存报告证据随历史及归档保存。
@@ -130,3 +130,7 @@ Agent 只执行只读、范围验证的取证；`POST /inspection/result` 要求
 旧 Agent 可忽略未知响应字段；未确认时重发同一任务 ID，未下发即已达目标状态、实例变动或不支持会取消。Agent 仅处理认证成功的上报返回的任务，执行前及写入前验证有效期，重新读取本地实例检查身份、项目、成员、状态及 ETag。只允许固定启动保护 `security.protection.start`、本系统标记 `user.incus-audits.ban` 与必要的非强制 stop/start（20 秒状态操作超时参数，35 秒等待参数）；配置写入用 If-Match，Incus 状态 PUT 不强制执行实例 If-Match，操作期间不可并发变更目标。保留外部保护，不接受任意命令、配置键或路径。解封仅恢复受管保护原值，只有确认由本系统停机且状态仍安全时才尝试一次启动。操作失败可能留下保护，解封释放成功后启动失败也可能不会恢复业务；需核查实际状态。
 
 3. `/control/result`：当前节点令牌 + `{"id":"87654321-4321-4321-8321-cba987654321","ok":true}` 或 `{"id":"...","ok":false,"error":"control_disabled"}` → `{"ok":true}`。只接受已下发给此节点的任务，未知/其他节点任务返回认证失败；失败原因限定为安全错误码（未知值归为 `agent_error`），不回传 Incus 原始错误。重复相同确认安全，结果不一致、取消或超出接收期限拒绝。此接口不使用管理员 Cookie。
+
+### v0.8.0 持续网络风险观察
+
+Agent 的实例快照可含 `subnet_scan:{window_seconds:120,port,destinations,syn_sent,established,syn_only}`，表示一个匿名 IPv4 `/24`、同一目的 TCP 端口的被动滑动窗口分组，各计数单位为不同目的 IP，`destinations = established + syn_only`、`syn_only <= syn_sent <= destinations`。空组 `port:null`、计数均为 0；缺失表示不可用。控制面 `subnet_scan` 阈值默认为 16（包含边界，范围 1–256），Web 端口 80/443/8080/8443 用 `syn_only`、其余用 `destinations`。仅普通风险提醒，不执行封禁，不改变原自动处置规则。AI 可收到当前及历史最强匿名分组、当前已记录的部分去向地址 CDN 匹配数量，不收到对端 IP、实际网段、运营商或 CDN 组织名。

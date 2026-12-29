@@ -28,8 +28,8 @@ class Controller(ThreadingHTTPServer):
         self.failures = deque(maxlen=20)
         self.sessions = {}
         s.init(path)
-        self.services = Services(path, {} if demo else env)
         self.geo = GeoDB((env or {}).get('GEOIP_DIR'))
+        self.services = Services(path, {} if demo else env, geo=self.geo)
         super().__init__((bind, port), Handler)
 
     def login(self, password):
@@ -156,6 +156,7 @@ class Handler(BaseHTTPRequestHandler):
                 history = s.network(db, data)
             addresses = {ip for groups in (history['peers'] or {}, history['current'])
                          for group in groups.values() for ip in group}
+            addresses.update(history.get('instance_ips', []))
             return self.send(dict(history, **app.geo.lookup(addresses)))
         if path == '/api/v1/audit':
             s.require(not app.demo, '演示模式不执行 AI 审计')

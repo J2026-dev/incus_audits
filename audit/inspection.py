@@ -9,6 +9,13 @@ MAX_RESULT_BYTES = 1024 * 1024
 MAX_PROCESSES = 1024
 MAX_PORTS = 128
 MAX_NAME = 64
+# Additive process V1 field; these limits mirror the standalone Agent.
+SYN_24_FIELD = 'tcp_syn_ipv4_24_port_clues'
+MAX_SYN_24_CLUES = 8
+SYN_24_MIN_DESTINATIONS = 16
+SYN_24_MIN_SOCKETS = 20
+SYN_24_WEB_PORTS = frozenset({80, 443, 8080, 8443})
+SYN_24_CLUE_FIELDS = {'port', 'destinations', 'syn_sockets'}
 TTL = 300
 MAX_DELIVERIES = 3
 RETENTION = 1800
@@ -87,6 +94,35 @@ def name(value, *, kernel_comm=False):
                                                        and not IPV4_CANDIDATE.search(value)), '进程名称未脱敏')
 
 
+def validate_syn_24_clues(process, complete):
+    # Omitted means a legacy agent/snapshot; null means unreadable. A measured
+    # list (possibly empty) contains at most one qualifying anonymous /24 per
+    # port. No prefix, host octet, IP, endpoint, or arbitrary extra key is valid.
+    if SYN_24_FIELD not in process:
+        return
+    clues = process[SYN_24_FIELD]
+    if clues is None:
+        s.require(not complete, '完整网络覆盖不能包含未知网络计数')
+        return
+    clues = items(clues, MAX_SYN_24_CLUES)
+    syn, peers, ports = (process.get(key) for key in ('tcp_syn', 'tcp_syn_peers', 'tcp_syn_remote_ports'))
+    s.require(None not in (syn, peers, ports))
+    seen_ports = set()
+    total_syn = 0
+    for clue in clues:
+        fields(clue, SYN_24_CLUE_FIELDS)
+        port = s.number(clue['port'], 1, 65535)
+        s.require(port not in SYN_24_WEB_PORTS and port not in seen_ports)
+        seen_ports.add(port)
+        destinations = s.number(clue['destinations'], SYN_24_MIN_DESTINATIONS, 256)
+        syn_sockets = s.number(clue['syn_sockets'], SYN_24_MIN_SOCKETS, syn)
+        s.require(destinations <= syn_sockets and destinations <= peers)
+        total_syn += syn_sockets
+    # Ports differ, so their SYN socket subsets cannot overlap. Host sets may
+    # overlap across ports and must not be summed as unique destinations.
+    s.require(total_syn <= syn and len(seen_ports) <= ports)
+
+
 def encode_evidence(evidence):
     """Validate recursively before persisting. Nothing is silently copied from unknown fields."""
     fields(evidence, EVIDENCE_FIELDS)
@@ -106,7 +142,7 @@ def encode_evidence(evidence):
     seen = set()
     for process in items(evidence['processes'], MAX_PROCESSES):
         s.require(isinstance(process, dict) and
-                  PROCESS_FIELDS <= process.keys() <= (PROCESS_FIELDS | DIRECTIONAL_COUNTS.keys()))
+                  PROCESS_FIELDS <= process.keys() <= (PROCESS_FIELDS | DIRECTIONAL_COUNTS.keys() | {SYN_24_FIELD}))
         pid = s.number(process['pid'], 1, 2**31 - 1)
         s.require(pid not in seen)
         seen.add(pid)
@@ -129,6 +165,7 @@ def encode_evidence(evidence):
             else:
                 s.number(value)
                 s.require(all(process[bound] is not None and value <= process[bound] for bound in bounds))
+        validate_syn_24_clues(process, complete)
         if process['public_peers'] is not None and process['peers'] is not None:
             s.require(process['public_peers'] <= process['peers'])
         ports = items(process['remote_ports_sample'], MAX_PORTS)

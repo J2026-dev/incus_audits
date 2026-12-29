@@ -45,14 +45,15 @@ CREATE INDEX IF NOT EXISTS inspection_finished ON inspection_jobs(finished);
 '''
 # default, minimum, maximum
 RULES = {'quota_pct': (90, 1, 100), 'cpu': (180, 1, 100000), 'disk': (85, 1, 100), 'tcp': (1000, 1, 10000000),
-         'src_count': (100, 1, 10000000), 'dst_count': (100, 1, 10000000),
+         'src_count': (100, 1, 10000000), 'dst_count': (100, 1, 10000000), 'subnet_scan': (16, 1, 256),
          'memory_pct': (90, 1, 100), 'processes': (512, 1, 1000000), 'mbps': (500, 1, 1000000), 'raw_hours': (24, 1, 336), 'trend_days': (7, 7, 365),
          'event_days': (30, 1, 365), 'backup_hours': (0, 0, 720)}
 # 0: metrics only, 1: risk center, 2: risk center + Telegram.
 ALERT_KINDS = ('quota_pct', 'cpu', 'memory_pct', 'processes', 'tcp', 'disk', 'mbps', 'offline',
-               'src_count', 'dst_count', 'rate_limit')
+               'src_count', 'dst_count', 'rate_limit', 'subnet_scan')
 OPT_IN = ('memory_pct', 'src_count', 'dst_count', 'rate_limit')
-RULES.update({'alert_' + kind: (0 if kind in OPT_IN else 2, 0, 2) for kind in ALERT_KINDS})
+RULES.update({'alert_' + kind: (0 if kind in OPT_IN else 1 if kind == 'subnet_scan' else 2, 0, 2)
+              for kind in ALERT_KINDS})
 METRICS = ('cpu', 'memory', 'memory_total', 'disk', 'disk_total', 'tcp', 'udp',
            'processes', 'tcp_total', 'syn', 'time_wait', 'new_tcp', 'src_count', 'dst_count', 'listen_count',
            'rx', 'tx', 'rx_bytes', 'tx_bytes', 'rx_rate', 'tx_rate')
@@ -210,6 +211,34 @@ def update_node(db, data):
         log(db, '撤销节点 · ' + row[0])
 
 
+def clean_subnet_scan(value):
+    # The wire carries only actual counts for one group, never the subnet,
+    # individual IPs, socket identities, or an Agent-computed risk score.
+    fields = ('window_seconds', 'port', 'destinations', 'syn_sent', 'established', 'syn_only')
+    require(isinstance(value, dict) and set(value) == set(fields), '子网扫描统计字段无效')
+    number(value['window_seconds'], 120, 120)
+    destinations, syn, established, syn_only = (number(value[k], 0, 256) for k in fields[2:])
+    require(syn_only <= syn <= destinations and destinations == established + syn_only,
+            '子网扫描统计数量无效')
+    if destinations:
+        number(value['port'], 1, 65535)
+    else:
+        require(value['port'] is None, '空子网扫描统计不应含端口')
+    return {k: value[k] for k in fields}
+
+
+def subnet_scan_score(value):
+    if value is None:
+        return None
+    # Successful web fan-out alone is not a targeted-scan advisory. Web
+    # ports still qualify from many distinct SYN-only observed destinations.
+    return value['syn_only'] if value['port'] in (80, 443, 8080, 8443) else value['destinations']
+
+
+def subnet_scan_rank(value):
+    return subnet_scan_score(value), value['syn_only'], value['destinations'], -(value['port'] or 0)
+
+
 def clean(raw):
     require(isinstance(raw, dict))
     row = {key: text(raw[key], 128) for key in ('project', 'name', 'status')}
@@ -230,6 +259,8 @@ def clean(raw):
         if k in ('tcp', 'udp', 'rx_bytes', 'tx_bytes', 'processes', 'tcp_total', 'syn', 'time_wait', 'new_tcp', 'src_count', 'dst_count', 'listen_count') and v is not None:
             number(v, 0, 10**15)
         row[k] = v
+    if raw.get('subnet_scan') is not None:
+        row['subnet_scan'] = clean_subnet_scan(raw['subnet_scan'])
     if 'listen' in raw:
         ports = raw['listen']
         require(isinstance(ports, list) and len(ports) <= 128)
@@ -265,6 +296,7 @@ def checks(row):
             'processes': (row['processes'], '进程数', ' 个'),
             'src_count': (row['src_count'], '来源 IP 数', ' 个'),
             'dst_count': (row['dst_count'], '去向 IP 数', ' 个'),
+            'subnet_scan': (subnet_scan_score(row.get('subnet_scan')), '疑似同网段定向扫描', ' 个'),
             'tcp': (row['tcp'], 'TCP 连接数', ' 个'),
             'disk': (100 * row['disk'] / disk if disk and row['disk'] is not None else None, '磁盘使用率', '%'),
             'mbps': ((rx + tx) / 125000 if None not in (rx, tx) else None, '总带宽', ' Mbps')}
@@ -342,7 +374,7 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
         target = r['project'] + '/' + r['name']
         if r['status'] != 'Running':
             continue
-        metrics = {k: r[k] for k in (*METRICS, 'src', 'dst') if r.get(k) is not None}
+        metrics = {k: r[k] for k in (*METRICS, 'src', 'dst', 'subnet_scan') if r.get(k) is not None}
         db.execute('INSERT INTO samples VALUES(?,?,?,?)', (ts, ident, target, json.dumps(metrics)))
         info = r['info']
         if cfg['alert_rate_limit'] and info.get('network') and ';' not in info['network']:
@@ -356,6 +388,13 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
             high = value >= (min(95, limit * 1.5) if kind == 'disk' else limit * 1.5)
             severity = ('高风险' if high else '中风险') if value >= limit else None
             detail = f'{title} {value:,.1f}{unit} · 阈值 {limit}{unit}'
+            if kind == 'subnet_scan':
+                scan = r['subnet_scan']
+                detail += (f" · {scan['window_seconds']} 秒 · 同 IPv4 /24 同目的端口 {scan['port'] or '—'}"
+                           f" · 不同目的 IP {scan['destinations']} · SYN_SENT {scan['syn_sent']}"
+                           f" · ESTABLISHED {scan['established']} · 仅观察到 SYN_SENT {scan['syn_only']}")
+                if scan['port'] in (80, 443, 8080, 8443):
+                    detail += ' · Web 端口按仅观察到 SYN_SENT 的目的 IP 计阈值'
             transition(db, node, target, kind, detail, severity, ts, cfg)
     # A stopped/deleted instance is no longer consuming the monitored resources.
     inactive = {r['project'] + '/' + r['name'] for r in rows if r['status'] == 'Stopped'}
@@ -475,6 +514,13 @@ def network(db, data):
                 b[key] = max(b.get(key, 0), m[key])
                 if key in ('tcp', 'src_count', 'dst_count'):
                     b[key + '_min'] = min(b.get(key + '_min', m[key]), m[key])
+        scan = m.get('subnet_scan')
+        if scan is not None:
+            b['subnet_scan_samples'] = b.get('subnet_scan_samples', 0) + 1
+            # Keep one real group observation (not a sum of unrelated groups
+            # or overlapping windows) with its original state counts/port.
+            if 'subnet_scan' not in b or subnet_scan_rank(scan) > subnet_scan_rank(b['subnet_scan']):
+                b['subnet_scan'] = scan
         for key, group in peaks.items():
             if key not in m:
                 continue
@@ -490,6 +536,7 @@ def network(db, data):
                 sample['observations'] += 1
                 sample['first'] = row['ts']
     return dict(rows=list(buckets.values()), step=step, retention=retention,
+                instance_ips=snapshot.get('ips') or [],
                 current={k: snapshot[k] for k in peaks if k in snapshot},
                 counts={k: snapshot.get(k + '_count') for k in peaks},
                 peers=peaks if recorded else None, peer_stats=stats,

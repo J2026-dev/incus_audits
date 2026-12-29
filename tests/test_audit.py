@@ -388,6 +388,30 @@ class Store(unittest.TestCase):
         with s.connect(self.path) as db:
             self.assertEqual(len(s.dashboard(db)['reports']),3)
 
+    def test_ai_cdn_and_scan_context_is_anonymous(self):
+        from audit.services import evidence
+        from unittest.mock import Mock
+        geo = Mock()
+        geo.lookup.return_value = {'locations': {
+            '192.0.2.1': {'cdn': 'cloudflare', 'cdn_source': 'official_prefix', 'asn': 123, 'org': 'private-org'},
+            '192.0.2.2': {'cdn': 'akamai', 'cdn_source': 'asn', 'ip2region': {'city': 'private-city'}},
+            '192.0.2.3': {'country': 'private-country'}}}
+        scan = dict(window_seconds=120, port=22, destinations=17, syn_sent=16, established=1, syn_only=16)
+        later = dict(window_seconds=120, port=22, destinations=2, syn_sent=2, established=0, syn_only=2)
+        peers = {'192.0.2.1': 2, '192.0.2.2': 1, '192.0.2.3': 1}
+        self.push(dst=peers, dst_count=10, subnet_scan=scan)
+        self.push(dst=peers, dst_count=10, subnet_scan=later)
+        with s.connect(self.path) as db:
+            _, payload = evidence(db, 1, 'p/private-ct', 'hour', geo)
+        self.assertEqual(payload['dst_cdn_context'], dict(listed_destinations=3, observed_destinations=10,
+                         official_prefix_matches=1, asn_reference_matches=1, unclassified=1))
+        self.assertEqual(payload['subnet_scan'], later)
+        self.assertEqual(payload['subnet_scan_peak'], scan)
+        self.assertNotIn('192.0.2.', str(payload))
+        self.assertNotIn('private-', str(payload))
+        self.assertNotIn('cloudflare', str(payload))
+        self.assertNotIn('akamai', str(payload))
+
     def test_dav_recovery(self):
         self.push()
         service = Services(self.path, dict(DAV_URL='https://example.invalid/folder',DAV_USER='mock',DAV_PASSWORD='mock'))

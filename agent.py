@@ -19,9 +19,14 @@ from urllib.parse import urlencode, urlsplit
 
 from agent_inspection import InspectionError, collect as collect_inspection
 
-VERSION = '0.7.1'
+VERSION = '0.8.0'
 TCP_ID_LIMIT = 10000
 TCP_BASELINE_LIMIT = 100000
+SCAN_WINDOW_SECONDS = 120
+SCAN_INSTANCE_LIMIT = 4096  # distinct (IPv4 address, destination port) per instance
+SCAN_AGENT_LIMIT = 32768    # retained entries across the node, including empty states
+SCAN_SYN, SCAN_ESTABLISHED = 1, 2
+SCAN_WEB_PORTS = (80, 443, 8080, 8443)
 RESULT_CACHE_LIMIT = 4
 MAX_SAMPLE_SPAN = 600
 RETRY_SECONDS = 30
@@ -100,15 +105,37 @@ def socket_count(pid, proto, root=Path('/proc')):
     return total
 
 
-def tcp_profile(pid, root=Path('/proc'), record_peers=False, identities=None):
-    """Read namespace-local TCP tables once. Listener matching is directional estimation."""
+def proc_address(raw):
+    if len(raw) not in (8, 32):
+        raise ValueError('Invalid proc address')
+    # /proc encodes each 32-bit word in host byte order.
+    packed = b''.join(int(raw[i:i+8], 16).to_bytes(4, sys.byteorder) for i in range(0, len(raw), 8))
+    address = ipaddress.ip_address(packed)
+    return getattr(address, 'ipv4_mapped', None) or address
+
+
+def tcp_profile(pid, root=Path('/proc'), record_peers=False, identities=None, scan_targets=None):
+    """Read namespace-local TCP tables once; optional scan targets stay local."""
     if type(pid) is not int or pid <= 0:
         return {}
     folder = root / str(pid) / 'net'
     listeners, established = set(), []
     observed = set() if identities is not None else None
+    scan = {} if scan_targets is not None else None
     families = set()
     counts = dict(tcp=0, syn=0, time_wait=0, tcp_total=0)
+
+    def scan_add(address, port, state):
+        nonlocal scan
+        if scan is None or not isinstance(address, ipaddress.IPv4Address):
+            return
+        if not 1 <= port <= 65535:
+            return
+        endpoint = (int(address), port)
+        if endpoint not in scan and len(scan) >= SCAN_INSTANCE_LIMIT:
+            scan = None  # incomplete coverage is missing, never a truncated zero
+        else:
+            scan[endpoint] = scan.get(endpoint, 0) | state
     for suffix in ('', '6'):
         try:
             with (folder / ('tcp' + suffix)).open('rb') as f:
@@ -128,15 +155,9 @@ def tcp_profile(pid, root=Path('/proc'), record_peers=False, identities=None):
                     if state == b'01':
                         # Normalize before counting distinct peers or truncating the
                         # optional details; mapped IPv6 and IPv4 are the same IP.
-                        raw = remote.split(b':')[0]
-                        if len(raw) not in (8, 32):
-                            return {}
-                        # /proc encodes each 32-bit word in host byte order.
-                        packed = b''.join(int(raw[i:i+8], 16).to_bytes(4, sys.byteorder)
-                                          for i in range(0, len(raw), 8))
-                        address = ipaddress.ip_address(packed)
-                        ip = str(getattr(address, 'ipv4_mapped', None) or address)
-                        established.append((port, ip))
+                        address = proc_address(remote.split(b':')[0])
+                        remote_port = int(remote.split(b':')[1], 16) if scan is not None else None
+                        established.append((port, address, remote_port))
                         if observed is not None:
                             # Socket inode distinguishes reused endpoint tuples. Invalid
                             # identities invalidate only the abuse metric, not TCP count.
@@ -149,6 +170,10 @@ def tcp_profile(pid, root=Path('/proc'), record_peers=False, identities=None):
                                 observed.add(identity)
                     elif state in (b'02', b'03', b'0C'):
                         counts['syn'] += 1
+                        # SYN_SENT is outbound; SYN_RECV/NEW_SYN_RECV are not.
+                        if state == b'02' and scan is not None:
+                            remote_ip, remote_port = remote.split(b':')
+                            scan_add(proc_address(remote_ip), int(remote_port, 16), SCAN_SYN)
                     elif state == b'06':
                         counts['time_wait'] += 1
         except FileNotFoundError:
@@ -160,15 +185,58 @@ def tcp_profile(pid, root=Path('/proc'), record_peers=False, identities=None):
     counts['listen'] = sorted(listeners)[:128]
     counts['listen_count'] = len(listeners)
     peers = {'src': Counter(), 'dst': Counter()}
-    for port, addr in established:
-        peers['src' if port in listeners else 'dst'][addr] += 1
+    for port, address, remote_port in established:
+        incoming = port in listeners
+        peers['src' if incoming else 'dst'][address] += 1
+        if not incoming and scan is not None:
+            scan_add(address, remote_port, SCAN_ESTABLISHED)
     for key, addresses in peers.items():
         counts[key + '_count'] = len(addresses)
         if record_peers:
-            counts[key] = dict(addresses.most_common(16))
+            counts[key] = {str(address): n for address, n in addresses.most_common(16)}
     if identities is not None and observed is not None:
         identities.append((observed, families))
+    if scan_targets is not None and scan is not None:
+        scan_targets.append((scan, families))
     return counts
+
+
+def scan_rank(group):
+    # Web is not whitelisted: many distinct targets only observed in SYN_SENT
+    # in one /24 still count. Established web/CDN fan-out alone does not.
+    score = group['syn_only'] if group['port'] in SCAN_WEB_PORTS else group['destinations']
+    return score, group['syn_only'], group['destinations'], -(group['port'] or 0)
+
+
+def scan_window(previous, current, now, limit):
+    """Bounded observation union, with separate expiry for each observed state."""
+    cutoff = now - SCAN_WINDOW_SECONDS
+    recent = {}
+    for endpoint, (syn, established) in previous.items():
+        syn = syn if syn is not None and cutoff < syn <= now else None
+        established = established if established is not None and cutoff < established <= now else None
+        if syn is not None or established is not None:
+            recent[endpoint] = (syn, established)
+    if len(recent) > limit:
+        return None
+    for endpoint, states in current.items():
+        if endpoint not in recent and len(recent) >= limit:
+            return None
+        syn, established = recent.get(endpoint, (None, None))
+        recent[endpoint] = (now if states & SCAN_SYN else syn,
+                            now if states & SCAN_ESTABLISHED else established)
+    groups = {}
+    for (address, port), (syn, established) in recent.items():
+        # The subnet is a local grouping key only and is never serialized.
+        group = groups.setdefault((address >> 8, port), dict(window_seconds=SCAN_WINDOW_SECONDS,
+                                    port=port, destinations=0, syn_sent=0, established=0, syn_only=0))
+        group['destinations'] += 1
+        group['syn_sent'] += syn is not None
+        group['established'] += established is not None
+        group['syn_only'] += syn is not None and established is None
+    empty = dict(window_seconds=SCAN_WINDOW_SECONDS, port=None, destinations=0,
+                 syn_sent=0, established=0, syn_only=0)
+    return recent, max(groups.values(), key=scan_rank, default=empty)
 
 
 def available(value):
@@ -781,6 +849,7 @@ class Sampler:
         self.allow_inspection = self.inspection_available = False
         self.allow_auto_ban = False
         self.tcp_previous = {}
+        self.scan_previous = {}
         self.sampled = None
 
     def collect(self):
@@ -805,13 +874,14 @@ class Sampler:
         return self.measure(entries, member, at)
 
     def measure(self, entries, member, now):
-        rows, baseline, tcp_baseline = [], {}, {}
+        rows, baseline, tcp_baseline, scan_baseline = [], {}, {}, {}
         tcp_budget = TCP_BASELINE_LIMIT
+        scan_budget = SCAN_AGENT_LIMIT
         local_entries = [item for item in entries if item.get('type') == 'container' and
                          (not member or item.get('location') == member)]
         pid_counts, net_counts, net_ids = Counter(), Counter(), {}
         host_net = None
-        if self.allow_auto_ban:
+        if self.allow_auto_ban or self.connections:
             try: host_net = os.readlink(self.proc_root / '1' / 'ns' / 'net')
             except OSError: pass
             for item in local_entries:
@@ -850,19 +920,46 @@ class Sampler:
             row.update(processes=available(state.get('processes')), memory=available(memory.get('usage')), memory_total=size_bytes(row['info'].get('memory_limit')) or available(memory.get('total')) or None,
                        disk=available(disk.get('usage')), disk_total=size_bytes(row['info'].get('quota')) or available(disk.get('total')) or None)
             identities = []
-            if self.connections:
-                row.update(tcp_profile(pid, self.proc_root, self.record_peers, identities))
-                row['udp'] = socket_count(pid, 'udp', self.proc_root)
-            interfaces = {k: v for k, v in (state.get('network') or {}).items()
-                          if k != 'lo' and v.get('type') != 'loopback'}
-            row['ips'] = [a['address'] for v in interfaces.values() for a in v.get('addresses') or []
-                          if a.get('scope') not in ('local', 'link')][:32]
-            cpu = available((state.get('cpu') or {}).get('usage'))
             started = state.get('started_at') or item.get('last_used_at')
             uuid = instance_uuid(item)
             key = (project, name, pid, started, uuid)
             incarnation_known = (uuid is not None and type(pid) is int and pid > 0 and
                                  isinstance(started, str) and bool(started))
+            # Same namespace/PID safeguards as the ordinary isolation estimate;
+            # do not attribute known shared or raw-LXC network traffic to a tenant.
+            scan_targets = [] if (incarnation_known and isolated and scan_budget > 0 and
+                                  auto_network_eligible(item)) else None
+            if self.connections:
+                row.update(tcp_profile(pid, self.proc_root, self.record_peers, identities, scan_targets))
+                row['udp'] = socket_count(pid, 'udp', self.proc_root)
+                if scan_targets is not None:
+                    scan_key = key + (net,)
+                    prior_scan = self.scan_previous.get(scan_key)
+                    if prior_scan is not None and now <= prior_scan[0]:
+                        prior_scan = None
+                    # A failed/over-cap proc read is missing. Keep only the
+                    # unexpired prior observations; do not report them as fresh.
+                    current, scan_families = scan_targets[0] if scan_targets else ({}, prior_scan[1] if prior_scan else None)
+                    prior = prior_scan[2] if prior_scan and prior_scan[1] == scan_families else {}
+                    limit = min(SCAN_INSTANCE_LIMIT, scan_budget)
+                    window = scan_window(prior, current, now, limit)
+                    complete = bool(scan_targets) and window is not None
+                    if window is None:
+                        # Do not replace a complete recent history with a
+                        # partial union when the retention cap is reached.
+                        window = scan_window(prior, {}, now, limit)
+                    if window is not None:
+                        saved, evidence = window
+                        if complete or saved:
+                            scan_budget -= max(1, len(saved))
+                            scan_baseline[scan_key] = (now, scan_families, saved)
+                        if complete:
+                            row['subnet_scan'] = evidence
+            interfaces = {k: v for k, v in (state.get('network') or {}).items()
+                          if k != 'lo' and v.get('type') != 'loopback'}
+            row['ips'] = [a['address'] for v in interfaces.values() for a in v.get('addresses') or []
+                          if a.get('scope') not in ('local', 'link')][:32]
+            cpu = available((state.get('cpu') or {}).get('usage'))
             at, last_cpu, last_net = self.previous.get(key, (now, None, {}))
             elapsed = now - at
             used = delta(cpu, last_cpu)
@@ -895,6 +992,7 @@ class Sampler:
             baseline[key] = (now, cpu, net)
         self.previous = baseline
         self.tcp_previous = tcp_baseline
+        self.scan_previous = scan_baseline
         return rows
 
 
@@ -1101,6 +1199,7 @@ def run(sampler, host, config, once=False):
             # A lost or failed sample breaks the consecutive-observation baseline.
             sampler.previous.clear()
             sampler.tcp_previous.clear()
+            getattr(sampler, 'scan_previous', {}).clear()
             logging.warning('Sample/report failed (%s); retrying in %ds', type(e).__name__, wait)
         time.sleep(wait)
 

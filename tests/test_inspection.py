@@ -89,6 +89,42 @@ class Validation(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 i.encode_evidence(dict(enriched, processes=[dict(row, **change)]))
 
+    def test_same24_syn_clue_optional_schema_and_privacy(self):
+        legacy = evidence()
+        clue = dict(port=2222, destinations=16, syn_sockets=20)
+        second = dict(port=3333, destinations=17, syn_sockets=21)
+        row = dict(legacy['processes'][0], tcp_syn=45, peers=35, remote_ports=3,
+                   tcp_syn_peers=35, tcp_syn_remote_ports=3, **{i.SYN_24_FIELD: [clue, second]})
+        enriched = dict(legacy, processes=[row])
+        self.assertEqual(json.loads(i.encode_evidence(enriched)), enriched)
+        complete = dict(enriched, process_count=1, truncated=False, limitations=[], network_coverage='complete',
+                        processes=[dict(row, udp=0)])
+        self.assertEqual(json.loads(i.encode_evidence(complete)), complete)
+        for value in (None, []):
+            partial = dict(enriched, processes=[dict(row, **{i.SYN_24_FIELD: value})])
+            self.assertEqual(json.loads(i.encode_evidence(partial)), partial)
+        self.assertNotIn(i.SYN_24_FIELD, json.loads(i.encode_evidence(legacy))['processes'][0])
+        with self.assertRaises(ValueError):
+            i.encode_evidence(dict(complete, processes=[dict(complete['processes'][0], **{i.SYN_24_FIELD: None})]))
+        for bad in (dict(prefix='10.40.1.0/24'), dict(ip='10.40.1.1'), dict(addresses=['10.40.1.1']),
+                    dict(network_id='opaque'), dict(destinations=15), dict(destinations=257),
+                    dict(destinations=21), dict(destinations=True), dict(syn_sockets=19),
+                    dict(syn_sockets=46), dict(syn_sockets='20'), dict(port=0), dict(port=65536),
+                    dict(port=True), *(dict(port=p) for p in i.SYN_24_WEB_PORTS)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                i.encode_evidence(dict(enriched, processes=[dict(row, **{i.SYN_24_FIELD: [dict(clue, **bad)]})]))
+        for invalid in (clue, '10.0.0.0/24', [None], [{}], [clue] * (i.MAX_SYN_24_CLUES + 1),
+                        [clue, dict(second, port=clue['port'])],
+                        [dict(clue, syn_sockets=24), dict(second, syn_sockets=24)]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                i.encode_evidence(dict(enriched, processes=[dict(row, **{i.SYN_24_FIELD: invalid})]))
+        for bad_row in (dict(row, tcp_syn_peers=15), dict(row, tcp_syn_remote_ports=1),
+                        dict(row, tcp_syn=None), {k: v for k, v in row.items() if k != 'tcp_syn_peers'}):
+            with self.subTest(bad_row=bad_row), self.assertRaises(ValueError):
+                i.encode_evidence(dict(enriched, processes=[bad_row]))
+        self.assertEqual(json.loads(i.encode_evidence(dict(enriched, processes=[dict(row, **{i.SYN_24_FIELD: []})])))
+                         ['processes'][0][i.SYN_24_FIELD], [])
+
     def test_kernel_worker_label_is_comm_only_and_strictly_bounded(self):
         valid = evidence()
         row = valid['processes'][0]
@@ -243,7 +279,9 @@ class Protocol(unittest.TestCase):
         task = self.enqueue()
         self.report(self.instance)
         enriched = evidence(self.ts)
-        enriched['processes'][0].update(tcp_syn_peers=0, tcp_syn_remote_ports=0, tcp_out_peers=2, tcp_out_remote_ports=1)
+        enriched['processes'][0].update(tcp_syn=20, peers=16, remote_ports=2, tcp_syn_peers=16, tcp_syn_remote_ports=1,
+                                        tcp_out_peers=2, tcp_out_remote_ports=1,
+                                        **{i.SYN_24_FIELD: [dict(port=2222, destinations=16, syn_sockets=20)]})
         self.assertEqual(self.result(task['id'], ok=True, evidence=enriched), {'ok': True})
         self.assertEqual(self.load(task['id']), enriched)
         # The upgraded controller still accepts old agents' unextended V1 rows.
