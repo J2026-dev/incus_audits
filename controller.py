@@ -13,7 +13,8 @@ import threading
 
 from audit import store as s
 from audit.services import Services
-from audit import VERSION, auth, integrations
+from audit.geoip import GeoDB
+from audit import VERSION, auth, integrations, storage
 
 
 class Controller(ThreadingHTTPServer):
@@ -28,6 +29,7 @@ class Controller(ThreadingHTTPServer):
         self.sessions = {}
         s.init(path)
         self.services = Services(path, env)
+        self.geo = GeoDB((env or {}).get('GEOIP_DIR'))
         super().__init__((bind, port), Handler)
 
     def login(self, password):
@@ -123,9 +125,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/v1/integrations':
             s.require(not app.demo, '演示模式不保存凭据，也不会连接外部服务')
             return self.send(app.services.configure(data))
+        if path == '/api/v1/storage':
+            with s.connect(app.path) as db:
+                result = storage.preview(db, data)
+            return self.send(result)
         if path == '/api/v1/network':
             with s.connect(app.path) as db:
-                return self.send(s.network(db, data))
+                history = s.network(db, data)
+            addresses = {ip for groups in (history['peers'] or {}, history['current'])
+                         for group in groups.values() for ip in group}
+            return self.send(dict(history, **app.geo.lookup(addresses)))
         if path == '/api/v1/audit':
             app.services.analyze(data)
         elif path == '/api/v1/backup':
@@ -148,8 +157,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == '/api/v1/settings':
                     s.configure(db, data)
                 elif path == '/api/v1/purge':
-                    s.require(data.get('confirm') == '清除历史', '确认文字不匹配')
-                    s.maintain(db, purge=True)
+                    result = storage.purge(db, data)
                 else:
                     return self.send({}, 404)
         self.send(result)
@@ -197,6 +205,7 @@ def main():
         if args.demo:
             from audit.demo import seed
             seed(database)
+        app.geo.start()
         app.services.start()
         print('Incus Audits API · http://' + args.bind + ':' + str(app.server_port), flush=True)
         app.serve_forever()

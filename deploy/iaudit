@@ -27,12 +27,16 @@ esac
 if [[ $cmd == menu ]]; then
     echo "Incus Audits · $mode"
     echo '1 状态   2 启动   3 停止   4 重启   5 日志   6 更新   7 诊断'
-    if [[ $mode == controller ]]; then echo '8 修改配置   9 本地备份   10 WebDAV 备份   11 修改管理员密码'; fi
+    if [[ $mode == controller ]]; then echo '8 修改配置   9 本地备份   10 WebDAV 备份   11 修改管理员密码   12 恢复备份'; fi
     read -rp '请选择 [1]: ' choice
     case $choice in
         1|'') cmd=status;; 2) cmd=start;; 3) cmd=stop;; 4) cmd=restart;; 5) cmd=logs;;
-        6) cmd=update;; 7) cmd=probe;; 8) cmd=config;; 9) cmd=backup;; 10) cmd=dav;; 11) cmd=passwd;; *) exit 1;;
+        6) cmd=update;; 7) cmd=probe;; 8) cmd=config;; 9) cmd=backup;; 10) cmd=dav;; 11) cmd=passwd;; 12) cmd=restore;; *) exit 1;;
     esac
+fi
+if [[ $cmd == logs && $mode != controller ]]; then
+    echo '被控不保存 Agent 日志。请执行 sudo iaudit probe，并在主控检查最近上报时间。'
+    exit 0
 fi
 case $cmd in
     start|up|stop|restart|status|logs)
@@ -142,7 +146,11 @@ PY
             dav)
                 "${dc[@]}" exec -T api python -B -c 'from audit.services import Services; print(Services(None).backup())';;
             restore)
-                file=${2:?请指定来自可信主控的绝对路径 .dump 文件}
+                file=${2:-}
+                if [[ -z $file ]]; then
+                    echo '请先将可信 WebDAV 备份下载到本机，或选择 /var/backups/incus-audits 内的本地备份。'
+                    read -rp '请输入可信 .dump 文件的绝对路径：' file
+                fi
                 [[ $file == /* && -f $file ]] || exit 1
                 "${dc[@]}" exec -T postgres pg_restore --list < "$file" >/dev/null
                 read -rp '仅可使用可信备份！恢复将覆盖当前库，输入 RESTORE 确认：' confirm

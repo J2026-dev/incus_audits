@@ -4,7 +4,7 @@ import random
 import threading
 import time
 
-from . import store as s
+from . import VERSION, store as s
 
 
 def seed(path):
@@ -40,7 +40,7 @@ def seed(path):
                 host = dict(mode='docker' if j % 2 else 'native', record_peers=True, cpu=26+j*7, cores=8, uptime=906215, memory=12*2**30, memory_total=32*2**30,
                             swap=0, swap_total=2**31, disk=75*2**30, disk_total=160*2**30, load1=1.8, load5=2.1,
                             load15=1.2, rx_rate=2456000, tx_rate=1420800, tcp=73)
-                s.report(db, token, dict(instances=rows, host=host, sampled=s.now(), arch='x86_64', version='0.3.0'))
+                s.report(db, token, dict(instances=rows, host=host, sampled=s.now(), arch='x86_64', version=VERSION))
     refresh()
 
     def loop():

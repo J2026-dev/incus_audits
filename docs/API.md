@@ -11,7 +11,7 @@
 | POST `/login` | `{"password":"..."}` → 设置 Cookie；每分钟全局至多 20 次失败 |
 | POST `/logout` | `{}` → 立即注销 |
 | GET `/dashboard` | 只读一致性快照，结构见下文 |
-| POST `/network` | `{"id":1,"target":"default/ct-01","hours":1}` 查询单实例，窗口 1/24/168/336 小时，返回 `rows,step,retention,peers,limited`。按时间倒序聚合，`step` 单位秒，`retention` 单位小时，`traffic` 为有效样本双向增量之和，`speed` 为同次双向合计峰值，`deltas` 表示完整流量样本数。`peers` 是各对端并发峰值或 null。 |
+| POST `/network` | `{"id":1,"target":"default/ct-01","hours":1}` 查询单实例，窗口 1/24/168/336 小时，返回 `rows,step,retention,peers,limited`。按时间倒序聚合，`step` 单位秒，`retention` 单位小时，`traffic` 为有效样本双向增量之和，`speed` 为同次双向合计峰值，`deltas` 表示完整流量样本数。`peers` 是各对端并发峰值或 null；`current`、`counts`、`limited_by_side`、`peer_stats` 按 `src/dst` 区分当前明细、当前不同地址数、历史是否截断、历史观察信息（地址 → `observations,first,last`）。`locations` 为已记录地址的本地查询结果（`code,country,region,city,asn,org` 或 `special:true`）；`databases` 含 `city/asn` 的 `edition,checked`。使用数据的页面须标注 [IP Geolocation by DB-IP](https://db-ip.com/)（CC BY 4.0）。 |
 | POST `/pair` | `{"name":"node-01"}` → `{"code":"..."}`，10 分钟，一次性；重发作废同名未用配对码 |
 | POST `/rebind` | `{"id":1,"confirm":"node-01"}` → 10 分钟内有效的单次 `code`。兑换时旧令牌失效、当前快照清空，保留 ID 与历史 |
 | POST `/pair/cancel` | `{"name":"node-01","expires":1700000600}` 取消对应的待用配对码 |
@@ -20,18 +20,19 @@
 | POST `/node` | `{"id":1,"interval":15}` 修改采集周期（5–300），`{"id":1,"name":"new-name"}` 重命名，或 `{"id":1,"confirm":"node-01"}` 撤销 |
 | POST `/ack` | `{"id":7}` 确认未恢复且尚未确认的事件 |
 | POST `/audit` | `{"id":1,"target":"default/ct-01","level":"snapshot"}`，级别为 `snapshot`、`hour` 或 `day`。同步返回，成功后刷新 reports |
-| POST `/settings` | 如 `{"tcp":1500,"raw_hours":24}`，只更新传入的整数项。支持的字段与范围以 `audit/store.py` 的 RULES 为准 |
+| POST `/settings` | 如 `{"tcp":1500,"raw_hours":24}`，只更新传入的整数项。`alert_` 后拼 `cpu,memory_pct,disk,processes,tcp,mbps,quota_pct,offline,src_count,dst_count,rate_limit` 中的类型；值为 `0` 关闭告警、`1` 仅站内、`2` 站内及 Telegram。`alert_memory_pct,alert_src_count,alert_dst_count,alert_rate_limit` 默认 0，其他默认 2。支持的字段与范围以 `audit/store.py` 的 RULES 为准 |
 | POST `/backup` | `{}` → `{"name":"incus-audits-....dump"}`，同步上传 |
-| POST `/purge` | `{"confirm":"清除历史"}` → 逻辑删除历史，保留当前节点和未恢复告警 |
+| POST `/storage` | `{"node":1,"start":0,"end":null}` → 只读预览。节点 0 为全部，时间为 `[start,end)`，null 结束时间由服务端填充。返回数据库总字节 `size`、实际 `end`、首尾时间 `first,last` 和 `counts:{samples,hourly,events,reports}`。只选完整小时、结束时间匹配的事件；无编号的旧报告仅参与全部节点清理。 |
+| POST `/purge` | 传入预览的 `node,start,end`（均为整数）、`counts` 和 `confirm:"清除历史"`。事务内删除记录并核对各类数量，不匹配则回滚。保留当前快照、活动告警、操作日志、通知队列、配置和备份。 |
 
 `dashboard` 顶层键：
 
 - `ts`、`version`、`demo`：服务器时间、主控版本、是否演示；`services: {ai,dav,tg}` 仅表示本机配置是否齐全。
 - `pending[]`：待用配对码的 `name,expires`，不含明文或摘要。
 - `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances,host`。`seen` 为接收时间，`sampled` 为采样时间，未上报可为 null。离线节点保留最后一次快照，不应加入当前实时总速率。
-- `trend[]`：最近 168 个 UTC 小时中有数据的桶 `hour,peak,rx,tx`。缺桶不要补零。`active` 为未恢复事件总数。
-- `events[]`：活动优先、最多 500 条，字段 `id,node,host,target,kind,severity,detail,first,last,hits,ack,ended`。`ack`、`ended` 为时间或 null。
-- `reports[]`：最近 30 条 `id,ts,host,target,level,body`，模型响应不可信，作为纯文本渲染。`logs[]` 为最近 30 条 `{ts,action}`。
+- `trend[]`：最近 168 个 UTC 小时中有数据的桶 `hour,peak,rx,tx`。缺桶不要补零。`active` 为未恢复事件总数，`unacked` 为全库未恢复且尚未确认的数量（导航红点）。
+- `events[]`：活动优先、最多 500 条，字段 `id,node,host,target,kind,severity,detail,first,last,hits,ack,ended`。`ack`、`ended` 为时间或 null。`end_reason` 为 `disabled` 表示因策略停用而结束，不代表指标恢复。
+- `reports[]`：最近 30 条 `id,ts,node,host,target,level,body`，模型响应不可信，作为纯文本渲染。`logs[]` 为最近 30 条 `{ts,action}`。
 - `settings` 包含阈值与保留期；`backup_ts`、`mute` 等运行状态只读。客户端忽略未知字段。
 
 ## 被控协议
@@ -55,6 +56,6 @@
 }
 ```
 
-上报可附带 `host`（缺省 `{}`）：`mode` 为 `native` 或 `docker`，`record_peers` 为布尔值，数值字段有 `cpu`（整机 0–100）、`cores,uptime,load1,load5,load15,memory,memory_total,swap,swap_total,disk,disk_total,rx_rate,tx_rate,tcp`。仅保留最新整机快照，不叠加至实例流量。
+上报可附带 `host`（缺省 `{}`）：`mode` 为 `native` 或 `docker`，`record_peers` 为布尔值，数值字段有 `cpu`（整机 0–100）、`cores,uptime,load1,load5,load15,memory,memory_total,swap,swap_total,disk,disk_total,rx_rate,tx_rate,tcp`。仅保留最新整机快照，不叠加至实例流量。常驻 Agent 采集或上报失败后等待 30 秒再采集和上报一次，成功后按主控周期执行；不持久化积压数据。
 
 `project,name,status` 必填；未知数值可省略或为 null，禁止用 0 代替未知。`rx/tx` 为网卡累计，`*_bytes` 为本周期增量。`info` 只允许镜像、存储池、配额、CPU、内存和网卡展示字段。主控可补充 `cpu_pct`、`rx_pct`、`tx_pct` 作为套餐占用率。`processes` 为进程数，`tcp` 为 ESTABLISHED，`tcp_total` 不含监听，`syn` 为握手状态合计，`time_wait` 为等待关闭计时的数量。`listen` 为最多 128 个 TCP 监听端口，`listen_count` 是实际端口数。`src_count`、`dst_count` 为估计来源/去向的不同 IP 数量。仅在被控显式开启时提交 `src`、`dst`（各最多 16 个 IP 到并发数的映射），不提交原始连接表、载荷、密码或完整配置。

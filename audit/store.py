@@ -20,17 +20,23 @@ CREATE INDEX IF NOT EXISTS samples_target ON samples(node,target,ts);
 CREATE TABLE IF NOT EXISTS hourly(hour INTEGER,node INTEGER,peak INTEGER,rx INTEGER,tx INTEGER,
  PRIMARY KEY(hour,node));
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,node INTEGER,host TEXT,target TEXT,
- kind TEXT, severity TEXT, detail TEXT, first INTEGER, last INTEGER, hits INTEGER DEFAULT 1, ack INTEGER, ended INTEGER);
+ kind TEXT, severity TEXT, detail TEXT, first INTEGER, last INTEGER, hits INTEGER DEFAULT 1, ack INTEGER, ended INTEGER, end_reason TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS active ON events(node,target,kind) WHERE ended IS NULL;
-CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY,ts INTEGER,host TEXT,target TEXT,level TEXT,body TEXT);
+CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY,ts INTEGER,host TEXT,target TEXT,level TEXT,body TEXT,node INTEGER);
 CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY,ts INTEGER,action TEXT);
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value INTEGER);
-CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY,ts INTEGER,body TEXT);
+CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY,ts INTEGER,body TEXT,kind TEXT);
 '''
 # default, minimum, maximum
 RULES = {'quota_pct': (90, 1, 100), 'cpu': (180, 1, 100000), 'disk': (85, 1, 100), 'tcp': (1000, 1, 10000000),
+         'src_count': (100, 1, 10000000), 'dst_count': (100, 1, 10000000),
          'memory_pct': (90, 1, 100), 'processes': (512, 1, 1000000), 'mbps': (500, 1, 1000000), 'raw_hours': (24, 1, 336), 'trend_days': (7, 7, 365),
          'event_days': (30, 1, 365), 'backup_hours': (0, 0, 720)}
+# 0: metrics only, 1: risk center, 2: risk center + Telegram.
+ALERT_KINDS = ('quota_pct', 'cpu', 'memory_pct', 'processes', 'tcp', 'disk', 'mbps', 'offline',
+               'src_count', 'dst_count', 'rate_limit')
+OPT_IN = ('memory_pct', 'src_count', 'dst_count', 'rate_limit')
+RULES.update({'alert_' + kind: (0 if kind in OPT_IN else 2, 0, 2) for kind in ALERT_KINDS})
 METRICS = ('cpu', 'memory', 'memory_total', 'disk', 'disk_total', 'tcp', 'udp',
            'processes', 'tcp_total', 'syn', 'time_wait', 'src_count', 'dst_count', 'listen_count',
            'rx', 'tx', 'rx_bytes', 'tx_bytes', 'rx_rate', 'tx_rate')
@@ -65,6 +71,20 @@ def now():
 
 def init(path):
     initialize(path, SCHEMA)
+    with connect(path, True) as db:
+        # Upgrade existing installations and restored pre-policy snapshots in place.
+        for table, column, dtype in [('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
+                                     ('reports', 'node', 'BIGINT')]:
+            columns = db.execute(f'SELECT * FROM {table} LIMIT 0').description
+            if column not in {c[0] for c in columns}:
+                db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {dtype}')
+        for row in db.execute('SELECT id,body FROM outbox WHERE kind IS NULL').fetchall():
+            match = re.match(r'^[^#]+ #([0-9]{1,18}) · ', row['body'])
+            if match:
+                db.execute('UPDATE outbox SET kind=(SELECT kind FROM events WHERE id=?) WHERE id=?',
+                           (int(match[1]), row['id']))
+        db.execute('DELETE FROM outbox WHERE kind IS NULL')
+        apply_policies(db, settings(db))
 
 
 def log(db, message):
@@ -79,10 +99,22 @@ def settings(db):
     return {k: v[0] for k, v in RULES.items()} | {r['key']: r['value'] for r in db.execute('SELECT * FROM kv')}
 
 
+def apply_policies(db, changes):
+    for kind in ALERT_KINDS:
+        mode = changes.get('alert_' + kind)
+        if mode is None or mode == 2:
+            continue
+        db.execute('DELETE FROM outbox WHERE kind=?', (kind,))
+        if mode == 0:
+            # Disabling a check is not evidence of recovery.
+            db.execute("UPDATE events SET ended=?,end_reason='disabled' WHERE kind=? AND ended IS NULL", (now(), kind))
+
+
 def configure(db, data):
     require(data and set(data) <= RULES.keys())
     for k, v in data.items():
         put(db, k, number(v, *RULES[k][1:]))
+    apply_policies(db, data)
     log(db, '更新策略：' + ', '.join(data))
 
 
@@ -202,12 +234,17 @@ def checks(row):
             'cpu': (row['cpu'], 'CPU 使用率', '%'),
             'memory_pct': (100 * row['memory'] / memory if memory and row['memory'] is not None else None, '内存使用率', '%'),
             'processes': (row['processes'], '进程数', ' 个'),
+            'src_count': (row['src_count'], '来源 IP 数', ' 个'),
+            'dst_count': (row['dst_count'], '去向 IP 数', ' 个'),
             'tcp': (row['tcp'], 'TCP 连接数', ' 个'),
             'disk': (100 * row['disk'] / disk if disk and row['disk'] is not None else None, '磁盘使用率', '%'),
             'mbps': ((rx + tx) / 125000 if None not in (rx, tx) else None, '总带宽', ' Mbps')}
 
 
-def transition(db, node, target, kind, detail, severity, ts):
+def transition(db, node, target, kind, detail, severity, ts, cfg):
+    mode = cfg['alert_' + kind]
+    if mode == 0:
+        return
     key = (node['id'], target, kind)
     current = db.execute('SELECT id FROM events WHERE node=? AND target=? AND kind=? AND ended IS NULL', key).fetchone()
     if current and severity:
@@ -222,8 +259,10 @@ def transition(db, node, target, kind, detail, severity, ts):
                               VALUES(?,?,?,?,?,?,?,?) RETURNING id''', (*key, node['name'], detail, severity, ts, ts)).fetchone()[0]
     else:
         return
+    if mode != 2:
+        return
     msg = f"{severity or '已恢复'} #{ident} · {node['name']} {target}\n{detail}"
-    db.execute('INSERT INTO outbox(ts,body) VALUES(?,?)', (ts, msg))
+    db.execute('INSERT INTO outbox(ts,body,kind) VALUES(?,?,?)', (ts, msg, kind))
 
 
 def clean_host(raw):
@@ -256,8 +295,8 @@ def report(db, token, data):
     db.execute('INSERT INTO host_snapshot(node,sampled,metrics) VALUES(?,?,?) '
                'ON CONFLICT(node) DO UPDATE SET sampled=excluded.sampled,metrics=excluded.metrics',
                (ident, data['sampled'], json.dumps(clean_host(data.get('host', {})))))
-    transition(db, node, '', 'offline', '节点重新上线', None, ts)
     cfg, targets = settings(db), set()
+    transition(db, node, '', 'offline', '节点重新上线', None, ts, cfg)
     for r in rows:
         target = r['project'] + '/' + r['name']
         require(target not in targets)
@@ -266,6 +305,11 @@ def report(db, token, data):
             continue
         metrics = {k: r[k] for k in (*METRICS, 'src', 'dst') if r.get(k) is not None}
         db.execute('INSERT INTO samples VALUES(?,?,?,?)', (ts, ident, target, json.dumps(metrics)))
+        info = r['info']
+        if cfg['alert_rate_limit'] and info.get('network') and ';' not in info['network']:
+            missing = [title for key, title in [('rx_limit', '下行'), ('tx_limit', '上行')] if not info.get(key)]
+            detail = '单网卡未报告' + '、'.join(missing) + '限速配置' if missing else '已报告双向限速配置'
+            transition(db, node, target, 'rate_limit', detail, '中风险' if missing else None, ts, cfg)
         for kind, (value, title, unit) in checks(r).items():
             if value is None:
                 continue  # Missing data is not evidence of recovery.
@@ -273,13 +317,13 @@ def report(db, token, data):
             high = value >= (min(95, limit * 1.5) if kind == 'disk' else limit * 1.5)
             severity = ('高风险' if high else '中风险') if value >= limit else None
             detail = f'{title} {value:,.1f}{unit} · 阈值 {limit}{unit}'
-            transition(db, node, target, kind, detail, severity, ts)
+            transition(db, node, target, kind, detail, severity, ts, cfg)
     # A stopped/deleted instance is no longer consuming the monitored resources.
     inactive = {r['project'] + '/' + r['name'] for r in rows if r['status'] == 'Stopped'}
     active = db.execute("SELECT target,kind FROM events WHERE node=? AND target!='' AND ended IS NULL", (ident,)).fetchall()
     for e in active:
         if e['target'] not in targets or e['target'] in inactive:
-            transition(db, node, e['target'], e['kind'], '实例停止或移出节点', None, ts)
+            transition(db, node, e['target'], e['kind'], '实例停止或移出节点', None, ts, cfg)
 
     def total(field):
         values = [r[field] for r in rows if r[field] is not None]
@@ -298,22 +342,19 @@ def acknowledge(db, ident, source='Web'):
     log(db, f'{source} 确认事件 #{ident}')
 
 
-def maintain(db, purge=False):
+def maintain(db):
     ts, cfg = now(), settings(db)
     for node in db.execute('SELECT id,name,created,seen,interval FROM nodes'):
         if not online(node, ts) and ts - node['created'] > 60:
-            transition(db, node, '', 'offline', '未收到节点心跳', '高风险', ts)
+            transition(db, node, '', 'offline', '未收到节点心跳', '高风险', ts, cfg)
     db.execute('DELETE FROM pairing WHERE expires<=?', (ts,))
     db.execute('DELETE FROM outbox WHERE ts<?', (ts - 900,))
-    db.execute('DELETE FROM samples WHERE ts<?', (ts + 1 if purge else ts - cfg['raw_hours'] * 3600,))
-    db.execute('DELETE FROM hourly WHERE hour<?', (ts + 1 if purge else ts - cfg['trend_days'] * 86400,))
-    cutoff = ts + 1 if purge else ts - cfg['event_days'] * 86400
+    db.execute('DELETE FROM samples WHERE ts<?', (ts - cfg['raw_hours'] * 3600,))
+    db.execute('DELETE FROM hourly WHERE hour<?', (ts - cfg['trend_days'] * 86400,))
+    cutoff = ts - cfg['event_days'] * 86400
     db.execute('DELETE FROM events WHERE ended<?', (cutoff,))
     db.execute('DELETE FROM reports WHERE ts<?', (cutoff,))
     db.execute('DELETE FROM logs WHERE ts<?', (ts - 90 * 86400,))
-    if purge:
-        db.execute('DELETE FROM outbox')
-        log(db, '清除历史指标、趋势、已恢复事件和 AI 报告')
 
 
 def records(db, sql, params=()):
@@ -327,12 +368,14 @@ def dashboard(db):
     for node in nodes:
         node.update(online=online(node, ts), instances=json.loads(node.pop('snapshot')),
                     host=json.loads(node.pop('metrics') or '{}'))
+    counts = db.execute('SELECT count(*) AS active, count(*)-count(ack) AS unacked FROM events WHERE ended IS NULL').fetchone()
     return dict(nodes=nodes, ts=ts, settings=settings(db),
                 pending=records(db, 'SELECT name,expires FROM pairing WHERE expires>? ORDER BY expires DESC LIMIT 100', (ts,)),
                 trend=records(db, '''SELECT hour,CAST(sum(peak) AS BIGINT) peak,CAST(sum(rx) AS BIGINT) rx,CAST(sum(tx) AS BIGINT) tx FROM hourly
                                       WHERE hour>=? GROUP BY hour ORDER BY hour''', (ts-ts%3600-167*3600,)),
-                events=records(db, 'SELECT * FROM events ORDER BY ended IS NULL DESC,last DESC LIMIT 500'),
-                active=db.execute('SELECT count(*) FROM events WHERE ended IS NULL').fetchone()[0],
+                events=records(db, 'SELECT * FROM events ORDER BY (ended IS NULL AND ack IS NULL) DESC, '
+                                   'ended IS NULL DESC,last DESC LIMIT 500'),
+                active=counts['active'], unacked=counts['unacked'],
                 reports=records(db, 'SELECT * FROM reports ORDER BY ts DESC,id DESC LIMIT 30'),
                 logs=records(db, 'SELECT ts,action FROM logs ORDER BY id DESC LIMIT 30'))
 
@@ -344,7 +387,8 @@ def network(db, data):
     require(hours in (1, 24, 168, 336))
     node = db.execute('SELECT snapshot FROM nodes WHERE id=?', (ident,)).fetchone()
     require(node, '节点已撤销')
-    if not any(r['project'] + '/' + r['name'] == target for r in json.loads(node[0])):
+    snapshot = next((r for r in json.loads(node[0]) if r['project'] + '/' + r['name'] == target), {})
+    if not snapshot:
         require(db.execute('SELECT 1 FROM events WHERE node=? AND target=? LIMIT 1',
                            (ident, target)).fetchone(), '实例不存在')
     retention = settings(db)['raw_hours']
@@ -352,7 +396,9 @@ def network(db, data):
     start = now() - min(hours, retention) * 3600
     query = 'SELECT ts,metrics FROM samples WHERE node=? AND target=? AND ts>=? ORDER BY ts DESC'
     rows = getattr(db, 'stream', db.execute)(query, (ident, target, start))
-    buckets, peaks, limited = {}, {'src': {}, 'dst': {}}, False
+    buckets, peaks = {}, {'src': {}, 'dst': {}}
+    stats = {'src': {}, 'dst': {}}
+    limited = {'src': False, 'dst': False}
     recorded = False
     for row in rows:
         t = row['ts'] // step * step
@@ -374,11 +420,17 @@ def network(db, data):
                 continue
             recorded = True
             if m.get(key + '_count', 0) > len(m[key]):
-                limited = True
+                limited[key] = True
             for ip, count in m[key].items():
                 if len(group) >= 1024 and ip not in group:
-                    limited = True
+                    limited[key] = True
                     continue
                 group[ip] = max(group.get(ip, 0), count)
+                sample = stats[key].setdefault(ip, {'observations': 0, 'last': row['ts']})
+                sample['observations'] += 1
+                sample['first'] = row['ts']
     return dict(rows=list(buckets.values()), step=step, retention=retention,
-                peers=peaks if recorded else None, limited=limited)
+                current={k: snapshot[k] for k in peaks if k in snapshot},
+                counts={k: snapshot.get(k + '_count') for k in peaks},
+                peers=peaks if recorded else None, peer_stats=stats,
+                limited=any(limited.values()), limited_by_side=limited)

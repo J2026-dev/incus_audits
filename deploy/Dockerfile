@@ -1,7 +1,7 @@
 FROM python:3.13-slim-trixie AS api
 RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client-17 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir 'psycopg[binary]==3.2.13'
+    && pip install --no-cache-dir 'psycopg[binary]==3.2.13' 'maxminddb==3.1.1'
 WORKDIR /app
 COPY audit/ ./audit/
 COPY controller.py ./

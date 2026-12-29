@@ -196,8 +196,8 @@ class Services:
             content = result['choices'][0]['message']['content']
             s.require(isinstance(content, str) and content.strip(), '模型未返回文本')
             with s.connect(self.path, True) as db:
-                db.execute('INSERT INTO reports(ts,host,target,level,body) VALUES(?,?,?,?,?)',
-                           (s.now(), host, target, level, content[:16000]))
+                db.execute('INSERT INTO reports(ts,host,target,level,body,node) VALUES(?,?,?,?,?,?)',
+                           (s.now(), host, target, level, content[:16000], data['id']))
                 s.log(db, f'AI 审计 · {host} · {target} · {level}')
         finally:
             self.ai_lock.release()
@@ -259,6 +259,10 @@ class Services:
         for row in pending:
             if env is not self.env:
                 return
+            # A policy change may have removed this message since the batch was read.
+            with s.connect(self.path) as db:
+                if not db.execute('SELECT 1 FROM outbox WHERE id=?', (row['id'],)).fetchone():
+                    continue
             if row['ts'] >= max(cfg.get('mute', 0), s.now() - 900):
                 self.telegram('sendMessage', token, chat_id=user, text=row['body'])
             with s.connect(self.path, True) as db:

@@ -7,6 +7,8 @@ services:
       target: agent
     container_name: incusaudits-agent
     restart: unless-stopped
+    logging:
+      driver: "none"
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

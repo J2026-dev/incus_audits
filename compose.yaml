@@ -35,6 +35,7 @@ services:
       CONFIG_FILE: /run/ia/config.json
       INTEGRATIONS_FILE: /run/integrations/settings.json
       TMPDIR: /scratch
+      GEOIP_DIR: /scratch/geoip
     volumes:
       - ${IA_CONF:-/etc/incus-audits}/config.json:/run/ia/config.json:ro
       - ${IA_CONF:-/etc/incus-audits}/integrations:/run/integrations:rw

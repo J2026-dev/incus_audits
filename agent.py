@@ -10,14 +10,14 @@ import logging
 import os
 from pathlib import Path
 import platform
-import random
 import re
 import socket
 import time
 import tempfile
 from urllib.parse import urlsplit
 
-VERSION = '0.3.0'
+VERSION = '0.4.0'
+RETRY_SECONDS = 30
 SOCKET = os.getenv('IA_INCUS_SOCKET', '/var/lib/incus/unix.socket')
 
 
@@ -362,24 +362,25 @@ def main():
         return
     config = json.loads(args.config.read_text())
     sampler.record_peers = config.get('record_peers') is True
-    backoff = 5
+    run(sampler, host, config, args.once)
+
+
+def run(sampler, host, config, once=False):
     while True:
         try:
             rows = sampler.collect()
             result = post(config['url'], '/api/v1/report', config['token'], dict(
                 instances=rows, sampled=int(time.time()), version=VERSION, arch=platform.machine(),
                 host=dict(host.collect(), mode=os.getenv('IA_AGENT_MODE', 'native'), record_peers=sampler.record_peers)))
-            if args.once:
+            if once:
                 print(f'Reported {len(rows)} containers')
                 return
             wait = max(5, min(300, result['interval']))
-            backoff = 5
         except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as e:
-            if args.once:
+            if once:
                 raise
-            logging.warning('Sample/report failed (%s); retrying', type(e).__name__)
-            wait = backoff + random.random()
-            backoff = min(300, backoff * 2)
+            wait = RETRY_SECONDS
+            logging.warning('Sample/report failed (%s); retrying in %ds', type(e).__name__, wait)
         time.sleep(wait)
 
 

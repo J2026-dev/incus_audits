@@ -57,6 +57,8 @@ const fields = {
   processes: "进程数 (个)",
   disk: "系统盘使用率 (%)",
   tcp: "已建立 TCP 连接 (个)",
+  src_count: "不同来源 IP (个)",
+  dst_count: "不同去向 IP (个)",
   mbps: "上下行合计 (Mbps)",
   raw_hours: "明细保留 (1–336 小时)",
   trend_days: "趋势保留 (7–365 天)",
@@ -103,7 +105,9 @@ let selected,
   period = 24,
   query = "",
   filter = "",
-  sort = "rx_rate",
+  sort = "speed",
+  descending = true,
+  eventKind = "",
   severity = "",
   phase = "",
   timer,
@@ -124,12 +128,17 @@ function toast(msg) {
 }
 function show(content) {
   $("#modal").innerHTML = content + '<p class="error" role="alert" hidden></p>';
+  if ($(".detail-scroll")) {
+    $(".detail-scroll").append($("#modal > .error"));
+    $("#close").setAttribute("autofocus", "");
+  } else $("#close").removeAttribute("autofocus");
   if (!modal.open) modal.showModal();
 }
 function failure(e) {
   if (modal.open) {
     $("#modal .error").textContent = e.message;
     $("#modal .error").hidden = false;
+    $("#modal .error").scrollIntoView({block:"nearest"});
   } else toast(e.message);
 }
 async function refresh() {
@@ -159,7 +168,7 @@ function render() {
       btn(
         icon(k, 21) +
           `<span>${v}</span><span class="mobile">${mobile[k]}</span>` +
-          (k === "events" && state.active ? `<em>${state.active}</em>` : ""),
+          (k === "events" && state.unacked ? `<em>${state.unacked}</em>` : ""),
         "page",
         k,
         page === k ? "active" : "",
@@ -278,7 +287,7 @@ function overview() {
       : null;
   const rx = sum("rx_rate"),
     tx = sum("tx_rate");
-  return `<div class="cards">${stat("nodes", "已接入节点", all, `${count} 在线 · ${all - count} 离线或等待`)}${stat("box", "在线节点实例", rows.length, `${running.length} 运行中 · ${rows.length - running.length} 其他`)}${stat("traffic", "当前总速率", `${rx == null || tx == null ? "—" : unit(rx + tx)} <span>Mbps</span>`, `↓ ${unit(rx)} · ↑ ${unit(tx)} Mbps`)}${stat("alert", "未恢复风险", state.active, `高风险 ${state.events.filter((e) => !e.ended && e.severity === "高风险").length} · ${state.events.filter((e) => e.ack && !e.ended).length} 已确认`)}</div>
+  return `<div class="cards">${stat("nodes", "已接入节点", all, `${count} 在线 · ${all - count} 离线或等待`)}${stat("box", "在线节点实例", rows.length, `${running.length} 运行中 · ${rows.length - running.length} 其他`)}${stat("traffic", "当前总速率", `${rx == null || tx == null ? "—" : unit(rx + tx)} <span>Mbps</span>`, `↓ ${unit(rx)} · ↑ ${unit(tx)} Mbps`)}${stat("alert", "未恢复风险", state.active, `待处理 ${state.unacked} · 已确认 ${state.active - state.unacked}`)}</div>
   <div class="grid"><section class="card"><div class="row">${head("连接峰值与时段流量")}<div class="spacer"></div><div class="segments">${[24, 7].map((i) => btn(i === 24 ? "24 小时" : "7 天", "period", i, i === period ? "active" : "")).join("")}</div></div>${chart()}<small>各节点小时峰值之和 · 流量按有效采样累计，缺失期间可能低估。</small></section>
   <section class="card">${head("节点健康度")}<div class="donut"><svg viewBox="0 0 120 120" fill="none" stroke-width="8"><circle stroke="var(--soft)" cx="60" cy="60" r="52"/><circle stroke="#3482ff" cx="60" cy="60" r="52" pathLength="100" stroke-dasharray="${ratio || 0} 100"/></svg><div><strong>${unit(ratio, "%")}</strong><small>在线率</small></div></div><div class="line row muted"><span class="dot">在线节点</span><div class="spacer"></div>${count}</div><div class="line row muted"><span class="dot off">离线或等待</span><div class="spacer"></div>${all - count}</div></section></div>
   <section class="card"><div class="row">${head("最近接入节点")}<div class="spacer"></div>${btn("查看全部 " + icon("arrow", 15), "page", "nodes", "link")}</div><div class="list">${
@@ -312,24 +321,36 @@ function hostPanel(n) {
     <small>CPU 以整机为 100%，速率使用两次采样的差值。— 表示未取得数据。</small>`;
 }
 
+const sortFields = {
+  speed: "当前速率", connections: "连接", src_count: "来源 IP", dst_count: "去向 IP",
+  rx: "累计流量入", tx: "累计流量出", rx_rate: "下行", tx_rate: "上行", tcp: "TCP", cpu: "CPU", memory: "内存", disk: "磁盘",
+};
+function sortButtons() {
+  return Object.entries(sortFields).map(([key, label]) => {
+    const active = key === sort;
+    return `<button data-action="sort" data-id="${key}" aria-pressed="${active}" aria-label="${label}${active ? descending ? '，降序' : '，升序' : ''}">${label} <span>${active ? descending ? '↓' : '↑' : '↕'}</span></button>`;
+  }).join("");
+}
+const sumPair = (x, y) => x == null || y == null ? null : x + y;
 function nodes() {
   const n = node();
   if (!n)
     return `<section class="card">${empty("暂无节点", btn("添加节点", "pair", "", "primary"))}</section>`;
   return (
     title(
-      "按项目与实例 ID 区分容器，单击实例查看配额和镜像。",
+      "按项目与实例 ID 区分容器，单击实例所在行查看详情。",
       tag(localStorage.pause === "yes" ? "已暂停刷新" : "每 5 秒刷新"),
     ) +
     `<div class="split"><div class="card nodes">${state.nodes.map((a) => btn(`<span class="node-icon">${icon("nodes")}</span><div>${esc(a.name)}<small class="dot ${a.online ? "" : "off"}">#${a.id} · ${a.instances.length} 实例</small></div>`, "select", a.id, n.id === a.id ? "active" : "")).join("")}</div>
   <section class="card"><div class="row">${head(esc(n.name))}<div class="spacer"></div>${status(n)}</div><p>${n.online ? "最近上报" : "以下为历史快照"} · ${date(n.seen)}</p>
   ${hostPanel(n)}<div class="host-title"><b>容器实例 · ${n.instances.length}</b></div>
-  <div class="toolbar"><input id="search" aria-label="搜索实例" placeholder="搜索实例、项目或 IP" value="${esc(query)}"><select aria-label="运行状态" id="filter">${options({ "": "全部状态", Running: "运行中", Stopped: "已停止" }, filter)}</select><select id="sort" aria-label="降序排列">${options({ rx_rate: "下行 ↓", tx_rate: "上行 ↓", cpu: "CPU ↓", memory: "内存 ↓", disk: "磁盘 ↓", tcp: "连接数 ↓" }, sort)}</select></div><div class="scroll" id="instances">${instances()}</div></section></div>`
+  <div class="toolbar"><input id="search" aria-label="搜索实例" placeholder="搜索实例、项目或 IP" value="${esc(query)}"><select aria-label="运行状态" id="filter">${options({ "": "全部状态", Running: "运行中", Stopped: "已停止" }, filter)}</select></div>
+  <div id="sort-bar" role="group" aria-label="实例排序">${sortButtons()}</div><div class="scroll" id="instances">${instances()}</div></section></div>`
   );
 }
 function instances() {
   const rows = node()
-    .instances.map((r, i) => ({ ...r, i }))
+    .instances.map((r, i) => ({ ...r, i, speed: sumPair(r.rx_rate, r.tx_rate), connections: sumPair(r.tcp, r.udp) }))
     .filter(
       (r) =>
         (!filter || r.status === filter) &&
@@ -337,9 +358,13 @@ function instances() {
           .toLowerCase()
           .includes(query.toLowerCase()),
     )
-    .sort((a, b) => (b[sort] ?? -1) - (a[sort] ?? -1));
+    .sort((a, b) => {
+      const x = a[sort], y = b[sort];
+      if (x == null || y == null) return Number(x == null) - Number(y == null);
+      return descending ? y - x : x - y;
+    });
   return rows.length
-    ? `<table><thead><tr><th>容器 / 项目</th><th>CPU / 内存</th><th>系统盘</th><th>实时速率</th><th>连接</th><th>累计收发</th></tr></thead><tbody>${rows.map((r) => `<tr><td>${btn(esc(r.name), "detail", r.i, "link")}<small class="dot ${r.status === "Running" ? "" : "off"}">${esc(r.project)} · ${esc(r.ips[0] || r.status)}</small></td><td>${unit(r.cpu, "%")}<small>${bytes(r.memory)}</small></td><td>${bytes(r.disk)}<small>/ ${bytes(r.disk_total)}</small></td><td>↓ ${bytes(r.rx_rate)}/s<small>↑ ${bytes(r.tx_rate)}/s</small></td><td>TCP ${unit(r.tcp)}<small>UDP ${unit(r.udp)}</small></td><td>↓ ${bytes(r.rx)}<small>↑ ${bytes(r.tx)}</small></td></tr>`).join("")}</tbody></table>`
+    ? `<table><thead><tr><th>容器 / 项目</th><th>CPU / 内存</th><th>系统盘</th><th>实时速率</th><th>连接</th><th>来源 / 去向 IP</th><th>累计收发</th></tr></thead><tbody>${rows.map((r) => `<tr data-action="detail" data-id="${r.i}"><td>${btn(esc(r.name), "detail", r.i, "link")}<small class="dot ${r.status === "Running" ? "" : "off"}">${esc(r.project)} · ${esc(r.ips[0] || r.status)}</small></td><td>${unit(r.cpu, "%")}<small>${bytes(r.memory)}</small></td><td>${bytes(r.disk)}<small>/ ${bytes(r.disk_total)}</small></td><td>${r.speed == null ? "—" : bytes(r.speed)+"/s"}<small>↓ ${bytes(r.rx_rate)}/s<br>↑ ${bytes(r.tx_rate)}/s</small></td><td>${unit(r.connections)}<small>TCP ${unit(r.tcp)} · UDP ${unit(r.udp)}</small></td><td>${unit(r.src_count)} / ${unit(r.dst_count)}<small>${r.src || r.dst ? "查看已采集地址" : "仅数量或未采集"}</small></td><td>↓ ${bytes(r.rx)}<small>↑ ${bytes(r.tx)}</small></td></tr>`).join("")}</tbody></table>`
     : empty("没有匹配的容器");
 }
 function historyTable(result) {
@@ -364,18 +389,85 @@ function eventHistory(id) {
   const n = state.nodes.find((item) => item.id === event.node);
   if (!n) return toast("节点已撤销");
   const [project, name] = event.target.split("/");
-  show(head(esc(event.target)) + `<small>事件 #${id} · ${date(event.first)} · ${esc(event.detail)}</small>${historySection()}`);
+  showDetail(event.target, `事件 #${id} · ${date(event.first)} · ${event.detail}`, historySection());
   $("#history-range").value = "24";
   profile(n, {project, name}, true);
 }
+function showDetail(title, subtitle, body) {
+  show(`<div class="detail-heading"><h2>${esc(title)}</h2><small>${esc(subtitle)}</small></div>
+    <div class="detail-scroll" tabindex="0">${body}</div>`);
+}
+const regions = typeof Intl.DisplayNames === "function" ? new Intl.DisplayNames(["zh-CN"], {type:"region"}) : null;
+function countryName(loc) {
+  if (loc.special) return "内网或保留地址";
+  return (regions && /^[A-Z]{2}$/.test(loc.code) && regions.of(loc.code)) || loc.country || "未知地区";
+}
+function peerPanel(data, prefs) {
+  const side = $("#peer-side"), mode = $("#peer-range"), search = $("#peer-filter"), out = $("#peer-list");
+  side.value = prefs.side;
+  mode.value = prefs.mode;
+  search.value = prefs.query;
+  const db = data.databases || {};
+  const edition = (key, label) => `${label} ${esc(db[key]?.edition || "未就绪")}${db[key]?.checked ? " · 检查于 " + date(db[key].checked) : ""}`;
+  $("#geo-info").innerHTML = `${edition("city", "城市库")}<br>${edition("asn", "ASN 库")}<br>每日检查更新 · 位置仅供参考 · <a href="https://db-ip.com/" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a> (CC BY 4.0)`;
+  function renderPeers() {
+    Object.assign(prefs, {side: side.value, mode: mode.value, query: search.value});
+    const k = prefs.side, current = prefs.mode === "now", q = prefs.query.trim().toLowerCase();
+    const list = current ? data.current?.[k] : data.peers?.[k];
+    if (!list) {
+      out.innerHTML = `<small>没有对端明细。被控默认只统计地址数，记录 IP 需在配对时开启。</small>`;
+      return;
+    }
+    const values = Object.entries(list).map(([ip, count]) => {
+      const loc = data.locations?.[ip] || {}, stats = data.peer_stats?.[k]?.[ip] || {};
+      const country = countryName(loc);
+      const place = [...new Set([country, loc.region, loc.city].filter(Boolean))].join(" · ");
+      const provider = [loc.asn ? `AS${loc.asn}` : "", loc.org].filter(Boolean).join(" · ");
+      return {ip, count, country, place, provider, stats, peak:data.peers?.[k]?.[ip], code:loc.code};
+    });
+    const entries = values.filter(x => [x.ip,x.place,x.provider,x.code].join(" ").toLowerCase().includes(q))
+      .sort((a,b) => b.count - a.count || a.ip.localeCompare(b.ip));
+    const total = current ? data.counts?.[k] : values.length;
+    const limited = current ? total > values.length : data.limited_by_side?.[k];
+    const groups = new Map();
+    let sum = 0;
+    for (const entry of entries) {
+      const g = groups.get(entry.country) || {ips:0, count:0};
+      g.ips++;
+      g.count += current ? entry.count : entry.stats.observations || 0;
+      groups.set(entry.country, g);
+      sum += current ? entry.count : entry.stats.observations || 0;
+    }
+    const measure = current ? "连接" : "观察";
+    const countries = [...groups].sort((a,b) => b[1].ips-a[1].ips).map(([name,g]) =>
+      `<div class="country"><b>${esc(name)}</b><span>${unit(g.ips * 100 / entries.length)}%</span>
+       <small>${unit(g.ips)} 个 IP · ${unit(g.count)} ${current ? "条" : "次"}${measure}</small></div>`).join("");
+    const cards = entries.map(({ip,count,place,provider,stats,peak},i) =>
+      `<div class="peer"><div class="peer-heading"><b id="peer-${i}">${esc(ip)}</b>${btn("复制","copy","peer-"+i,"link")}</div>
+       <p>${esc(place)}</p>${provider ? `<small>${esc(provider)}</small>` : ""}
+       <div class="peer-totals">${current ? `<b>当前 ${unit(count)} 条</b>` : ""}<span>峰值 ${unit(peak)} 条</span><span>观察 ${unit(stats.observations)} 次</span></div>
+       ${stats.first ? `<small>首次 ${date(stats.first)} · 最近 ${date(stats.last)}</small>` : ""}</div>`).join("");
+    out.innerHTML = `<div class="peer-summary">
+      <div><small>不同 IP</small><b>${unit(total)}${!current && limited ? "+" : ""}</b></div>
+      <div><small>${q ? "筛选匹配" : "已列出"}</small><b>${unit(entries.length)}</b></div>
+      <div><small>${current ? "列出连接数" : "列出观察次数"}</small><b>${unit(sum)}</b></div></div>
+      ${limited ? "<small>仅记录部分地址，汇总仅统计列出的明细。</small>" : ""}
+      ${entries.length ? `<div class="peer-columns"><div><b>国家与地区 · IP 占比</b><div class="scroll peers">${countries}</div></div>
+      <div><b>地址明细 · 按${current ? "连接数" : "并发峰值"}排序</b><div class="scroll peers">${cards}</div></div></div>` : `<small>${q ? "未匹配到地址" : "当前范围没有记录到地址"}</small>`}`;
+  }
+  side.onchange = mode.onchange = search.oninput = renderPeers;
+  renderPeers();
+}
 function profile(n, r, archived = false) {
-  const panel = $("#network");
-  const range = $("#history-range");
-  const speed = r.rx_rate == null || r.tx_rate == null ? null : r.rx_rate + r.tx_rate;
-  const metrics = {"当前总速率":bytes(speed)+"/s", "下行 / 上行":`${bytes(r.rx_rate)}/s · ${bytes(r.tx_rate)}/s`,
-    "累计接收":bytes(r.rx), "累计发送":bytes(r.tx), "CPU":unit(r.cpu,"%"), 内存:bytes(r.memory), 磁盘:bytes(r.disk), 进程:unit(r.processes),
-    "TCP 非监听":unit(r.tcp_total), "UDP 套接字":unit(r.udp), ESTABLISHED:unit(r.tcp),
-    "TIME_WAIT / SYN":`${unit(r.time_wait)} / ${unit(r.syn)}`, "来源 IP":unit(r.src_count), "去向 IP":unit(r.dst_count)};
+  const panel = $("#network"), range = $("#history-range");
+  const prefs = {side:"src", mode:archived ? "period" : "now", query:""};
+  const rate = value => value == null ? "—" : bytes(value) + "/s";
+  const metrics = {
+    "当前总速率":rate(sumPair(r.rx_rate, r.tx_rate)), "下行速率":rate(r.rx_rate), "上行速率":rate(r.tx_rate), CPU:unit(r.cpu,"%"),
+    "累计接收":bytes(r.rx), "累计发送":bytes(r.tx), 内存:bytes(r.memory), 磁盘:bytes(r.disk),
+    进程:unit(r.processes), "TCP 非监听":unit(r.tcp_total), "UDP 套接字":unit(r.udp), ESTABLISHED:unit(r.tcp),
+    TIME_WAIT:unit(r.time_wait), SYN:unit(r.syn), "来源 IP":unit(r.src_count), "去向 IP":unit(r.dst_count),
+  };
   if (!archived) $("#net-metrics").innerHTML = Object.entries(metrics).map(([k,v]) => `<div><small>${k}</small><b>${v}</b></div>`).join("");
   let sequence = 0;
   async function load() {
@@ -386,29 +478,12 @@ function profile(n, r, archived = false) {
       if (request !== sequence || !panel.isConnected) return;
       panel.innerHTML = `<small>每 ${data.step / 60} 分钟一行 · 明细保留 ${data.retention} 小时 · * 部分采样缺少流量增量</small>
         ${historyTable(data)}
-        <div class="row"><b>连接分布</b><div class="spacer"></div><select aria-label="统计窗口" id="peer-range"><option value="now">当前快照</option><option value="period">所选历史时段</option></select></div>
-        <div class="row"><select aria-label="连接方向" id="peer-side"><option value="src">来源 IP</option><option value="dst">去向 IP</option></select><input id="peer-filter" aria-label="筛选对端" placeholder="筛选 IPv4 / IPv6"></div>
-        <div id="peer-list"></div><small>按本地 TCP 监听端口推断方向，可能受 NAT、端口复用影响。历史显示各地址同时在线峰值，不累计重复采样。</small>
-        <div><b>TCP 监听端口 · ${unit(r.listen_count)}</b><p>${r.listen?.map((p)=>tag(p)).join(" ") || (r.listen ? "无" : "未采集")}${r.listen_count > 128 ? "（仅前 128 个）" : ""}</p></div>`;
-      if (archived) {
-        $("#peer-range").value = "period";
-        $("#peer-range").disabled = true;
-      }
-      function peers() {
-        const k = $("#peer-side").value, current = $("#peer-range").value === "now";
-        const list = current ? r[k] : data.peers?.[k];
-        const out = $("#peer-list");
-        if (!list) {
-          out.innerHTML = "<small>此时段无对端明细。被控默认只记录地址数量，需在配对时开启 IP 明细。</small>";
-          return;
-        }
-        const q = $("#peer-filter").value.trim().toLowerCase();
-        const entries = Object.entries(list).filter(([ip]) => ip.includes(q)).sort((a,b)=>b[1]-a[1]);
-        const limited = current ? r[k+"_count"] > Object.keys(list).length : data.limited;
-        out.innerHTML = `<small>匹配 ${entries.length} 个地址${limited ? " · 仅列出部分地址" : ""}</small><div class="scroll peers">${entries.map(([ip,c])=>`<div class="row line"><b>${esc(ip)}</b><div class="spacer"></div>${current ? "当前" : "峰值"} ${unit(c)} 条</div>`).join("")}</div>`;
-      }
-      $("#peer-side").onchange = $("#peer-range").onchange = $("#peer-filter").oninput = peers;
-      peers();
+        <div class="row"><b>连接分布</b><div class="spacer"></div><select aria-label="统计窗口" id="peer-range" ${archived ? "disabled" : ""}><option value="now">${n.online ? "当前快照" : "离线快照"}</option><option value="period">所选历史时段</option></select></div>
+        <div class="row"><select aria-label="连接方向" id="peer-side"><option value="src">来源 IP</option><option value="dst">去向 IP</option></select><input id="peer-filter" aria-label="筛选对端" placeholder="IP、地区、ASN 或组织"></div>
+        <div id="peer-list"></div><small>按本地 TCP 监听端口推断方向，可能受 NAT、端口复用影响。峰值和观察次数按上方所选时段计算，同一地址每次采样最多计一次观察。</small>
+        <small id="geo-info"></small>
+        ${archived ? "" : `<div><b>TCP 监听端口 · ${unit(r.listen_count)}</b><p>${r.listen?.map((p)=>tag(p)).join(" ") || (r.listen ? "无" : "未采集")}${r.listen_count > 128 ? "（仅前 128 个）" : ""}</p></div>`}`;
+      peerPanel(data, prefs);
     } catch (e) {
       if (request === sequence && panel.isConnected) panel.textContent = e.message;
     }
@@ -440,10 +515,9 @@ function detail(i) {
     "下行 / 上行": bytes(r.rx_rate) + "/s · " + bytes(r.tx_rate) + "/s",
     带宽配额占用: unit(r.rx_pct, "%") + " / " + unit(r.tx_pct, "%"),
   };
-  show(
-    head(esc(r.name)) +
-      `<small>${esc(r.project)} · ${esc(n.name)} · ${esc(r.status)} · 上报于 ${date(n.seen)}${n.online ? "" : " · 离线快照"}</small>
-      <div id="net-metrics"></div>${historySection()}<details><summary>实例配置与套餐</summary><div class="details">${Object.entries(values)
+  showDetail(r.name,
+    `${r.project} · ${n.name} · ${r.status} · 上报于 ${date(n.seen)}${n.online ? "" : " · 离线快照"}`,
+    `<div id="net-metrics"></div>${historySection()}<details><summary>实例配置与套餐</summary><div class="details">${Object.entries(values)
         .map(([k, v]) => `<span>${k}</span><b>${esc(v || "—")}</b>`)
         .join(
           "",
@@ -472,7 +546,7 @@ function agents() {
     <div><small>上报周期</small><b>${n.interval} 秒</b><small>${n.host?.record_peers == null ? "对端策略未上报" : n.host.record_peers ? "记录对端 IP" : "仅统计对端数量"}</small></div>
     <div><small>运行容器 / 全部</small><b>${running.length} / ${n.instances.length}</b><small>${running.length ? `${readable} 个可读取 TCP/UDP` : "暂无运行实例"}</small></div>
     <div><small>上次收到报告</small><b>${n.seen ? unit(Math.max(0,state.ts-n.seen), " 秒前") : "等待首次上报"}</b><small>${date(n.seen)}</small></div></div>
-    <div class="row agent-heading"><div><b>验证 Agent 连接</b><small>检查主控最近收到的认证上报，不依赖服务启动状态。</small></div><div class="spacer"></div>${btn("采集周期", "interval", n.id)}${btn("验证连接", "verify", n.id, "primary")}</div>
+    <div class="row agent-heading"><div><b>验证 Agent 连接</b><small>以最近认证上报为准。Agent 0.4.0 起失败后每 30 秒重试，成功后恢复原周期。</small></div><div class="spacer"></div>${btn("采集周期", "interval", n.id)}${btn("验证连接", "verify", n.id, "primary")}</div>
     </section>` : "";
   return title("被控主动上报，主控不在宿主机执行远程命令。", btn(icon("plus") + "添加节点", "pair", "", "primary")) + summary +
     `<div class="agent-steps">
@@ -493,11 +567,12 @@ function events() {
   const rows = state.events.filter(
     (e) =>
       (!severity || e.severity === severity) &&
-      (!phase || phase === (e.ended ? "closed" : e.ack ? "acked" : "active")),
+      (!eventKind || e.kind === eventKind) &&
+      (!phase || phase === (e.end_reason === "disabled" ? "disabled" : e.ended ? "closed" : e.ack ? "acked" : "active")),
   );
   return (
-    title("显示最近 500 条，未恢复事件优先。确认事件不会关闭监控。") +
-    `<section class="card"><div class="toolbar"><select id="severity" aria-label="风险等级">${options({ "": "全部等级", 中风险: "中风险", 高风险: "高风险" }, severity)}</select><select id="phase" aria-label="处理状态">${options({ "": "全部状态", active: "待处理", acked: "已确认", closed: "已恢复" }, phase)}</select><div class="spacer"></div><small>${rows.length} 条事件</small></div>${rows.map((e) => `<div class="row line">${tag(e.severity, e.severity === "高风险" ? "red" : "warn")}<div><b>${esc(e.detail)}</b><p>#${e.id} · ${esc(e.host)} · ${esc(e.target || "宿主机")}</p><small>${date(e.first)} · 累计 ${e.hits} 次${e.ended ? " · 恢复于 " + date(e.ended) : ""}</small></div><div class="spacer"></div>${e.target ? btn("网络历史", "history", e.id) : ""}${e.ended ? tag("已恢复", "gray") : e.ack ? tag("已确认") : btn("确认事件", "ack", e.id)}</div>`).join("") || empty("没有符合条件的风险事件")}</section>`
+    title(`待处理 ${state.unacked} 条 · 显示最近 500 条，待处理优先。确认后移除红点，继续监控至恢复。`, btn("告警设置", "policyPage")) +
+    `<section class="card"><div class="toolbar"><select id="severity" aria-label="风险等级">${options({ "": "全部等级", 中风险: "中风险", 高风险: "高风险" }, severity)}</select><select id="event-kind" aria-label="风险事件">${options({"": "全部风险事件", ...alertKinds}, eventKind)}</select><select id="phase" aria-label="处理状态">${options({ "": "全部状态", active: "待处理", acked: "已确认", closed: "已恢复", disabled: "已停用" }, phase)}</select><div class="spacer"></div><small>${rows.length} 条事件</small></div>${rows.map((e) => `<div class="row line">${tag(e.severity, e.severity === "高风险" ? "red" : "warn")}<div><b>${esc(alertKinds[e.kind] || e.kind)}</b><p>${esc(e.detail)}</p><small>#${e.id} · ${esc(e.host)} · ${esc(e.target || "宿主机")}</small><small>${date(e.first)} · 累计 ${e.hits} 次${e.ended ? (e.end_reason === "disabled" ? " · 停用于 " : " · 恢复于 ") + date(e.ended) : ""}</small></div><div class="spacer"></div>${e.target ? btn("网络历史", "history", e.id) : ""}${e.ended ? tag(e.end_reason === "disabled" ? "告警已停用" : "已恢复", "gray") : e.ack ? tag("已确认") : btn("确认事件", "ack", e.id)}</div>`).join("") || empty("没有符合条件的风险事件")}</section>`
   );
 }
 function targets() {
@@ -618,11 +693,80 @@ async function updateIntegration(f, button, fields) {
   }
 }
 
+const alertKinds = {
+  cpu: "CPU 使用率", memory_pct: "内存使用率", disk: "磁盘使用率", processes: "进程数",
+  tcp: "连接压力偏高", src_count: "来源 IP 分布异常", dst_count: "去向 IP 分布异常",
+  mbps: "网络速率风险", rate_limit: "限速配置提醒", quota_pct: "套餐占用率", offline: "节点离线",
+};
+function policyPanel(c) {
+  const modes = {0: "关闭告警", 1: "仅站内", 2: "站内 + Telegram"};
+  return `<section class="card" id="alert-policy">${head("告警与通知")}
+    <p>关闭告警仍采集指标，已有事件将标记为已停用。仅站内保留风险中心提醒，不发送 Telegram 消息。IP 分布按不同地址数量判断；限速提醒仅检查单网卡是否报告双向限速，不代表实际未限速。</p>
+    <form id="policies"><div class="fields">${Object.entries(alertKinds).map(([kind, label]) =>
+      `<label>${label}${["memory_pct", "src_count", "dst_count", "rate_limit"].includes(kind) ? "（默认关闭）" : ""}<select name="alert_${kind}">${options(modes, String(c["alert_"+kind]))}</select></label>`
+    ).join("")}</div>
+    <div class="row line"><small>${state.services.tg ? "Telegram 同时推送告警与恢复消息。" : "Telegram 尚未配置。可先保存策略，再到下方外部服务配置机器人。"}</small><div class="spacer"></div><button class="primary">保存通知策略</button></div></form></section>`;
+}
+function restoreGuide() {
+  showDetail("恢复备份", "在主控终端执行 · 会替换当前数据库", `
+    <b>1 · 准备可信归档</b>
+    <p>从 WebDAV 私有目录下载对应的 .dump 到主控受限目录，或使用 /var/backups/incus-audits 中的本地备份。请先核对来源、备份时间与可用空间。</p>
+    <b>2 · 进入恢复向导</b>
+    ${commandBox("sudo iaudit restore", "restore-cmd")}
+    <p>按提示输入文件绝对路径。归档目录校验通过后输入 RESTORE，系统会停用 API，先备份现库，再以单个事务恢复并重启 API。请记下自动备份路径，必要时可用它回退。</p>
+    <b>3 · 验证主控与被控</b>
+    ${commandBox("sudo iaudit probe", "restore-probe")}
+    <p>检查 HTTPS、数据库、最近上报和历史记录。换机请先停旧主控，在新机安装兼容版本并切换域名解析。管理员密码、域名和第三方凭据不在归档中，须单独配置。备份后新绑定或换过令牌的被控需要重新绑定。</p>`);
+}
+function manageStorage() {
+  showDetail("历史数据管理", "只清理主控数据库，不操作被控或远端备份。", `
+    <div id="storage-size">正在计算数据库占用…</div>
+    <form id="preview-storage">
+      <label>被控节点<select name="node"><option value="0">全部节点（含已撤销）</option>${state.nodes.map(n => `<option value="${n.id}">#${n.id} · ${esc(n.name)}</option>`).join("")}</select></label>
+      <div class="storage-range"><label>起始时间（含）<input type="datetime-local" name="start"></label><label>结束时间（不含）<input type="datetime-local" name="end"></label></div>
+      <small>按浏览器本地时间。留空表示最早至预览时。只清理完整覆盖的小时趋势、按结束时间匹配的已结束事件、按记录时间匹配的采样和报告。旧版无节点编号的报告仅在选择全部节点时清理。</small>
+      <button>预览清理范围</button>
+    </form>
+    <div id="storage-result" aria-live="polite"></div>`);
+  const form = $("#preview-storage"), result = $("#storage-result");
+  let sequence = 0;
+  form.oninput = () => {
+    sequence++;
+    result.replaceChildren();
+    $("#modal .error").hidden = true;
+  };
+  form.onsubmit = async e => {
+    e.preventDefault();
+    e.stopPropagation();
+    const id = ++sequence;
+    const {node, start, end} = Object.fromEntries(new FormData(form));
+    const scope = {node:+node, start:start ? new Date(start).getTime()/1000 : 0, end:end ? new Date(end).getTime()/1000 : null};
+    result.textContent = "正在统计…";
+    $("#modal .error").hidden = true;
+    try {
+      const data = await api("storage",scope);
+      if (id !== sequence || !result.isConnected) return;
+      scope.end = data.end;
+      const {counts} = data;
+      const total = Object.values(counts).reduce((a,b) => a+b,0);
+      $("#storage-size").innerHTML = `<b>数据库总占用 · ${bytes(data.size)}</b><small>包含索引和可复用空间，逻辑删除后文件不一定立即缩小。</small>`;
+      result.innerHTML = `<b>${esc(form.elements.node.selectedOptions[0].text)} · 匹配 ${unit(total)} 条</b>
+        <small>${scope.start ? date(scope.start) : "最早"} 至 ${date(scope.end)}（不含）</small>
+        <div class="host-grid">${Object.entries({samples:"采样明细",hourly:"小时趋势",events:"已结束事件",reports:"审计报告"}).map(([k,label]) => `<div><small>${label}</small><b>${unit(counts[k])}</b></div>`).join("")}</div>
+        ${total ? `<p>匹配记录：${date(data.first)} 至 ${date(data.last)}。保留节点、最新快照、活动告警、操作日志和系统配置。删除不可撤销，建议先备份。</p>
+        <form id="purge"><label>输入「清除历史」确认<input required name="confirm" autocomplete="off" pattern="清除历史"></label><button class="danger">永久清除 ${unit(total)} 条</button></form>` : "<small>此范围没有可清理的历史记录。</small>"}`;
+      if (total) $("#purge").preview = {...scope, counts};
+    } catch (err) {
+      if (id === sequence && result.isConnected) result.textContent = err.message;
+    }
+  };
+  form.requestSubmit();
+}
 function settings() {
   const c = state.settings;
   return (
-    title("在主控执行 sudo iaudit config 配置密钥，不进入浏览器或数据库备份。") +
-    `<section class="card preferences"><label class="row"><b>深色模式</b><input type="checkbox" role="switch" id="night" ${document.documentElement.dataset.theme === "dark" ? "checked" : ""}></label><label class="row"><div><b>自动刷新</b><small>每 5 秒更新页面，不改变节点采样周期</small></div><input type="checkbox" role="switch" id="auto" ${localStorage.pause === "yes" ? "" : "checked"}></label></section><section class="card">${head("告警阈值与保留策略")}<form id="config"><div class="fields">${Object.entries(
+    title("管理告警、通知、数据保留和外部服务。") +
+    `<section class="card preferences"><label class="row"><b>深色模式</b><input type="checkbox" role="switch" id="night" ${document.documentElement.dataset.theme === "dark" ? "checked" : ""}></label><label class="row"><div><b>自动刷新</b><small>每 5 秒更新页面，不改变节点采样周期</small></div><input type="checkbox" role="switch" id="auto" ${localStorage.pause === "yes" ? "" : "checked"}></label></section>${policyPanel(c)}<section class="card">${head("告警阈值与保留策略")}<form id="config"><div class="fields">${Object.entries(
       fields,
     )
       .map(
@@ -635,7 +779,8 @@ function settings() {
   <section class="card">${head("外部服务")}<div class="list">${Object.entries(integrations).map(([id, info]) =>
     `<div class="line row service-row"><div><b>${info.title}</b><small>${info.summary}</small></div><div class="spacer"></div>${tag(state.services[id] ? "已配置" : "未配置", state.services[id] ? "" : "gray")}${btn(state.services[id] ? "编辑" : "配置", "integration", id)}</div>`
   ).join("")}</div></section>
-  <section class="card">${head("数据管理")}<div class="row line"><div><b>上传一致性快照</b><small>上次成功：${c.backup_ts ? date(c.backup_ts) : "暂无记录"}</small></div><div class="spacer"></div>${state.services.dav ? btn("立即备份", "backup") : btn("配置 WebDAV", "integration", "dav")}</div><div class="row line"><div><b>清除历史数据</b><small>保留节点、最新快照、活动事件、操作日志和配置。</small></div><div class="spacer"></div>${btn("清除历史", "purge", "", "danger")}</div></section>
+  <section class="card">${head("数据管理")}<div class="row line"><div><b>上传一致性快照</b><small>上次成功：${c.backup_ts ? date(c.backup_ts) : "暂无记录"}</small></div><div class="spacer"></div>${state.services.dav ? btn("立即备份", "backup") : btn("配置 WebDAV", "integration", "dav")}</div><div class="row line"><div><b>恢复数据库</b><small>本地备份与 WebDAV 归档的恢复步骤、换机与回退。</small></div><div class="spacer"></div>${btn("恢复指引", "restoreGuide")}</div>
+  <div class="row line"><div><b>历史数据管理</b><small>查看占用与记录数，按节点和时间范围预览后清理。</small></div><div class="spacer"></div>${btn("查看与清理", "purge")}</div></section>
   <section class="card">${head("最近操作")}${state.logs.map((r) => `<div class="line row"><small>${date(r.ts)}</small>${esc(r.action)}</div>`).join("") || empty("暂无操作记录")}</section>`
   );
 }
@@ -666,6 +811,7 @@ modal.onclose = () => {
 document.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-action]");
   if (!b) return;
+  if (b.matches("tr") && window.getSelection().toString()) return;
   const { action, id } = b.dataset;
   if (!state) return;
   const n = state.nodes.find((n) => n.id === +id);
@@ -675,8 +821,19 @@ document.addEventListener("click", async (e) => {
         await api("logout", {});
         location.reload();
         return;
+      case "policyPage":
+        go("settings");
+        $("#alert-policy").scrollIntoView({block: "start"});
+        return;
       case "page":
         go(id);
+        return;
+      case "sort":
+        descending = sort === id ? !descending : true;
+        sort = id;
+        $("#sort-bar").innerHTML = sortButtons();
+        $(`#sort-bar [data-id="${id}"]`).focus({preventScroll: true});
+        $("#instances").innerHTML = instances();
         return;
       case "period":
         period = +id;
@@ -751,13 +908,11 @@ document.addEventListener("click", async (e) => {
           "确认撤销",
         );
         return;
+      case "restoreGuide":
+        restoreGuide();
+        return;
       case "purge":
-        form(
-          "purge",
-          "清除历史数据",
-          '<p>将永久删除主控中的历史采样、趋势、已恢复事件、审计报告及待发通知。不会清除远端备份。</p><label>输入「清除历史」确认<input name="confirm" required></label>',
-          "永久清除",
-        );
+        manageStorage();
         return;
       case "ack":
         await api("ack", { id: +id });
@@ -816,6 +971,7 @@ document.addEventListener("submit", async (e) => {
           <p>将下方配对码粘贴到终端提示中。关闭后不再显示。</p>${commandBox(esc(res.code), "pair-secret")}`);
         return;
       }
+      case "policies":
       case "config":
         await api(
           "settings",
@@ -829,7 +985,7 @@ document.addEventListener("submit", async (e) => {
         await api("node", { id: +d.id, confirm: d.confirm });
         break;
       case "purge":
-        await api("purge", d);
+        await api("purge", {...f.preview, confirm:d.confirm});
         break;
       case "review": {
         const t = targets()[+d.index];
@@ -866,7 +1022,7 @@ document.addEventListener("change", (e) => {
     return;
   }
   if (id === "agent-select") selected = +value;
-  else if (id === "sort") sort = value;
+  else if (id === "event-kind") eventKind = value;
   else if (id === "filter") filter = value;
   else if (id === "severity") severity = value;
   else if (id === "phase") phase = value;

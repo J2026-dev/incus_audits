@@ -89,7 +89,7 @@ select {
   color: inherit;
   border: 0;
   background: var(--soft);
-  border-radius: 15px;
+  border-radius: 9px;
   min-width: 0;
   max-width: 100%;
   padding: 11px 16px;
@@ -169,7 +169,7 @@ header {
 .metric i {
   display: inline-grid;
   place-items: center;
-  border-radius: 13px;
+  border-radius: 8px;
   background: linear-gradient(145deg, #57a5ff, #176aff);
   color: white;
   flex: none;
@@ -223,7 +223,7 @@ nav button {
   justify-content: flex-start;
   padding: 16px;
   gap: 15px;
-  border-radius: 18px;
+  border-radius: 10px;
 }
 nav button.active,
 .nodes button.active {
@@ -236,13 +236,13 @@ nav em {
   color: white;
   margin-left: auto;
   min-width: 20px;
-  border-radius: 20px;
+  border-radius: 12px;
   padding: 0 5px;
 }
 footer {
   margin-top: auto;
   background: var(--surface);
-  border-radius: 20px;
+  border-radius: 12px;
   padding: 17px 15px;
   font-size: 14px;
 }
@@ -270,7 +270,7 @@ main {
 .card {
   padding: 23px;
   background: var(--surface);
-  border-radius: 24px;
+  border-radius: 14px;
   min-width: 0;
 }
 .title {
@@ -292,7 +292,7 @@ main {
   grid-template-columns: minmax(0, 2.5fr) minmax(235px, 1fr);
 }
 .split {
-  grid-template-columns: minmax(210px, 25%) minmax(0, 1fr);
+  grid-template-columns: clamp(210px, 20%, 260px) minmax(0, 1fr);
   align-items: start;
 }
 .fields {
@@ -310,7 +310,7 @@ main {
 .metric i {
   width: 33px;
   height: 33px;
-  border-radius: 11px;
+  border-radius: 7px;
   background: #3482ff;
 }
 .stat:nth-child(2) i {
@@ -340,11 +340,11 @@ main {
 .segments {
   display: flex;
   padding: 4px;
-  border-radius: 30px;
+  border-radius: 14px;
   background: var(--soft);
 }
 .segments button {
-  border-radius: 30px;
+  border-radius: 14px;
   color: var(--dim);
   padding: 6px 15px;
   font-size: 13px;
@@ -430,7 +430,7 @@ main {
   font-size: 12px;
   font-weight: 560;
   white-space: nowrap;
-  border-radius: 20px;
+  border-radius: 12px;
 }
 .gray {
   color: var(--dim);
@@ -448,7 +448,7 @@ main {
 }
 .toolbar input {
   flex: 1;
-  border-radius: 26px;
+  border-radius: 10px;
 }
 .toolbar input,
 .toolbar select {
@@ -547,7 +547,7 @@ input[role="switch"] {
   flex: none;
   width: 51px;
   height: 29px;
-  border-radius: 30px;
+  border-radius: 14px;
   background: #a6a6ac55;
   position: relative;
   cursor: pointer;
@@ -574,7 +574,7 @@ input[role="switch"]:checked:after {
 dialog {
   width: min(510px, 94vw);
   border: none;
-  border-radius: 29px;
+  border-radius: 16px;
   padding: 28px;
   color: var(--ink);
   background: var(--surface);
@@ -620,7 +620,7 @@ code {
   overflow-wrap: anywhere;
   background: var(--soft);
   padding: 14px;
-  border-radius: 15px;
+  border-radius: 9px;
   font-size: 13px;
 }
 pre {
@@ -645,7 +645,7 @@ pre {
 #sign {
   width: min(400px, 100%);
   padding: 36px;
-  border-radius: 30px;
+  border-radius: 14px;
 }
 #sign .brand {
   margin-bottom: 35px;
@@ -675,7 +675,7 @@ pre {
   z-index: 9;
   background: var(--ink);
   color: var(--surface);
-  border-radius: 25px;
+  border-radius: 13px;
   padding: 12px 24px;
 }
 details {
@@ -690,7 +690,7 @@ summary {
   background: var(--select);
   color: var(--blue);
   font-size: 14px;
-  border-radius: 16px;
+  border-radius: 10px;
 }
 @media (max-width: 1250px) {
   :root {
@@ -747,7 +747,7 @@ summary {
     max-width: 530px;
     width: 100%;
     margin: auto;
-    border-radius: 38px;
+    border-radius: 20px;
     padding: 5px;
     box-shadow:
       0 3px 22px #0002,
@@ -761,7 +761,7 @@ summary {
     justify-content: center;
     gap: 3px;
     padding: 7px 0;
-    border-radius: 30px;
+    border-radius: 14px;
     position: relative;
     width: 16.66%;
     font-size: 11px;
@@ -826,7 +826,7 @@ summary {
   .card,
   .card:not(.nodes, .stat, .preferences) {
     padding: 17px;
-    border-radius: 20px;
+    border-radius: 12px;
   }
   .stat {
     padding: 15px;
@@ -838,7 +838,7 @@ summary {
   .metric i {
     width: 29px;
     height: 29px;
-    border-radius: 10px;
+    border-radius: 7px;
   }
   .stat strong {
     font-size: 26px;
@@ -914,42 +914,107 @@ summary {
   }
 }
 
-dialog:has(#network) {
+.storage-range { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
+#storage-result, #preview-storage { display: grid; grid-template-columns: minmax(0,1fr); gap: 12px; }
+#storage-result .host-grid { margin-bottom: 0; }
+#storage-result form, #preview-storage label { min-width: 0; }
+#sort-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+#sort-bar button { background: var(--surface); color: var(--dim); border: 1px solid var(--line); padding: 6px 10px; gap: 5px; font-size: 13px; border-radius: 8px; }
+#sort-bar button[aria-pressed=true] { background: var(--select); color: var(--blue); border-color: var(--bars); }
+#sort-bar button:hover { border-color: var(--blue); }
+#sort-bar span { font-family: system-ui, sans-serif; }
+#instances, .detail-scroll, .detail-scroll .scroll {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--dim) 45%, transparent) transparent;
+}
+dialog:has(.detail-scroll) {
+  --gutter: 26px;
   width: min(960px, 96vw);
   max-height: 90dvh;
+  padding: 0;
+  overflow: hidden;
 }
-#modal:has(#network), #network {
+#modal:has(.detail-scroll) {
+  grid-template-columns: minmax(0,1fr);
+  grid-template-rows: auto minmax(0,1fr);
+  gap: 0;
+  max-height: 90dvh;
+  padding-bottom: 14px;
+}
+.detail-heading { padding: 20px 60px 16px var(--gutter); overflow-wrap: anywhere; border-bottom: 1px solid var(--line); }
+.detail-heading small { margin-top: 5px; }
+.detail-heading h2 { padding: 0; }
+.detail-scroll, #network, #peer-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  align-content: start;
   gap: 14px;
 }
-#net-metrics {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(158px, 45%), 1fr));
-  gap: 8px;
+.detail-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: 5px 6px 0;
+  padding: 12px calc(var(--gutter) - 6px) 8px;
+  scrollbar-gutter: stable both-edges;
+  outline-offset: -2px;
 }
-#net-metrics > div {
-  padding: 12px;
-  border-radius: 16px;
+.detail-scroll > button { justify-self: start; }
+.detail-scroll:focus:not(:focus-visible) { outline: none; }
+#net-metrics, .peer-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0,1fr));
+  grid-auto-rows: 1fr;
+  gap: 9px;
+}
+#net-metrics > div, .peer-summary > div {
+  padding: 11px 14px;
+  display: grid;
+  align-content: center;
+  gap: 3px;
+  border-radius: 9px;
   background: var(--bg);
   overflow-wrap: anywhere;
-  font-variant-numeric: tabular-nums;
 }
 #net-metrics > div:first-child { background: var(--select); color: var(--blue); }
-#network select { width: auto; }
-#peer-filter { min-width: 0; flex: 1; }
+#network select, #history-range { width: auto; font-size: 14px; padding: 9px 12px; }
+#peer-filter { min-width: 0; flex: 1; font-size: 14px; padding: 9px 12px; }
 .history, .peers { max-height: 32vh; font-variant-numeric: tabular-nums; }
 .history th { position: sticky; top: 0; background: var(--surface); }
 .history td { padding-block: 10px; }
-.peers b { overflow-wrap: anywhere; }
+.peer-summary { grid-template-columns: repeat(3,minmax(0,1fr)); }
+.peer-columns { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,2fr); gap: 22px; overflow-wrap: anywhere; }
+.peers { margin-top: 8px; padding-right: 5px; }
+.peer, .country { border-top: 1px solid var(--line); padding: 11px 0; font-size: 14px; }
+.country { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px; }
+.country small { grid-column: 1 / -1; }
+.peer-heading, .peer-totals { display: flex; gap: 10px; align-items: center; }
+.peer-heading { justify-content: space-between; }
+.peer-heading button { font-size: 13px; flex-shrink: 0; }
+.peer-totals { flex-wrap: wrap; font-size: 13px; margin-block: 5px; }
+.peer-totals b, .country span, #geo-info a { color: var(--blue); }
+#geo-info { line-height: 1.7; }
+@media (max-width: 700px) {
+  dialog:has(.detail-scroll) { --gutter: 15px; width: calc(100% - 16px); }
+  .detail-heading { padding-top: 16px; }
+  .detail-scroll { scrollbar-gutter: auto; }
+  #net-metrics { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 7px; }
+  #net-metrics > div, .peer-summary > div { padding: 9px 10px; font-size: 14px; }
+  #net-metrics small, .peer-summary small { font-size: 12px; }
+  .peer-columns { grid-template-columns: minmax(0,1fr); gap: 12px; }
+  #sort-bar button { padding: 6px 8px; font-size: 12px; }
+  #policies select { padding-inline: 6px; font-size: 13px; }
+}
 
+#alert-policy { scroll-margin-top: 95px; }
+#alert-policy select { min-width: 0; }
 .integration-actions { display: flex; gap: 10px; flex-wrap: wrap; }
 .integration-actions button { flex: 1; }
 #integration label, #integration input { width: 100%; min-width: 0; }
 .service-row > div:first-child { flex: 1 1 65%; min-width: 0; }
 .host-title { margin: 20px 0 12px; }
 .host-grid { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 10px; margin-bottom: 10px; }
-.host-grid > div { background: var(--bg); border-radius: 17px; padding: 13px 15px; }
+.host-grid > div { background: var(--bg); border-radius: 10px; padding: 13px 15px; }
 .host-grid b { display: block; font-size: clamp(15px, 1.15vw, 19px); margin: 4px 0; overflow-wrap: anywhere; }
 .host-grid .meter { height: 4px; margin-top: 10px; background: var(--line); border-radius: 4px; overflow: hidden; }
 .host-grid .meter i { display: block; height: 100%; background: var(--blue); border-radius: inherit; }
@@ -968,7 +1033,13 @@ dialog:has(#network) {
 .agent-metrics { margin: 18px 0; }
 .agent-steps { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; }
 .agent-steps .step { color: var(--blue); font-weight: 600; margin-bottom: 6px; }
-.command-box { display: flex; align-items: center; gap: 8px; background: var(--bg); border-radius: 16px; padding: 8px 10px; margin: 9px 0 14px; }
+.command-box { display: flex; align-items: center; gap: 8px; background: var(--bg); border-radius: 10px; padding: 8px 10px; margin: 9px 0 14px; }
 .command-box code { background: none; padding: 5px; flex: 1; min-width: 0; line-height: 1.6; }
 .command-box button { flex: none; font-size: 13px; padding: 8px 12px; }
 @media (max-width: 900px) { .agent-steps { grid-template-columns: minmax(0,1fr); } }
+
+#instances tr[data-action="detail"] { cursor: pointer; }
+#instances td, #instances th { padding-inline: 6px; }
+#instances td small { font-size: 12px; }
+#instances td:first-child small { max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
+#instances td:first-child button { max-width: 170px; white-space: normal; overflow-wrap: anywhere; text-align: left; }

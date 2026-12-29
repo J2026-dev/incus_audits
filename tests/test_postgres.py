@@ -16,6 +16,12 @@ class PostgreSQL(unittest.TestCase):
     def test_postgres(self):
         s.init(None)
         with s.connect(None,True) as db:
+            self.assertEqual(s.dashboard(db)['nodes'], [], 'requires a fresh database')
+            db.execute('ALTER TABLE reports DROP COLUMN node')
+            db.execute('ALTER TABLE outbox DROP COLUMN kind')
+            db.execute('ALTER TABLE events DROP COLUMN end_reason')
+        s.init(None)
+        with s.connect(None,True) as db:
             self.assertEqual(db.execute('SELECT current_database()').fetchone()[0], 'ia_test')
             self.assertEqual(s.dashboard(db)['nodes'], [], 'requires a fresh database')
             token = s.enroll(db,s.issue(db,'test'))
@@ -31,10 +37,22 @@ class PostgreSQL(unittest.TestCase):
             self.assertEqual(sum(x['rx'] for x in data['trend']),18)
             self.assertIn('series',evidence(db,1,'default/demo','hour')[1])
             self.assertIn('demo',telegram_command(db,{'chat':{'type':'private','id':3},'from':{'id':3},'text':'/alerts'},3))
+            self.assertEqual(data['unacked'], 1)
             s.acknowledge(db,1)
+            self.assertEqual(s.dashboard(db)['unacked'], 0)
+            s.configure(db, {'alert_disk': 0})
+            self.assertEqual(s.dashboard(db)['events'][0]['end_reason'], 'disabled')
             history = s.network(db, dict(id=1, target='default/demo', hours=1))
             self.assertEqual(sum(b['traffic'] for b in history['rows']), 24)
             json.dumps(data)
+            from audit import storage
+            scope = dict(node=1, start=0, end=s.now()+1)
+            preview = storage.preview(db, scope)
+            self.assertGreater(preview['size'], 0)
+            self.assertEqual(preview['counts']['samples'], 2)
+            storage.purge(db, dict(scope, counts=preview['counts'], confirm='清除历史'))
+            self.assertEqual(storage.preview(db, scope)['counts']['samples'], 0)
+            self.assertEqual(len(s.dashboard(db)['nodes'][0]['instances']), 1)
         with tempfile.TemporaryDirectory() as tmp:
             archive=Path(tmp)/'db.dump'
             dump_postgres(archive)
