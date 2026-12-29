@@ -1,0 +1,24 @@
+name: incusaudits-sampler
+services:
+  agent:
+    build:
+      context: .
+      dockerfile: deploy/agent.Dockerfile
+      target: agent
+    container_name: incusaudits-agent
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 0.15
+    mem_limit: 192m
+    pids_limit: 32
+    volumes:
+      - type: bind
+        source: /var/lib/incus/unix.socket
+        target: /var/lib/incus/unix.socket
+        read_only: true
+        bind:
+          create_host_path: false
+      - ${IA_CONF:-/etc/incus-audits}/sampler:/etc/incus-audits:ro
+    pid: host

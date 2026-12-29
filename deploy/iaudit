@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+[[ $EUID == 0 ]] || { echo '请使用 sudo iaudit'; exit 1; }
+cd /opt/incus-audits
+conf=/etc/incus-audits
+unit=incus-audits-agent.service
+cmd=${1:-menu}
+if [[ $cmd == probe-install ]]; then
+    mode=$2; cmd=probe
+else
+    mode=$(cat "$conf/mode")
+fi
+case $mode in
+    controller) dc=(docker compose --env-file "$conf/compose.env" -f compose.yaml) ;;
+    docker) dc=(docker compose -f compose.agent.yaml) ;;
+    native) ;;
+    *) echo '无效安装模式'; exit 1 ;;
+esac
+if [[ $cmd == menu ]]; then
+    echo "Incus Audits · $mode"
+    echo '1 状态   2 启动   3 停止   4 重启   5 日志   6 更新   7 诊断'
+    if [[ $mode == controller ]]; then echo '8 修改配置   9 本地备份   10 WebDAV 备份'; fi
+    read -rp '请选择 [1]: ' choice
+    case $choice in
+        1|'') cmd=status;; 2) cmd=start;; 3) cmd=stop;; 4) cmd=restart;; 5) cmd=logs;;
+        6) cmd=update;; 7) cmd=probe;; 8) cmd=config;; 9) cmd=backup;; 10) cmd=dav;; *) exit 1;;
+    esac
+fi
+case $cmd in
+    start|up|stop|restart|status|logs)
+        if [[ $mode == native ]]; then
+            case $cmd in
+                logs) journalctl -u "$unit" --no-pager -n 100;;
+                up) systemctl start "$unit";;
+                *) systemctl "$cmd" "$unit" --no-pager;;
+            esac
+        else
+            case $cmd in
+                start) "${dc[@]}" up -d --wait --wait-timeout 150;;
+                up)
+                    if [[ $mode == controller ]]; then
+                        "${dc[@]}" up -d --wait postgres
+                        "${dc[@]}" up --build -d --force-recreate --wait --wait-timeout 150 --no-deps api frontend
+                    else
+                        "${dc[@]}" up -d --force-recreate --wait --wait-timeout 150
+                    fi;;
+                status) "${dc[@]}" ps;;
+                logs) "${dc[@]}" logs --tail 100;;
+                *) "${dc[@]}" "$cmd";;
+            esac
+        fi;;
+    update)
+        if [[ $mode == controller ]]; then "$0" backup; fi
+        if [[ -s $conf/source ]]; then
+            checkout=$(cat "$conf/source")
+            [[ $checkout == /opt/incus-audits-src && $(stat -c %u "$checkout") == 0 ]] || exit 1
+            git -C "$checkout" pull --ff-only
+            exec bash "$checkout/install.sh" --upgrade "$mode"
+        fi
+        echo '本次来自离线包，请在新版源码目录执行 sudo bash install.sh --upgrade '"$mode"; exit 1;;
+    probe)
+        if [[ $mode == controller ]]; then
+            "${dc[@]}" exec -T api python -c 'import urllib.request;print(urllib.request.urlopen("http://127.0.0.1:9786/healthz").status)'
+            "${dc[@]}" exec -T postgres pg_isready -U postgres -d incusaudits
+            domain=$(sed -n 's/^AUDIT_DOMAIN=//p' "$conf/compose.env")
+            python3 - "$domain" <<'PY'
+import sys,urllib.request
+print('HTTPS',urllib.request.urlopen('https://'+sys.argv[1]+'/',timeout=12).status)
+PY
+        else
+            host=$(python3 -B agent.py --probe)
+            actual=$host
+            if [[ $mode == docker ]]; then
+                actual=$("${dc[@]}" run --rm --no-deps -T agent --probe)
+            fi
+            python3 - "$host" "$actual" <<'PY'
+import json,sys
+host,agent=map(json.loads,sys.argv[1:])
+print('实例',agent['count'],'运行中',agent['running'],'可读取 TCP/UDP',agent['readable'])
+if host['inventory'] != agent['inventory']:
+    raise SystemExit('宿主机与 Agent 实例清单不一致，请检查 Incus socket 或在实例状态稳定后重试。')
+if agent['running'] != agent['readable']:
+    raise SystemExit('连接统计受限，请检查 /proc 访问权限和套接字数量，或选择原生模式。')
+if not agent['running']:
+    print('没有运行中的容器，连接可见性尚未验证；开通后请再次执行 iaudit probe。')
+PY
+        fi;;
+    config|backup|dav|restore)
+        [[ $mode == controller ]] || { echo '该命令仅限主控'; exit 1; }
+        case $cmd in
+            config)
+                python3 -B deploy/wizard.py "$conf"
+                "${dc[@]}" up -d --force-recreate --wait --no-deps api frontend;;
+            backup)
+                dest=/var/backups/incus-audits
+                install -m 700 -d "$dest"
+                path=$(mktemp "$dest/ia-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX.dump")
+                "${dc[@]}" exec -T postgres pg_dump -U postgres -d incusaudits -Fc --no-owner --no-acl --exclude-table-data=public.pairing --exclude-table-data=public.outbox > "$path"
+                "${dc[@]}" exec -T postgres pg_restore --list < "$path" >/dev/null
+                echo "备份已验证：$path";;
+            dav)
+                "${dc[@]}" exec -T api python -B -c 'import json; from audit.services import Services; print(Services(None,json.load(open("/run/ia/config.json"))).backup())';;
+            restore)
+                file=${2:?请指定来自可信主控的绝对路径 .dump 文件}
+                [[ $file == /* && -f $file ]] || exit 1
+                "${dc[@]}" exec -T postgres pg_restore --list < "$file" >/dev/null
+                read -rp '仅可使用可信备份！恢复将覆盖当前库，输入 RESTORE 确认：' confirm
+                [[ $confirm == RESTORE ]] || exit 1
+                "${dc[@]}" stop api
+                trap '"${dc[@]}" start api' EXIT
+                "$0" backup
+                "${dc[@]}" exec -T postgres pg_restore -U postgres --role=auditor --no-owner --no-acl --clean --if-exists --single-transaction --exit-on-error -d incusaudits < "$file";;
+        esac;;
+    *) echo 'iaudit status | start | stop | restart | logs | update | probe | config | backup | dav | restore /绝对路径.dump'; exit 1;;
+esac

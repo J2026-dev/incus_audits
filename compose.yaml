@@ -1,0 +1,76 @@
+name: incusaudits
+services:
+  postgres:
+    image: postgres:17-bookworm
+    container_name: incusaudits-poastgresql
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: incusaudits
+      POSTGRES_PASSWORD: ${PG_ROOT_PASSWORD:?missing database root password}
+      APP_PASSWORD: ${PG_APP_PASSWORD:?missing application password}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/init-db.sh:/docker-entrypoint-initdb.d/10-app.sh:ro
+    networks: [storage]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d incusaudits -h 127.0.0.1"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+  api:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+      target: api
+    container_name: incusaudits-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: auditor
+      PGDATABASE: incusaudits
+      PGPASSWORD: ${PG_APP_PASSWORD:?missing application password}
+      CONFIG_FILE: /run/ia/config.json
+      TMPDIR: /scratch
+    volumes:
+      - ${IA_CONF:-/etc/incus-audits}/config.json:/run/ia/config.json:ro
+      - scratch:/scratch
+    networks: [storage, web]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    read_only: true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9786/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    tmpfs: ["/tmp:mode=1777,size=16m"]
+  frontend:
+    image: caddy:2-alpine
+    container_name: incusaudits-frontend
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      AUDIT_DOMAIN: ${AUDIT_DOMAIN:?missing domain}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./frontend:/srv:ro
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [web]
+networks:
+  storage:
+    internal: true
+  web: {}
+volumes:
+  pgdata: {}
+  caddy_data: {}
+  caddy_config: {}
+  scratch: {}

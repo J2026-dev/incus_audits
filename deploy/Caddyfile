@@ -1,0 +1,19 @@
+{$AUDIT_DOMAIN} {
+    encode zstd gzip
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy no-referrer
+        Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    }
+    handle /api/v1/* {
+        request_body {
+            max_size 8388608
+        }
+        reverse_proxy api:9786
+    }
+    handle {
+        root * /srv
+        header Cache-Control no-cache
+        file_server
+    }
+}

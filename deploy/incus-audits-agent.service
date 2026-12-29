@@ -1,0 +1,22 @@
+[Unit]
+Description=Incus Audits local sampler
+After=network-online.target incus.service
+
+[Service]
+WorkingDirectory=/opt/incus-audits
+ExecStart=/usr/bin/python3 -B agent.py --config /etc/incus-audits/sampler/agent.json
+Restart=on-failure
+RestartSec=10
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=15%
+MemoryMax=192M
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

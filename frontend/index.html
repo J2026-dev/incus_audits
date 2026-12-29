@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Incus Audits · 审计中心</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <section id="login" hidden>
+      <form class="card" id="sign">
+        <div class="brand"></div>
+        <h1>登录审计中心</h1>
+        <p>使用主控管理员密码继续。</p>
+        <label
+          >管理员密码<input
+            name="password"
+            required
+            type="password"
+            autocomplete="current-password"
+            placeholder="请输入密码" /></label
+        ><button class="primary">登录</button>
+        <p id="error" role="alert"></p>
+      </form>
+    </section>
+    <section id="shell" hidden>
+      <aside>
+        <div class="brand"></div>
+        <div class="eyebrow">工作区</div>
+        <nav></nav>
+        <footer><span id="health"></span><small id="policy"></small></footer>
+      </aside>
+      <div id="workspace">
+        <header>
+          <div>
+            <h1 id="title"></h1>
+            <small id="stamp"></small>
+          </div>
+          <div class="spacer"></div>
+          <button
+            class="round"
+            id="theme"
+            aria-label="切换明暗主题"
+            title="切换明暗主题"
+          ></button
+          ><button data-action="logout">退出</button>
+        </header>
+        <main></main>
+      </div>
+    </section>
+    <dialog>
+      <div id="modal"></div>
+      <button id="close" aria-label="关闭">×</button>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

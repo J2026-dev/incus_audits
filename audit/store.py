@@ -1,0 +1,275 @@
+"""Metric storage, enrollment, rollups and incident lifecycle."""
+from .database import connect, initialize
+import hashlib
+import ipaddress
+import json
+import math
+import re
+import secrets
+import time
+
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS pairing(hash TEXT PRIMARY KEY, name TEXT UNIQUE, expires INTEGER);
+CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY, name TEXT UNIQUE, hash TEXT UNIQUE,
+ created INTEGER, seen INTEGER, sampled INTEGER, interval INTEGER DEFAULT 15, version TEXT, arch TEXT,
+ snapshot TEXT DEFAULT '[]');
+CREATE TABLE IF NOT EXISTS samples(ts INTEGER, node INTEGER, target TEXT, metrics TEXT);
+CREATE INDEX IF NOT EXISTS samples_time ON samples(ts);
+CREATE INDEX IF NOT EXISTS samples_target ON samples(node,target,ts);
+CREATE TABLE IF NOT EXISTS hourly(hour INTEGER,node INTEGER,peak INTEGER,rx INTEGER,tx INTEGER,
+ PRIMARY KEY(hour,node));
+CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,node INTEGER,host TEXT,target TEXT,
+ kind TEXT, severity TEXT, detail TEXT, first INTEGER, last INTEGER, hits INTEGER DEFAULT 1, ack INTEGER, ended INTEGER);
+CREATE UNIQUE INDEX IF NOT EXISTS active ON events(node,target,kind) WHERE ended IS NULL;
+CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY,ts INTEGER,host TEXT,target TEXT,level TEXT,body TEXT);
+CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY,ts INTEGER,action TEXT);
+CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value INTEGER);
+CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY,ts INTEGER,body TEXT);
+'''
+# default, minimum, maximum
+RULES = {'quota_pct': (90, 1, 100), 'cpu': (180, 1, 100000), 'disk': (85, 1, 100), 'tcp': (1000, 1, 10000000),
+         'mbps': (500, 1, 1000000), 'raw_hours': (24, 1, 168), 'trend_days': (7, 7, 365),
+         'event_days': (30, 1, 365), 'backup_hours': (0, 0, 720)}
+METRICS = ('cpu', 'memory', 'memory_total', 'disk', 'disk_total', 'tcp', 'udp',
+           'rx', 'tx', 'rx_bytes', 'tx_bytes', 'rx_rate', 'tx_rate')
+
+
+class Denied(Exception):
+    pass
+
+
+def require(condition, message='请求参数不正确'):
+    if not condition:
+        raise ValueError(message)
+
+
+def number(v, lo=0, hi=2**53):
+    require(type(v) is int and lo <= v <= hi)
+    return v
+
+
+def text(s, limit=80):
+    require(isinstance(s, str) and 0 < len(s) <= limit and s.isprintable() and s.strip() == s)
+    return s
+
+
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def now():
+    return int(time.time())
+
+
+def init(path):
+    initialize(path, SCHEMA)
+
+
+def log(db, message):
+    db.execute('INSERT INTO logs(ts,action) VALUES(?,?)', (now(), message))
+
+
+def put(db, key, value):
+    db.execute('INSERT INTO kv VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, value))
+
+
+def settings(db):
+    return {k: v[0] for k, v in RULES.items()} | {r['key']: r['value'] for r in db.execute('SELECT * FROM kv')}
+
+
+def configure(db, data):
+    require(data and set(data) <= RULES.keys())
+    for k, v in data.items():
+        put(db, k, number(v, *RULES[k][1:]))
+    log(db, '更新策略：' + ', '.join(data))
+
+
+def issue(db, name):
+    text(name, 48)
+    require(not db.execute('SELECT 1 FROM nodes WHERE name=?', (name,)).fetchone(), '节点名称已存在')
+    code = secrets.token_urlsafe(24)
+    db.execute('INSERT INTO pairing VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET hash=excluded.hash,expires=excluded.expires', (digest(code), name, now() + 600))
+    log(db, '创建配对码 · ' + name)
+    return code
+
+
+def enroll(db, code):
+    row = db.execute('SELECT name FROM pairing WHERE hash=? AND expires>?', (digest(code), now())).fetchone()
+    if not row:
+        raise Denied
+    db.execute('DELETE FROM pairing WHERE name=?', (row[0],))
+    token = secrets.token_urlsafe(32)
+    db.execute('INSERT INTO nodes(name,hash,created) VALUES(?,?,?)', (row[0], digest(token), now()))
+    log(db, '节点配对 · ' + row[0])
+    return token
+
+
+def online(node, ts):
+    return bool(node['seen'] and ts - node['seen'] <= max(60, node['interval'] * 3 + 15))
+
+
+def update_node(db, data):
+    ident = number(data['id'])
+    row = db.execute('SELECT name FROM nodes WHERE id=?', (ident,)).fetchone()
+    require(row, '节点不存在')
+    if 'interval' in data:
+        interval = number(data['interval'], 5, 300)
+        db.execute('UPDATE nodes SET interval=? WHERE id=?', (interval, ident))
+        log(db, f'更新周期 · {row[0]} · {interval}s')
+    else:
+        require(data.get('confirm') == row[0], '请输入完整节点名称确认撤销')
+        db.execute('DELETE FROM nodes WHERE id=?', (ident,))
+        db.execute('UPDATE events SET ended=? WHERE node=? AND ended IS NULL', (now(), ident))
+        log(db, '撤销节点 · ' + row[0])
+
+
+def clean(raw):
+    require(isinstance(raw, dict))
+    row = {key: text(raw[key], 128) for key in ('project', 'name', 'status')}
+    require('/' not in row['project'] + row['name'])
+    info = raw.get('info', {})
+    require(isinstance(info, dict))
+    keys = ('image', 'pool', 'quota', 'cpu_limit', 'cpu_allowance', 'rx_limit', 'tx_limit', 'memory_limit', 'network')
+    row['info'] = {k: text(info[k], 256) for k in keys if k in info}
+    ips = raw.get('ips', [])
+    require(isinstance(ips, list) and len(ips) <= 32)
+    row['ips'] = [str(ipaddress.ip_address(text(ip))) for ip in ips]
+    for k in METRICS:
+        v = raw.get(k)
+        require(v is None or (type(v) in (int, float) and 0 <= v <= 2**63-1 and math.isfinite(v)))
+        if k in ('tcp', 'udp', 'rx_bytes', 'tx_bytes') and v is not None:
+            number(v, 0, 10**15)
+        row[k] = v
+    # Only infer quota occupancy for unambiguous single-core allowances.
+    info = row['info']
+    allowance = re.fullmatch(r'(\d{1,3})%', info.get('cpu_allowance', ''))
+    if row['cpu'] is not None and info.get('cpu_limit') == '1' and allowance and int(allowance[1]):
+        row['cpu_pct'] = round(row['cpu'] * 100 / int(allowance[1]), 2)
+    for d in ('rx', 'tx'):
+        speed = re.fullmatch(r'(\d{1,9})([kMGT]?)bit', info.get(d + '_limit', ''))
+        rate = row[d + '_rate']
+        if speed and int(speed[1]) and rate is not None:
+            capacity = int(speed[1]) * 1000 ** ' kMGT'.index(speed[2] or ' ')
+            row[d + '_pct'] = round(800 * rate / capacity, 2)
+    return row
+
+
+def checks(row):
+    disk = row['disk_total']
+    rx, tx = row['rx_rate'], row['tx_rate']
+    ratios = {k: row[k] for k in ('cpu_pct','rx_pct','tx_pct') if k in row}
+    top = max(ratios, key=ratios.get) if ratios else None
+    title = {'cpu_pct':'CPU', 'rx_pct':'下行', 'tx_pct':'上行'}.get(top, '')
+    return {'quota_pct': (ratios.get(top), title + ' 套餐占用率', '%'),
+            'cpu': (row['cpu'], 'CPU 使用率', '%'),
+            'tcp': (row['tcp'], 'TCP 连接数', ' 个'),
+            'disk': (100 * row['disk'] / disk if disk and row['disk'] is not None else None, '磁盘使用率', '%'),
+            'mbps': ((rx + tx) / 125000 if None not in (rx, tx) else None, '总带宽', ' Mbps')}
+
+
+def transition(db, node, target, kind, detail, severity, ts):
+    key = (node['id'], target, kind)
+    current = db.execute('SELECT id FROM events WHERE node=? AND target=? AND kind=? AND ended IS NULL', key).fetchone()
+    if current and severity:
+        db.execute('UPDATE events SET hits=hits+1,last=?,detail=?,severity=? WHERE id=?',
+                   (ts, detail, severity, current[0]))
+        return
+    if current:
+        db.execute('UPDATE events SET ended=? WHERE id=?', (ts, current[0]))
+        ident = current[0]
+    elif severity:
+        ident = db.execute('''INSERT INTO events(node,target,kind,host,detail,severity,first,last)
+                              VALUES(?,?,?,?,?,?,?,?) RETURNING id''', (*key, node['name'], detail, severity, ts, ts)).fetchone()[0]
+    else:
+        return
+    msg = f"{severity or '已恢复'} #{ident} · {node['name']} {target}\n{detail}"
+    db.execute('INSERT INTO outbox(ts,body) VALUES(?,?)', (ts, msg))
+
+
+def report(db, token, data):
+    node = db.execute('SELECT * FROM nodes WHERE hash=?', (digest(token),)).fetchone()
+    if not node:
+        raise Denied
+    ts = now()
+    require(isinstance(data['instances'], list) and len(data['instances']) <= 5000)
+    rows = [clean(r) for r in data['instances']]
+    ident = node['id']
+    db.execute('UPDATE nodes SET snapshot=?,version=?,arch=?,seen=?,sampled=? WHERE id=?',
+               (json.dumps(rows, separators=(',', ':')), text(data['version'], 32), text(data['arch'], 32),
+                ts, number(data['sampled']), ident))
+    transition(db, node, '', 'offline', '节点重新上线', None, ts)
+    cfg, targets = settings(db), set()
+    for r in rows:
+        target = r['project'] + '/' + r['name']
+        require(target not in targets)
+        targets.add(target)
+        if r['status'] != 'Running':
+            continue
+        metrics = {k: r[k] for k in METRICS if r[k] is not None}
+        db.execute('INSERT INTO samples VALUES(?,?,?,?)', (ts, ident, target, json.dumps(metrics)))
+        for kind, (value, title, unit) in checks(r).items():
+            if value is None:
+                continue  # Missing data is not evidence of recovery.
+            limit = cfg[kind]
+            high = value >= (min(95, limit * 1.5) if kind == 'disk' else limit * 1.5)
+            severity = ('高风险' if high else '中风险') if value >= limit else None
+            detail = f'{title} {value:,.1f}{unit} · 阈值 {limit}{unit}'
+            transition(db, node, target, kind, detail, severity, ts)
+    # A stopped/deleted instance is no longer consuming the monitored resources.
+    inactive = {r['project'] + '/' + r['name'] for r in rows if r['status'] == 'Stopped'}
+    active = db.execute("SELECT target,kind FROM events WHERE node=? AND target!='' AND ended IS NULL", (ident,)).fetchall()
+    for e in active:
+        if e['target'] not in targets or e['target'] in inactive:
+            transition(db, node, e['target'], e['kind'], '实例停止或移出节点', None, ts)
+
+    def total(field):
+        values = [r[field] for r in rows if r[field] is not None]
+        return sum(values) if values else None
+
+    db.execute('''INSERT INTO hourly VALUES(?,?,?,?,?) ON CONFLICT(hour,node) DO UPDATE SET
+      peak=CASE WHEN hourly.peak > excluded.peak THEN hourly.peak ELSE coalesce(excluded.peak,hourly.peak) END,
+      rx=coalesce(hourly.rx+excluded.rx,hourly.rx,excluded.rx), tx=coalesce(hourly.tx+excluded.tx,hourly.tx,excluded.tx)''',
+               (ts - ts % 3600, ident, total('tcp'), total('rx_bytes'), total('tx_bytes')))
+    return node['interval']
+
+
+def acknowledge(db, ident, source='Web'):
+    cur = db.execute('UPDATE events SET ack=? WHERE id=? AND ended IS NULL AND ack IS NULL', (now(), number(ident)))
+    require(cur.rowcount, '事件已处理或不存在')
+    log(db, f'{source} 确认事件 #{ident}')
+
+
+def maintain(db, purge=False):
+    ts, cfg = now(), settings(db)
+    for node in db.execute('SELECT id,name,created,seen,interval FROM nodes'):
+        if not online(node, ts) and ts - node['created'] > 60:
+            transition(db, node, '', 'offline', '未收到节点心跳', '高风险', ts)
+    db.execute('DELETE FROM pairing WHERE expires<=?', (ts,))
+    db.execute('DELETE FROM outbox WHERE ts<?', (ts - 900,))
+    db.execute('DELETE FROM samples WHERE ts<?', (ts + 1 if purge else ts - cfg['raw_hours'] * 3600,))
+    db.execute('DELETE FROM hourly WHERE hour<?', (ts + 1 if purge else ts - cfg['trend_days'] * 86400,))
+    cutoff = ts + 1 if purge else ts - cfg['event_days'] * 86400
+    db.execute('DELETE FROM events WHERE ended<?', (cutoff,))
+    db.execute('DELETE FROM reports WHERE ts<?', (cutoff,))
+    db.execute('DELETE FROM logs WHERE ts<?', (ts - 90 * 86400,))
+    if purge:
+        db.execute('DELETE FROM outbox')
+        log(db, '清除历史指标、趋势、已恢复事件和 AI 报告')
+
+
+def records(db, sql, params=()):
+    return [dict(r) for r in db.execute(sql, params)]
+
+
+def dashboard(db):
+    ts = now()
+    nodes = records(db, 'SELECT id,name,seen,sampled,interval,version,arch,snapshot FROM nodes ORDER BY id DESC')
+    for node in nodes:
+        node.update(online=online(node, ts), instances=json.loads(node.pop('snapshot')))
+    return dict(nodes=nodes, ts=ts, settings=settings(db),
+                trend=records(db, '''SELECT hour,CAST(sum(peak) AS BIGINT) peak,CAST(sum(rx) AS BIGINT) rx,CAST(sum(tx) AS BIGINT) tx FROM hourly
+                                      WHERE hour>=? GROUP BY hour ORDER BY hour''', (ts-ts%3600-167*3600,)),
+                events=records(db, 'SELECT * FROM events ORDER BY ended IS NULL DESC,last DESC LIMIT 500'),
+                active=db.execute('SELECT count(*) FROM events WHERE ended IS NULL').fetchone()[0],
+                reports=records(db, 'SELECT * FROM reports ORDER BY ts DESC,id DESC LIMIT 30'),
+                logs=records(db, 'SELECT ts,action FROM logs ORDER BY id DESC LIMIT 30'))

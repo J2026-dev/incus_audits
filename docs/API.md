@@ -1,0 +1,52 @@
+# HTTP 协议 v1
+
+所有业务接口以 `/api/v1` 开头，使用 UTF-8 JSON；时间戳为 Unix 秒，容量和流量为字节，速率为 B/s。成功为 200，空结果为 `{}`。400 参数错误、401 认证失败或过期、404 路径不存在、502 外部服务或存储错误。常规错误返回 `{"error":"说明"}`。心跳检查为 `GET /healthz`，不带业务前缀，仅内部访问。后端不提供 HTML。
+
+## Web 客户端
+
+通过同源反代访问。所有 POST 包括登录都带 `Content-Type: application/json` 与 `X-Audit: 1`，请求体不超过 8192 字节。登录后使用浏览器自动维护的 `ia` HttpOnly、SameSite=Strict Cookie，12 小时到期；外部 HTTPS 代理需覆盖 `X-Forwarded-Proto` 为 `https` 以启用 Secure。不要把会话或管理员密码存入 localStorage。接口不会返回第三方密钥。
+
+| 方法和路径 | 请求 / 结果 |
+|---|---|
+| POST `/login` | `{"password":"..."}` → 设置 Cookie；每分钟全局至多 20 次失败 |
+| POST `/logout` | `{}` → 立即注销 |
+| GET `/dashboard` | 只读一致性快照，结构见下文 |
+| POST `/pair` | `{"name":"node-01"}` → `{"code":"..."}`，10 分钟，一次性；重发作废同名未用配对码 |
+| POST `/node` | `{"id":1,"interval":15}` 修改采集周期（5–300），或 `{"id":1,"confirm":"node-01"}` 撤销 |
+| POST `/ack` | `{"id":7}` 确认未恢复且尚未确认的事件 |
+| POST `/audit` | `{"id":1,"target":"default/ct-01","level":"snapshot"}`，级别为 `snapshot`、`hour` 或 `day`。同步返回，成功后刷新 reports |
+| POST `/settings` | 如 `{"tcp":1500,"raw_hours":24}`，只更新传入的整数项。支持的字段与范围以 `audit/store.py` 的 RULES 为准 |
+| POST `/backup` | `{}` → `{"name":"incus-audits-....dump"}`，同步上传 |
+| POST `/purge` | `{"confirm":"清除历史"}` → 逻辑删除历史，保留当前节点和未恢复告警 |
+
+`dashboard` 顶层键：
+
+- `ts`、`version`、`demo`：服务器时间、主控版本、是否演示；`services: {ai,dav,tg}` 仅表示本机配置是否齐全。
+- `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances`。`seen` 为接收时间，`sampled` 为采样时间，未上报可为 null。离线节点保留最后一次快照，不应加入当前实时总速率。
+- `trend[]`：最近 168 个 UTC 小时中有数据的桶 `hour,peak,rx,tx`。缺桶不要补零。`active` 为未恢复事件总数。
+- `events[]`：活动优先、最多 500 条，字段 `id,node,host,target,kind,severity,detail,first,last,hits,ack,ended`。`ack`、`ended` 为时间或 null。
+- `reports[]`：最近 30 条 `id,ts,host,target,level,body`，模型响应不可信，作为纯文本渲染。`logs[]` 为最近 30 条 `{ts,action}`。
+- `settings` 包含阈值与保留期；`backup_ts`、`mute` 等运行状态只读。客户端忽略未知字段。
+
+## 被控协议
+
+只允许 HTTPS（回环开发除外）。POST 使用 `Content-Type: application/json` 和 `Authorization: Bearer <配对码或令牌>`；不使用管理端 Cookie。节点 ID 从令牌推导，不接受请求体指定其他节点。
+
+1. `/enroll`：配对码 + `{}` → `{"token":"..."}`，令牌只返回一次。
+2. `/report`：节点令牌 + 该主机的完整容器快照 → `{"interval":15}`。单请求不超过 8 MiB、5000 个实例。每次报告计入趋势增量，不能重复补发。空数组表示该主机确实没有容器，采集失败时不要发送空数组。
+
+```json
+{
+  "sampled": 1700000000, "version": "0.1.0", "arch": "x86_64",
+  "instances": [{
+    "project": "default", "name": "ct-01", "status": "Running", "ips": ["192.0.2.12"],
+    "info": {"pool":"default", "cpu_limit":"1", "cpu_allowance":"15%", "quota":"512MiB"},
+    "cpu": 3.0, "memory": 33554432, "memory_total": 128000000,
+    "disk": 67108864, "disk_total": 536870912, "tcp": 2, "udp": 1,
+    "rx": 90000, "tx": 40000, "rx_rate": 1000, "tx_rate": 500,
+    "rx_bytes": 15000, "tx_bytes": 7500
+  }]
+}
+```
+
+`project,name,status` 必填；未知数值可省略或为 null，禁止用 0 代替未知。`rx/tx` 为网卡累计，`*_bytes` 为本周期增量。`info` 只允许镜像、存储池、配额、CPU、内存和网卡展示字段。主控可补充 `cpu_pct`、`rx_pct`、`tx_pct` 作为套餐占用率。不得提交密码、完整配置、用户数据或端点列表。

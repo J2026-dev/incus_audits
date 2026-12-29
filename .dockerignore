@@ -1,0 +1,10 @@
+**
+!controller.py
+!agent.py
+!audit/
+audit/**
+!audit/*.py
+!deploy/
+deploy/**
+!deploy/Dockerfile
+!deploy/agent.Dockerfile

@@ -1,0 +1,10 @@
+FROM python:3.13-slim-trixie AS api
+RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client-17 ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir 'psycopg[binary]==3.2.13'
+WORKDIR /app
+COPY audit/ ./audit/
+COPY controller.py ./
+RUN install -d -m 700 -o 10001 -g 10001 /scratch
+USER 10001:10001
+CMD ["python", "-B", "-u", "controller.py", "--bind", "0.0.0.0"]

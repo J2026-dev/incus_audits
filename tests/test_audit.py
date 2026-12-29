@@ -1,0 +1,198 @@
+import json
+import http.client
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import agent
+from audit import store as s
+from audit.services import Services, telegram_command
+from controller import Controller
+
+
+class Sampling(unittest.TestCase):
+    def test_counters_and_allowance(self):
+        counters = {'bytes_received': 32, 'bytes_sent': 123}
+        state = dict(status='Running', pid=91, cpu={'usage': 1000000000},
+                     network={'eth0': {'counters': counters}, 'lo': {'counters': counters}},
+                     disk={'os': {'usage': 11}}, memory={'usage': 10})
+        row = dict(name='ct', type='container', project='tenants', state=state, location='a',
+                   expanded_config={'limits.cpu': '1', 'limits.cpu.allowance': '15%', 'limits.memory': '128MB',
+                                    'user.user-data': 'tenant-password'},
+                   expanded_devices={'os': {'type': 'disk', 'path': '/', 'size': '512MiB'},
+                                     'eth0': {'type': 'nic', 'limits.max': '100Mbit'}})
+        sampler = agent.Sampler(connections=False)
+        first = sampler.measure([row, dict(row, type='virtual-machine'),dict(row, location='b')], 'a', 1)
+        self.assertEqual(len(first), 1)
+        self.assertNotIn('tenant-password', str(first))
+        self.assertNotIn('cpu', first[0])
+        self.assertNotIn('rx_rate', first[0])
+        counters['bytes_received'] += 12500000
+        state['cpu']['usage'] += 150000000
+        measured = s.clean(sampler.measure([row], 'a', 3)[0])
+        self.assertEqual((measured['cpu'], measured['cpu_pct'], measured['rx_pct']), (7.5, 50, 50))
+        self.assertEqual(measured['disk_total'], 536870912)
+        self.assertEqual(measured['memory_total'], 128000000)
+        counters['bytes_received'] = 1
+        self.assertNotIn('rx_rate', sampler.measure([row], 'a', 4)[0])
+        state['pid'] = 92
+        self.assertNotIn('cpu', sampler.measure([row], 'a', 6)[0])
+
+    def test_socket_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            net = root/'20'/'net'
+            net.mkdir(parents=True)
+            for f in ('tcp','tcp6','udp'):
+                (net/f).write_text('header\n0: x y 01 x\n1: x y 0A x\n')
+            self.assertEqual(agent.socket_count(20,'tcp',root),2)
+            self.assertEqual(agent.socket_count(20,'udp',root),2)
+            self.assertIsNone(agent.socket_count(21,'tcp',root))
+
+    def test_plaintext_rejected(self):
+        with self.assertRaises(ValueError):
+            agent.post('http://example.invalid','/','fake',{})
+
+
+class Store(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name)/'audit.db'
+        s.init(self.path)
+        with s.connect(self.path, True) as db:
+            self.code = s.issue(db, 'private-host')
+            self.token = s.enroll(db, self.code)
+
+    def push(self, **extra):
+        row = dict(name='private-ct', project='p', status='Running', ips=['10.9.8.7'], cpu=1, rx_bytes=20, **extra)
+        with s.connect(self.path, True) as db:
+            return s.report(db, self.token, dict(instances=[row], sampled=s.now(), version='test', arch='arm64'))
+
+    def test_pairing_once_expired_and_revocation(self):
+        with s.connect(self.path, True) as db:
+            with self.assertRaises(s.Denied):
+                s.enroll(db,self.code)
+            code = s.issue(db,'new')
+            with patch('audit.store.now', return_value=s.now()+601), self.assertRaises(s.Denied):
+                s.enroll(db,code)
+            s.update_node(db,dict(id=1,interval=42))
+        self.assertEqual(self.push(),42)
+        with s.connect(self.path, True) as db:
+            s.update_node(db,dict(id=1,confirm='private-host'))
+        with self.assertRaises(s.Denied):
+            self.push()
+
+    def test_incident_and_retention(self):
+        self.push(tcp=2100)
+        self.push(tcp=2200)
+        self.push(tcp=None)
+        with s.connect(self.path, True) as db:
+            out = s.dashboard(db)
+            self.assertEqual(out['active'],1)
+            self.assertEqual(out['events'][0]['hits'],2)
+            self.assertEqual(out['trend'][0]['rx'],60)
+            s.acknowledge(db,1)
+        self.push(tcp=1)
+        with s.connect(self.path, True) as db:
+            self.assertEqual(s.dashboard(db)['active'],0)
+            self.assertEqual(db.execute('SELECT count(*) FROM outbox').fetchone()[0],2)
+            s.maintain(db,True)
+            out = s.dashboard(db)
+            self.assertEqual((out['events'],out['trend']),([],[]))
+            self.assertTrue(out['nodes'][0]['instances'])
+            self.assertTrue(out['logs'])
+
+    def test_offline_and_recovery(self):
+        self.push()
+        with s.connect(self.path, True) as db:
+            db.execute('UPDATE nodes SET created=1,seen=2')
+            s.maintain(db)
+            self.assertEqual(s.dashboard(db)['active'],1)
+        self.push()
+        with s.connect(self.path) as db:
+            self.assertEqual(s.dashboard(db)['active'],0)
+
+    def test_ai_privacy(self):
+        self.push(tcp=12)
+        service = Services(self.path, dict(AI_API_KEY='mock',AI_BASE_URL='https://example.invalid/v1',AI_MODEL='test'))
+        with patch('audit.services.request', return_value={'choices':[{'message':{'content':'ok'}}]}) as request:
+            for level in ['snapshot','hour','day']:
+                service.analyze(dict(id=1,target='p/private-ct',level=level))
+                url, body, _ = request.call_args.args
+                self.assertTrue(url.endswith('/v1/chat/completions'))
+                self.assertNotIn('private', str(body))
+                self.assertNotIn('10.9.8.7', str(body))
+                self.assertEqual('series' in str(body),level!='snapshot')
+        with s.connect(self.path) as db:
+            self.assertEqual(len(s.dashboard(db)['reports']),3)
+
+    def test_dav_recovery(self):
+        self.push()
+        service = Services(self.path, dict(DAV_URL='https://example.invalid/folder',DAV_USER='mock',DAV_PASSWORD='mock'))
+        copy = self.path.with_name('snapshot.db')
+        def receive(url, stream, headers, size):
+            copy.write_bytes(stream.read())
+            self.assertEqual(size,copy.stat().st_size)
+            self.assertIn('Basic ',headers['Authorization'])
+        with patch('audit.services.request',side_effect=receive):
+            service.backup()
+        with s.connect(copy) as db:
+            self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0],'ok')
+            self.assertEqual(db.execute('SELECT hash FROM nodes').fetchone()[0],s.digest(self.token))
+            self.assertEqual(s.dashboard(db)['nodes'][0]['instances'][0]['tcp'],None)
+
+    def test_telegram(self):
+        self.push(tcp=3000)
+        svc = Services(self.path,dict(TG_USER_ID='7',TG_TOKEN='mock'))
+        msg = {'from':{'id':7},'chat':{'id':7,'type':'private'},'text':'/ack 1','date':s.now()}
+        with s.connect(self.path,True) as db:
+            self.assertIsNone(telegram_command(db,msg,8))
+            self.assertIsNone(telegram_command(db,dict(msg,chat={'id':7,'type':'group'}),7))
+        with patch.object(svc,'telegram',side_effect=[True,[dict(update_id=9,message=msg)],True]) as bot:
+            svc.poll()
+            self.assertEqual(bot.call_count,3)
+        with s.connect(self.path,True) as db:
+            self.assertTrue(s.dashboard(db)['events'][0]['ack'])
+            self.assertEqual(s.settings(db)['offset'],10)
+            self.assertIn('静音',telegram_command(db,dict(msg,text='/mute 20'),7))
+            self.assertIn('恢复',telegram_command(db,dict(msg,text='/unmute'),7))
+
+
+class Contract(unittest.TestCase):
+    def test_api_contract(self):
+        with tempfile.TemporaryDirectory() as tmp, Controller(Path(tmp)/'test.db','test',0,{}) as api:
+            threading.Thread(target=api.serve_forever,daemon=True).start()
+            headers={'Content-Type':'application/json'}
+            def req(path, status, data=None):
+                conn=http.client.HTTPConnection('127.0.0.1',api.server_port,timeout=5)
+                try:
+                    conn.request('GET' if data is None else 'POST',path,None if data is None else json.dumps(data),headers)
+                    res=conn.getresponse()
+                    self.assertEqual(res.status,status)
+                    if res.getheader('Set-Cookie'):
+                        headers['Cookie']=res.getheader('Set-Cookie').split(';')[0]
+                    return json.load(res)
+                finally:
+                    conn.close()
+            try:
+                req('/',404)
+                req('/api/v1/dashboard',401)
+                req('/api/v1/login',401,{'password':'test'})
+                headers['X-Audit']='1'
+                req('/api/v1/login',200,{'password':'test'})
+                code=req('/api/v1/pair',200,{'name':'one'})['code']
+                origin='http://127.0.0.1:'+str(api.server_port)
+                token=agent.post(origin,'/api/v1/enroll',code,{})['token']
+                report=dict(instances=[],sampled=s.now(),version=agent.VERSION,arch='test')
+                self.assertEqual(agent.post(origin,'/api/v1/report',token,report),{'interval':15})
+                state=req('/api/v1/dashboard',200)
+                self.assertTrue({'nodes','trend','events','reports','settings','services','logs'}<=state.keys())
+                self.assertNotIn('hash',state['nodes'][0])
+                req('/api/v1/purge',400,{'confirm':'wrong'})
+                req('/api/v1/logout',200,{})
+                req('/api/v1/dashboard',401)
+            finally:
+                api.shutdown()
