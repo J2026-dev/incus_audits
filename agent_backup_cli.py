@@ -6,6 +6,7 @@ operator-coordinated maintenance window. Never call this as an Agent job.
 """
 import argparse
 from dataclasses import asdict, replace
+from datetime import datetime, timezone
 from getpass import getpass
 import json
 import os
@@ -21,6 +22,13 @@ from agent_backup import (BackupConfig, BackupError, BackupTarget, GIB,
 
 CONF = Path('/etc/incus-audits')
 CONFIG = CONF / 'container-backup.json'
+RECEIPT = CONF / 'container-backup-last-run.json'
+RECEIPT_LIMIT = 4096
+PHASES = {
+    **{phase: ('not_attempted', 'confirmed', 'uncertain', 'failed')
+       for phase in ('stop', 'snapshot', 'export', 'upload')},
+    'recovery': ('not_needed', 'confirmed', 'manual_required'),
+}
 PAIR = CONF / 'sampler' / 'agent.json'
 STAGE = Path('/var/backups/incus-audits-containers')
 
@@ -94,6 +102,171 @@ def save_config(path, config):
         Path(tmp).unlink(missing_ok=True)
 
 
+def _receipt_timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+def _pending_receipt():
+    # Durable before the worker is invoked; interruption may have side effects.
+    # No phase observations yet, even if this marker is read after a crash.
+    return dict(version=1, outcome='uncertain', started_at=_receipt_timestamp(),
+                finished_at=None, phases=None, size_bytes=None, sha256=None,
+                manual_reconcile=True)
+
+
+def _finished_receipt(pending, result):
+    # Confirmation has the worker's meaning (server acknowledged creation),
+    # not remote checksum verification, recoverability or a live Incus view.
+    # Explicit allowlist: never persist asdict(result), target, object names,
+    # error messages, config, status observations or response bodies.
+    phases = {phase: getattr(result, phase) for phase in PHASES}
+    reconcile = (result.manual_reconcile or bool(result.cleanup_error or result.recovery_error) or
+                 'uncertain' in phases.values() or phases['recovery'] == 'manual_required')
+    if reconcile:
+        outcome = 'uncertain'
+    elif result.ok and not (result.error or result.recovery_error):
+        outcome = 'confirmed'
+    elif 'confirmed' in phases.values():
+        outcome = 'partial'
+    else:
+        outcome = 'failed'
+    exported = phases['export'] == 'confirmed'
+    return dict(pending, outcome=outcome, finished_at=_receipt_timestamp(), phases=phases,
+                size_bytes=result.size_bytes if exported else None,
+                sha256=result.sha256 if exported else None, manual_reconcile=reconcile)
+
+
+def _validate_receipt(data):
+    """Reject malformed, inconsistent or additional fields, including on read."""
+    if (not isinstance(data, dict) or set(data) != {
+            'version', 'outcome', 'started_at', 'finished_at', 'phases',
+            'size_bytes', 'sha256', 'manual_reconcile'} or
+            type(data['version']) is not int or data['version'] != 1 or
+            type(data['manual_reconcile']) is not bool):
+        raise ValueError()
+    for key in ('started_at', 'finished_at'):
+        stamp = data[key]
+        if stamp is None and key == 'finished_at':
+            continue
+        if (not isinstance(stamp, str) or
+                not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+00:00', stamp)):
+            raise ValueError()
+        datetime.fromisoformat(stamp)
+    outcome, phases = data['outcome'], data['phases']
+    size, digest, reconcile = data['size_bytes'], data['sha256'], data['manual_reconcile']
+    if data['finished_at'] is None:
+        if outcome != 'uncertain' or phases is not None or size is not None or digest is not None or not reconcile:
+            raise ValueError()
+        return
+    if (not isinstance(phases, dict) or set(phases) != set(PHASES) or
+            any(phases[key] not in allowed for key, allowed in PHASES.items())):
+        raise ValueError()
+    if phases['export'] == 'confirmed':
+        if (type(size) is not int or not 2 < size <= 1024 * GIB or
+                not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)):
+            raise ValueError()
+    elif size is not None or digest is not None:
+        raise ValueError()
+    if ('uncertain' in phases.values() or phases['recovery'] == 'manual_required') and not reconcile:
+        raise ValueError()
+    if reconcile:
+        if outcome != 'uncertain':
+            raise ValueError()
+    elif outcome == 'confirmed':
+        if (phases['snapshot'] != 'confirmed' or phases['export'] != 'confirmed' or
+                phases['upload'] != 'confirmed' or (phases['stop'], phases['recovery']) not in
+                (('not_attempted', 'not_needed'), ('confirmed', 'confirmed'))):
+            raise ValueError()
+    elif outcome != ('partial' if 'confirmed' in phases.values() else 'failed'):
+        raise ValueError()
+
+
+def _private_receipt_file(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and
+            stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
+
+
+def _receipt_slot(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not _private_receipt_file(info):
+        raise BackupError('unsafe_backup_receipt')
+    return True
+
+
+def _sync_receipt_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _save_receipt(path, data):
+    """Called only under iaudit's existing maintenance lock; no history/rotation."""
+    _validate_receipt(data)
+    raw = (json.dumps(data, ensure_ascii=True, separators=(',', ':')) + '\n').encode('ascii')
+    if len(raw) > RECEIPT_LIMIT:
+        raise ValueError()
+    private_dir(path.parent)
+    _receipt_slot(path)
+    # One fixed, private temporary slot also bounds residue after process death.
+    # Remove only a safe, abandoned receipt temp under the maintenance lock.
+    tmp = path.with_name('.' + path.name + '.tmp')
+    if _receipt_slot(tmp):
+        tmp.unlink()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+        _sync_receipt_directory(path.parent)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _read_receipt(path):
+    """Missing is an absent slot in a known-private directory, not a read error."""
+    try:
+        private_dir(path.parent)
+        if not _receipt_slot(path):
+            return dict(outcome='missing')
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            if not _private_receipt_file(os.fstat(stream.fileno())):
+                raise BackupError('unsafe_backup_receipt')
+            raw = stream.read(RECEIPT_LIMIT + 1)
+        if len(raw) > RECEIPT_LIMIT:
+            raise ValueError()
+        data = json.loads(raw, object_pairs_hook=_unique)
+        _validate_receipt(data)
+        return data
+    except (BackupError, OSError, ValueError, TypeError, RuntimeError):
+        return dict(outcome='unavailable')
+
+
+def _status():
+    last_run = _read_receipt(RECEIPT)
+    # Keep last-run visibility when configuration/credentials are removed or bad.
+    try:
+        if not CONFIG.exists() and not CONFIG.is_symlink():
+            status = dict(configured=False)
+        else:
+            config = load_config(CONFIG)
+            status = dict(configured=True, enabled=config.enabled, max_gib=config.max_bytes//GIB,
+                          reserve_gib=config.reserve_bytes//GIB, max_snapshots=config.max_snapshots,
+                          local_control_disabled=control_disabled())
+    except (BackupError, OSError, ValueError, TypeError, RuntimeError):
+        status = dict(configured=None)
+    print(json.dumps(dict(status, last_run=last_run), ensure_ascii=False))
+    return int(status['configured'] is None or last_run['outcome'] == 'unavailable')
+
+
 def int_prompt(label, default, lo, hi, ask=input):
     raw = ask(f'{label} [{default}]: ').strip()
     if raw and not re.fullmatch(r'[0-9]{1,4}', raw):
@@ -161,8 +334,21 @@ def run(project, name, identity):
     # Recheck immediately; the iaudit lock prevents concurrent local enable.
     if not control_disabled():
         raise BackupError('maintenance_exclusion_required')
+    pending = _pending_receipt()
+    try:
+        _save_receipt(RECEIPT, pending)
+    except (BackupError, OSError, ValueError, TypeError, RuntimeError):
+        # Never start a new operation while an older success could be mistaken for it.
+        print('拒绝执行：无法保存本机备份记录（未启动本次备份）。', file=sys.stderr)
+        return 1
     result = run_backup(replace(config, agent_control_disabled=True, exclusive_maintenance=True),
                         BackupTarget(project, name, identity))
+    try:
+        _save_receipt(RECEIPT, _finished_receipt(pending, result))
+    except (BackupError, OSError, ValueError, TypeError, RuntimeError):
+        # The pre-run marker remains uncertain if replacement did not complete.
+        # Do not retry the worker or misreport its actual result/exit status.
+        print('警告：无法确认本机最终备份记录已保存，请保存本次终端结果并人工核对。', file=sys.stderr)
     print(json.dumps(asdict(result), ensure_ascii=False, indent=2))
     if result.ok:
         print('备份上传已获 WebDAV 确认。请保存对象名称和 SHA-256，并另行进行恢复演练；服务器确认不等于已验证可恢复。')
@@ -196,14 +382,7 @@ def main(argv=None):
             CONFIG.unlink(missing_ok=True)
             print('已移除独立配置。')
             return 0
-        if not CONFIG.exists() and not CONFIG.is_symlink():
-            print('未配置独立容器业务备份。')
-            return 0
-        config = load_config(CONFIG)
-        print(json.dumps(dict(configured=True, enabled=config.enabled, max_gib=config.max_bytes//GIB,
-                              reserve_gib=config.reserve_bytes//GIB, max_snapshots=config.max_snapshots,
-                              local_control_disabled=control_disabled()), ensure_ascii=False))
-        return 0
+        return _status()
     except (BackupError, OSError, ValueError, EOFError, KeyboardInterrupt) as exc:
         # Only worker fixed labels can be printed. Never leak config/URL/error bodies.
         code = str(exc) if isinstance(exc, BackupError) else 'local_backup_config_or_io_failed'

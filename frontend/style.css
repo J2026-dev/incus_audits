@@ -1262,3 +1262,34 @@ dialog:has(.detail-scroll) {
 .capacity-meter .capacity-critical { background: #db5058; }
 .capacity-note { margin: 9px 0; }
 @media (max-width: 750px) { .capacity-kpis { grid-template-columns: 1fr; } }
+
+/* Read-only host resource history, kept separate from the live host snapshot. */
+.host-history { min-width: 0; margin-top: 18px; padding: 14px 0 10px; border-block: 1px solid var(--line); }
+.host-history-heading, .host-history-toolbar { flex-wrap: wrap; }
+.host-history-heading > div:first-child { min-width: 0; }
+.host-history-toolbar { margin: 14px 0 10px; gap: 8px; }
+.host-history-toolbar select, .host-history-toolbar button { padding: 8px 12px; }
+.host-history-summary { display: grid; gap: 4px; padding: 12px; border-radius: 9px; background: var(--bg); overflow-wrap: anywhere; }
+.host-history-summary b { font-size: 14px; }
+.host-history-message { display: grid; gap: 4px; padding: 14px 12px; border-radius: 9px; background: var(--bg); overflow-wrap: anywhere; }
+.host-history-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr)); gap: 10px; margin: 12px 0 8px; }
+.host-history-card { min-width: 0; padding: 11px 12px; border: 1px solid var(--line); border-radius: 10px; }
+.host-history-metric { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.host-history-metric strong { font-size: 22px; line-height: 1.3; }
+.host-history-chart { display: block; width: 100%; height: auto; margin-top: 8px; font-size: 12px; fill: var(--dim); }
+.host-history-gridline { stroke: var(--line); fill: none; }
+.host-history-gap { fill: var(--soft); }
+.host-history-line { stroke: var(--blue); fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.host-history-point { fill: var(--blue); }
+.host-history-axis { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px 8px; }
+.host-history-axis small { font-size: 11px; }
+.host-history-empty { display: grid; min-height: 95px; margin-top: 10px; place-items: center; text-align: center; font-size: 13px; color: var(--dim); border-radius: 6px; background: var(--soft); }
+.host-history-note { margin: 10px 0 5px; }
+.host-history-note i { display: inline-block; width: 12px; height: 10px; margin-right: 5px; border: 1px solid var(--line); border-radius: 2px; background: var(--soft); }
+@media (max-width: 480px) {
+  .host-history-heading .spacer { display: none; }
+  .host-history-heading > button { margin-left: auto; }
+  .host-history-toolbar > small { flex-basis: 100%; }
+}
+
+.abuse-safety { display: grid; gap: 4px; padding: 12px; min-width: 0; background: var(--bg); border-radius: 8px; overflow-wrap: anywhere; }

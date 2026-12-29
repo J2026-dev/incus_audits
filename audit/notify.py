@@ -45,8 +45,128 @@ def voice(text, tone='cat'):
 def help_text(tone='cat'):
     title = '主人，我是您的 Incus Audits 值班猫娘。' if tone == 'cat' else 'Incus Audits 值班助手'
     return title + ('\n/status — 总览与通知状态\n/nodes [页码] — 节点与心跳\n/alerts [页码] — 活动风险\n'
+                    '/health [页码] — 节点健康与存储容量（只读快照）\n'
                     '/ack 编号 — 确认已阅（不关闭风险）\n/mute 分钟 — 暂停推送（1–1440）\n'
                     '/unmute — 恢复推送\n/help 或 /start — 命令帮助')
+
+
+# Incus pool/root observations are cached, unlike heartbeat/host capacity.
+# Match the dashboard's 15-minute delayed-snapshot indicator.
+HEALTH_STALE = 900
+STORAGE_STATE = {'ok': '可用', 'partial': '部分可用', 'unavailable': '不可用'}
+POOL_SCOPE = {'local': '本地驱动', 'shared': '共享后端', 'unknown': '归属未知'}
+
+
+def health_freshness(value, now, online):
+    if not value:
+        return '时间缺失'
+    if value > now + 30:
+        return '时间异常'
+    return '历史/延迟' if not online or now - value > HEALTH_STALE else '近期'
+
+
+def health_time(value, now, online):
+    try:
+        label = timestamp(value)
+    except (OverflowError, OSError, ValueError):
+        return '时间异常'
+    return f'{label}（{health_freshness(value, now, online)}）'
+
+
+def inline_label(value, limit):
+    # Keep untrusted names on one line and reserve space for the actual metrics.
+    text = clean(value).replace('\n', ' ')
+    if units(text) > limit:
+        return text.encode('utf-16-le')[:(limit - 1)*2].decode('utf-16-le', 'ignore') + '…'
+    return text
+
+
+def byte_size(value):
+    if value is None:
+        return '未取得'
+    for power, unit in reversed(list(enumerate(('KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'), 1))):
+        if value >= 1024**power:
+            return f'{value / 1024**power:.2f} {unit}'
+    return f'{value} B'
+
+
+def capacity(state, used, total):
+    if state != 'ok' or used is None or total is None or not 0 <= used <= total or not total:
+        return '不可用（未取得容量）'
+    return f'已用 {byte_size(used)} / 总量 {byte_size(total)} · 剩余 {byte_size(total-used)}（已用 {100*used/total:.1f}%）'
+
+
+def health_node(node, now):
+    online, storage = node['online'], node['storage']
+    title = f"#{node['id']} {'在线' if online else '离线'} · {inline_label(node['name'], 120)}"
+    lines = [title, f"最近心跳：{timestamp(node['seen'])} · 上报采样：{timestamp(node['sampled'])}"]
+    if not storage:
+        return '\n'.join(lines + ['存储：未上报（缺失不是零）'])
+    at = storage['measured_at']
+    lines += [f"存储：{STORAGE_STATE[storage['status']]} · Incus 采集 {health_time(at, now, online)}",
+              f"系统文件系统：{capacity(storage['host_status'], storage['host_used'], storage['host_total'])}",
+              f"文件系统采集：{health_time(storage['host_measured_at'], now, online)}"]
+    for key, label in (('containers', '容器根盘已测（不含附加盘）'), ('logs', '实例日志已测分配')):
+        state = STORAGE_STATE[storage[key + '_status']]
+        lines.append(f"{label}：{byte_size(storage[key + '_bytes'])} · {state} · "
+                     f"覆盖 {storage[key + '_measured']}/{storage['container_count']} 个本地容器")
+    if 'logs_measured_at' in storage:
+        lines.append(f"日志元数据采集：{health_time(storage['logs_measured_at'], now, online)}")
+    if 'container_inventory_incomplete' in storage['limitations']:
+        lines.append('容器清单不完整，覆盖仅按已知容器计。')
+    pools = storage['pools']
+    lines.append(f"存储池：{STORAGE_STATE[storage['pools_status']]} · 容量可用 "
+                 f"{sum(p['status'] == 'ok' for p in pools)}/{len(pools)} 个已列池")
+    if not pools:
+        lines.append('未发现存储池' if storage['pools_status'] == 'ok' else '存储池清单或容量未取得')
+    return '\n'.join(lines)
+
+
+def health_pool(node, pool, now):
+    return (f"#{node['id']} {'在线' if node['online'] else '离线'} · 存储池 {inline_label(pool['name'], 128)}\n"
+            f"{inline_label(pool['driver'], 80)} · {POOL_SCOPE[pool['scope']]}\n"
+            f"{capacity(pool['status'], pool['used'], pool['total'])}\n"
+            f"Incus 采集：{health_time(node['storage']['measured_at'], now, node['online'])}")
+
+
+def health(nodes, pending, oldest, now, page=1, tone='cat'):
+    # Each pool is an independent observation, even when the same shared
+    # backend is reported by multiple nodes. Only count observations, not bytes.
+    entries = []
+    online = reported = complete = partial = recent = host_available = pool_available = pool_count = 0
+    for node in nodes:
+        entries.append((node, None))
+        online += node['online']
+        storage = node['storage']
+        if not storage:
+            continue
+        reported += 1
+        complete += storage['status'] == 'ok'
+        partial += storage['status'] == 'partial'
+        recent += health_freshness(storage['measured_at'], now, node['online']) == '近期'
+        host_available += storage['host_status'] == 'ok'
+        pool_count += len(storage['pools'])
+        pool_available += sum(p['status'] == 'ok' for p in storage['pools'])
+        entries.extend((node, pool) for pool in storage['pools'])
+    size = 5
+    pages = max(1, (len(entries) + size - 1) // size)
+    if page > pages:
+        return voice(f'该页不存在，共 {pages} 页。输入 /health 1 返回首页。', tone)
+    total = len(nodes)
+    header = (voice('节点健康与容量（只读快照）', tone) + f' · {page}/{pages} 页\n'
+              f'时间：{timestamp(now)}\n节点在线：{online}/{total} · 离线：{total-online}\n'
+              f'存储已上报：{reported}/{total} · 未上报：{total-reported}\n'
+              f'全量可用：{complete} · 部分可用：{partial} · 不可用：{reported-complete-partial}\n'
+              f'Incus 近期采集：{recent}/{reported} · 历史/延迟/时间异常：{reported-recent}（离线或超过15分钟等）\n'
+              f'系统文件系统容量可用：{host_available}/{total} 节点\n'
+              f'存储池容量可用：{pool_available}/{pool_count} 条已列池记录（未去重）\n'
+              f'TG 待发送：{pending}' + (f' · 最早入队：{timestamp(oldest)}' if pending else '') + '\n'
+              '容量均为已记录值（含历史），缺失不是零；各池单列，不汇总共享或其他池容量。剩余=总量−已用，并非保证可分配量。')
+    start = (page - 1) * size
+    details = [fit(health_node(node, now) if pool is None else health_pool(node, pool, now), 680)
+               for node, pool in entries[start:start+size]]
+    footer = (f'/health {page+1} 下一页 · ' if page < pages else '') + '/status 返回总览'
+    return fit('\n\n'.join([header] + (details or ['暂无节点']) + [footer]))
 
 
 def alert(row, tone="cat"):

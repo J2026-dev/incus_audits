@@ -3,6 +3,7 @@ import { api, onUnauthorized } from "./api.js";
 onUnauthorized(() => {
   state = null;
   dashboardReady = false;
+  resetHostHistory();
   modal.close();
   $("#shell").hidden = true;
   $("#login").hidden = false;
@@ -66,7 +67,7 @@ const fields = {
   src_count: "不同来源 IP (个)",
   dst_count: "不同去向 IP (个)",
   mbps: "上下行合计 (Mbps)",
-  raw_hours: "明细保留 (1–336 小时)",
+  raw_hours: "实例与宿主机采样明细保留 (1–336 小时)",
   trend_days: "趋势保留 (7–365 天)",
   event_days: "事件与报告 (1–365 天)",
   backup_hours: "自动备份 (小时，0 关闭)",
@@ -124,6 +125,12 @@ let selected,
   seq = 0;
 const node = () => state.nodes.find((n) => n.id === selected) || state.nodes[0];
 const modal = $("dialog");
+const hostHistoryWindows = {1:"1 小时", 6:"6 小时", 24:"24 小时", 72:"3 天", 168:"7 天", 336:"14 天"};
+let hostHistoryOpen = false, hostHistoryHours = 24, hostHistoryRequest = null;
+function resetHostHistory() {
+  hostHistoryOpen = false;
+  hostHistoryRequest = null;
+}
 document
   .querySelectorAll(".brand")
   .forEach(
@@ -203,10 +210,14 @@ function render() {
   $("#health").innerHTML = '<span class="dot">审计服务正常</span>';
   $("#policy").textContent =
     `原始 ${state.settings.raw_hours}h · 趋势 ${state.settings.trend_days}d · v${state.version}`;
+  // Dashboard polling recreates markup, not the selected history request.
+  if (page !== "nodes" || !node()) resetHostHistory();
+  else if (hostHistoryRequest && !hostHistoryCurrent(hostHistoryRequest)) hostHistoryRequest = null;
   $("main").innerHTML = { overview, nodes, events, agents, audit, settings }[
     page
   ]();
   if (page === "settings") loadAIIntegration();
+  if (page === "nodes" && hostHistoryOpen && !hostHistoryRequest) loadHostHistory();
 }
 function go(key) {
   if (!Object.hasOwn(pages, key)) return;
@@ -341,6 +352,135 @@ function hostPanel(n) {
 }
 
 
+// Host history is queried only on demand. Keep one request for the visible
+// selection, rather than fetching again whenever the dashboard snapshot polls.
+function hostHistoryControls() {
+  return `<div class="row host-history-heading"><div><b>宿主机资源历史</b><small>主控已保存的整机资源趋势 · 只读</small></div><div class="spacer"></div>
+    <button id="host-history-toggle" data-action="toggleHostHistory" aria-expanded="${hostHistoryOpen}" aria-controls="host-history-body">${hostHistoryOpen ? "收起历史" : "查看历史"}</button></div>
+    <div id="host-history-body" ${hostHistoryOpen ? "" : "hidden"}>
+      <div class="row host-history-toolbar"><select id="host-history-range" aria-label="宿主机历史时间范围">${options(hostHistoryWindows, String(hostHistoryHours))}</select>
+      ${btn(icon("refresh", 15) + " 刷新历史", "refreshHostHistory")}<small>按所选节点与时段查询 · 不触发被控采集</small></div>
+      <div id="host-history-result">${hostHistoryOpen ? hostHistoryResult() : ""}</div>
+    </div>`;
+}
+function hostHistoryCurrent(request) {
+  return Boolean(state && page === "nodes" && hostHistoryOpen &&
+    hostHistoryRequest === request && node()?.id === request.node &&
+    (!request.seen || node().seen >= request.seen) && hostHistoryHours === request.hours);
+}
+function paintHostHistory(request) {
+  const panel = $("#host-history-result");
+  if (panel && hostHistoryCurrent(request)) panel.innerHTML = hostHistoryResult();
+}
+async function loadHostHistory() {
+  if (!state || page !== "nodes" || !hostHistoryOpen || !node()) return;
+  const request = {node:node().id, seen:node().seen, hours:hostHistoryHours, status:"loading"};
+  hostHistoryRequest = request;
+  paintHostHistory(request);
+  try {
+    const data = await api("host-history", {node:request.node, hours:request.hours});
+    if (!hostHistoryCurrent(request)) return;
+    if (data?.node !== request.node || data.hours !== request.hours ||
+        !Number.isFinite(data.start) || !Number.isFinite(data.end) || data.end <= data.start ||
+        !Number.isFinite(data.step) || data.step <= 0 || !Array.isArray(data.rows))
+      throw Error("历史响应与当前选择不一致或格式无效，请重试。");
+    request.data = data;
+    request.status = "ready";
+    paintHostHistory(request);
+  } catch (err) {
+    if (!hostHistoryCurrent(request)) return;
+    request.error = err.message || "无法查询宿主机历史";
+    request.status = "error";
+    paintHostHistory(request);
+  }
+}
+const hostHistoryMetrics = [
+  {key:"cpu", coverage:"cpu", label:"CPU（整机）", kind:"pct"},
+  {key:"memory_pct", coverage:"memory_pct", label:"内存", kind:"pct"},
+  {key:"disk_pct", coverage:"disk_pct", label:"宿主机锚点文件系统", kind:"pct"},
+  {key:"rx_rate", coverage:"rx_rate", label:"默认路由网卡 · 下行", kind:"rate"},
+  {key:"tx_rate", coverage:"tx_rate", label:"默认路由网卡 · 上行", kind:"rate"},
+  {key:"running", coverage:"running", label:"运行中实例", kind:"count"},
+  {key:"instances", coverage:"instances", label:"全部实例", kind:"count"},
+];
+const historyNumber = n => Number.isFinite(n) && n >= 0 ? n : null;
+function historyValue(row, metric) {
+  const count = historyNumber(row.coverage?.[metric.coverage]);
+  const value = historyNumber(row[metric.key]);
+  return count > 0 && value != null ? {value, count} : null;
+}
+const historyFormat = (metric, value) => value == null ? "—" :
+  metric.kind === "rate" ? bytes(value) + "/s" : unit(value, metric.kind === "pct" ? "%" : " 个");
+function historyCeiling(n) {
+  if (n <= 1) return 1;
+  const power = 10 ** Math.floor(Math.log10(n));
+  return power * ([1, 2, 5, 10].find(x => x * power >= n) || 10);
+}
+function hostHistoryRows(data) {
+  // The first/last epoch-aligned buckets may straddle the query boundaries.
+  return data.rows.filter(r => r && Number.isFinite(r.ts) && r.ts + data.step > data.start && r.ts < data.end)
+    .sort((a, b) => a.ts - b.ts);
+}
+function hostHistoryChart(data, rows, metric, cap) {
+  const valid = rows.flatMap(r => {
+    const v = historyValue(r, metric);
+    return v ? [{...v, ts:r.ts, samples:historyNumber(r.samples)}] : [];
+  });
+  const count = valid.reduce((sum, v) => sum + v.count, 0);
+  const average = count ? valid.reduce((sum, v) => sum + v.value * v.count, 0) / count : null;
+  const total = historyNumber(data.samples);
+  const heading = `<div class="host-history-metric"><b>${metric.label}</b><small>有效采样加权平均</small><strong>${historyFormat(metric, average)}</strong>
+    <small>指标覆盖 ${unit(count)} / ${unit(total)} 条实际记录</small></div>`;
+  if (!valid.length) return `<div class="host-history-card">${heading}<div class="host-history-empty">该指标暂无有效采样</div></div>`;
+  const w = 340, h = 120, left = 82, right = w - 10, top = 10, base = h - 10;
+  const x = t => left + (right - left) * (t - data.start) / (data.end - data.start);
+  const y = value => base - (base - top) * value / cap;
+  let grid = "", gaps = "", line = "", points = "", previous = null, cursor = data.start;
+  for (let i = 0; i <= 2; i++) {
+    const value = i * cap / 2, yy = y(value);
+    grid += `<path d="M${left} ${yy}H${right}" class="host-history-gridline"/><text x="${left - 6}" y="${yy + 4}" text-anchor="end">${historyFormat(metric, value)}</text>`;
+  }
+  const gap = (a, b) => b > a ? `<rect x="${x(a)}" y="${top}" width="${x(b) - x(a)}" height="${base - top}" class="host-history-gap"/>` : "";
+  for (const v of valid) {
+    const from = Math.max(data.start, v.ts), to = Math.min(data.end, v.ts + data.step);
+    // Missing rows/zero coverage break the series; a measured zero is valid.
+    gaps += gap(cursor, from);
+    cursor = Math.max(cursor, to);
+    const xx = x((from + to) / 2), yy = y(v.value);
+    line += `${previous !== null && v.ts === previous + data.step ? "L" : "M"}${xx} ${yy} `;
+    points += `<circle cx="${xx}" cy="${yy}" r="2.4" class="host-history-point"><title>${date(from)} – ${date(to)}（不含） · 平均 ${historyFormat(metric, v.value)} · 有效 ${unit(v.count)} / ${unit(v.samples)} 条</title></circle>`;
+    previous = v.ts;
+  }
+  gaps += gap(cursor, data.end);
+  const shortTime = t => new Date(t * 1000).toLocaleString("zh-CN", {month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit", hour12:false});
+  return `<div class="host-history-card">${heading}
+    <svg class="host-history-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="${metric.label}分桶平均趋势，空白时段无有效数据">${gaps}${grid}<path class="host-history-line" d="${line}"/>${points}</svg>
+    <div class="host-history-axis"><small>${shortTime(data.start)}</small><small>${shortTime(data.end)}</small></div></div>`;
+}
+function hostHistoryResult() {
+  const request = hostHistoryRequest;
+  if (!request || request.status === "loading") return '<p class="host-history-message" role="status">正在读取宿主机历史…</p>';
+  if (request.status === "error") return `<div class="host-history-message" role="alert"><b>历史加载失败</b><small>${esc(request.error)} · 可刷新历史重试。</small></div>`;
+  const data = request.data, rows = hostHistoryRows(data);
+  const samples = historyNumber(data.samples), expected = historyNumber(data.expected);
+  const interval = historyNumber(data.interval), retention = historyNumber(data.retention);
+  const duration = data.step >= 3600 ? unit(data.step / 3600, " 小时") : data.step >= 60 ? unit(data.step / 60, " 分钟") : unit(data.step, " 秒");
+  const caps = {pct:100, rate:1, count:1};
+  for (const row of rows) for (const metric of hostHistoryMetrics) {
+    const v = historyValue(row, metric);
+    if (v) caps[metric.kind] = Math.max(caps[metric.kind], v.value);
+  }
+  // Shared scales for related metrics make the small charts comparable.
+  caps.rate = historyCeiling(caps.rate);
+  caps.count = historyCeiling(caps.count);
+  return `<div class="host-history-summary" role="status"><b>${date(data.start)} 至 ${date(data.end)}（不含）</b>
+      <small>实际记录 ${unit(samples)} 条 · 当前采样周期 ${unit(interval, " 秒")} · 按当前周期估算约 ${unit(expected)} 次（非采样可靠率，历史周期可能不同）</small>
+      <small>每桶 ${duration} · 明细保留 ${unit(retention, " 小时")} · 重新绑定后从新时间线开始显示。</small></div>
+    ${samples === 0 ? empty("所选时段暂无宿主机采样", "可能尚未上报、超出保留范围或节点已重新绑定；缺失数据不补零。") : `<div class="host-history-charts">${hostHistoryMetrics.map(m => hostHistoryChart(data, rows, m, caps[m.kind])).join("")}</div>
+      <small class="host-history-note"><i></i>阴影 / 断线 = 该指标缺失，不作插值。曲线点为桶内有效采样平均值；实例数为上报数量的平均值（非峰值）。磁盘为宿主机所测锚点文件系统（非存储池合计），速率为默认路由所选网卡的字节/秒（非全部网卡或容器流量合计）。</small>`}
+    <small>仅展开、切换节点或时段、点击刷新历史时读取；上方实际查询时间不随实时快照自动变化。</small>`;
+}
+
 // Each measurement has its own denominator. Several pools can share one
 // backing filesystem, and root-volume usage is not deduplicated allocation.
 const storageCoverage = {ok:"完整（本口径）", partial:"部分覆盖", unavailable:"未取得"};
@@ -423,7 +563,7 @@ function nodes() {
     ) +
     `<div class="split"><div class="card nodes">${state.nodes.map((a) => btn(`<span class="node-icon">${icon("nodes")}</span><div>${esc(a.name)}<small class="dot ${a.online ? "" : "off"}">#${a.id} · ${a.instances.length} 实例</small>${nodeRisks(a.id).pending ? `<small class="warn">待处理 ${nodeRisks(a.id).pending}</small>` : ""}</div>`, "select", a.id, n.id === a.id ? "active" : "")).join("")}</div>
   <section class="card"><div class="row">${head(esc(n.name))}<div class="spacer"></div>${status(n)}</div><p>${n.online ? "最近上报" : "以下为历史快照"} · ${date(n.seen)}</p>
-  ${hostPanel(n)}<div class="row host-title"><b>Incus 存储与占用</b><div class="spacer"></div>${btn("查看存储池", "page", "agents", "link")}</div><div class="host-grid"><div><small>容器根盘已测</small><b>${bytes(n.host?.storage?.containers_bytes)}</b><small>${unit(n.host?.storage?.containers_measured)} / ${unit(n.host?.storage?.container_count)} 个本地容器</small></div><div><small>实例日志已测</small><b>${bytes(n.host?.storage?.logs_bytes)}</b><small>${storageCoverage[n.host?.storage?.logs_status] || "未取得"}</small></div><div><small>存储池容量可用</small><b>${Array.isArray(n.host?.storage?.pools) ? n.host.storage.pools.filter(p=>p.status === "ok").length + " / " + n.host.storage.pools.length : "—"}</b><small>各池单独显示，避免重复累计</small></div></div><div class="host-title"><b>容器实例 · ${n.instances.length}</b></div>
+  ${hostPanel(n)}<section id="host-history" class="host-history">${hostHistoryControls()}</section><div class="row host-title"><b>Incus 存储与占用</b><div class="spacer"></div>${btn("查看存储池", "page", "agents", "link")}</div><div class="host-grid"><div><small>容器根盘已测</small><b>${bytes(n.host?.storage?.containers_bytes)}</b><small>${unit(n.host?.storage?.containers_measured)} / ${unit(n.host?.storage?.container_count)} 个本地容器</small></div><div><small>实例日志已测</small><b>${bytes(n.host?.storage?.logs_bytes)}</b><small>${storageCoverage[n.host?.storage?.logs_status] || "未取得"}</small></div><div><small>存储池容量可用</small><b>${Array.isArray(n.host?.storage?.pools) ? n.host.storage.pools.filter(p=>p.status === "ok").length + " / " + n.host.storage.pools.length : "—"}</b><small>各池单独显示，避免重复累计</small></div></div><div class="host-title"><b>容器实例 · ${n.instances.length}</b></div>
   <div class="instance-kpis"><div><small>运行中 / 全部</small><strong>${running.length} / ${n.instances.length}</strong></div><div><small>可见未恢复 / 待处理</small><strong>${risks.total} / ${risks.pending}</strong></div><div><small>同网段采样覆盖</small><strong>${scanReady} / ${running.length}</strong></div></div>
   <small>风险仅关联最近 500 条事件中的项目/名称；未显示风险不代表已确认安全。缺少新字段可能为旧 Agent 或采样受限。</small>
   <div class="toolbar"><input id="search" aria-label="搜索实例" placeholder="搜索实例、项目或 IP" value="${esc(query)}"><select aria-label="运行状态" id="filter">${options({ "": "全部状态", Running: "运行中", Stopped: "已停止" }, filter)}</select><select aria-label="风险与覆盖" id="risk-filter">${options({"":"全部风险与覆盖",active:"可见未恢复风险",pending:"可见待处理风险",high:"可见高风险",missing:"运行中 · 同网段采样缺失",banned:"已受管封禁"},riskFilter)}</select></div>
@@ -788,7 +928,7 @@ function abuseHealth(n) {
   const local = n.online && dashboardReady ? running.length ? capable ? `${capable} / ${running.length} 个运行实例已报告支持` : unknown === running.length ? "本机能力未上报" : "无运行实例报告支持" : "暂无运行实例，无法确认本机能力" : "节点离线或数据过期，本机能力待核实";
   return {local, capable, running: running.length, unknown};
 }
-const abuseCaseLabels = { pending: "待处理", queued: "待下发", sent: "已下发", running: "处理中", processing: "处理中", succeeded: "自动封禁成功", banned: "自动封禁成功", failed: "处置失败", expired: "已过期", cancelled: "已取消", skipped: "已跳过", snapshot_failed: "快照失败", stop_failed: "停止失败" };
+const abuseCaseLabels = { pending: "待处理", queued: "待下发", sent: "已下发", running: "处理中", processing: "处理中", succeeded: "自动封禁成功", banned: "自动封禁成功", failed: "处置失败", expired: "已过期", cancelled: "已取消", skipped: "已跳过", suppressed: "未执行 · 安全门槛", snapshot_failed: "快照失败", stop_failed: "停止失败" };
 const abuseAILabels = { pending: "等待 AI", queued: "等待 AI", running: "AI 分析中", sent: "取证已下发", inspecting: "正在取证", succeeded: "AI 已完成", completed: "AI 已完成", failed: "AI 分析失败", expired: "AI 已过期", cancelled: "AI 已取消", skipped: "未执行 AI", disabled: "未启用 AI", inspection_failed: "取证失败", not_requested: "未请求 AI", unavailable: "AI 不可用" };
 const knownStatus = (labels, value) => Object.hasOwn(labels, value) ? labels[value] : value || "未记录";
 const abuseTime = t => t ? date(t) : "—";
@@ -803,23 +943,38 @@ function abuseReason(reason) {
     ...(reason.rx_bytes != null || reason.tx_bytes != null ? {"窗口接收": decimalGB(reason.rx_bytes), "窗口发送": decimalGB(reason.tx_bytes)} : {})
   })}</article>`;
 }
+const abuseSafetyCauses = {
+  shared_anomaly:"多个实例同时命中规则（节点级共享异常）",
+  auto_action_unresolved:"节点已有未完成的自动处置",
+  node_action_spacing:"未达到节点自动处置最小间隔",
+  node_daily_budget:"已达到节点每日自动处置预算",
+  auto_case_unresolved:"自动处置预约状态不一致，需人工复核",
+};
+function abuseSafety(c) {
+  const safety = c.safety || {};
+  const causes = Array.isArray(safety.causes) && safety.causes.length ? safety.causes : c.error ? [c.error] : [];
+  const reasons = causes.map(cause => Object.hasOwn(abuseSafetyCauses, cause) ? abuseSafetyCauses[cause] : "其他安全门槛");
+  return `<div class="abuse-safety"><b>未执行 · 安全门槛</b><small>${reasons.length ? esc(reasons.join("；")) : "未记录具体门槛"}${Number.isFinite(safety.qualified_instances) ? ` · 命中实例 ${unit(safety.qualified_instances)} 个` : ""}</small><small>未下发自动封禁或取证任务；不代表没有风险。</small></div>`;
+}
 function abuseCase(c) {
   const reportId = typeof c.ai_report === "object" ? c.ai_report?.id : c.ai_report;
   const report = reportId != null && state.reports?.find(r => String(r.id) === String(reportId));
   const numericId = /^[1-9]\d*$/.test(String(reportId ?? "")) && Number.isSafeInteger(Number(reportId));
   const reportBody = report?.body || (typeof c.ai_report === "object" ? c.ai_report?.body : !numericId && typeof c.ai_report === "string" ? c.ai_report : "");
+  const suppressed = c.status === "suppressed" || (c.status === "cancelled" && Array.isArray(c.safety?.causes) && c.safety.causes.length > 0);
+  const caseLabel = suppressed ? "未执行 · 安全门槛" : knownStatus(abuseCaseLabels, c.status);
   const snapshot = c.snapshot || "—";
-  const failed = ["failed", "expired", "snapshot_failed", "stop_failed", "cancelled"].includes(c.status);
+  const failed = !suppressed && ["failed", "expired", "snapshot_failed", "stop_failed", "cancelled"].includes(c.status);
   const succeeded = ["succeeded", "banned"].includes(c.status);
-  return `<details class="abuse-case"><summary><span><b>${esc(c.target || "未知实例")}</b><small>${esc(abuseTime(c.created))} · #${esc(c.id)}</small></span><span class="abuse-badges">${tag(knownStatus(abuseCaseLabels, c.status), failed ? "warn" : succeeded ? "" : "gray")}${tag(knownStatus(abuseAILabels, c.ai_status), ["failed", "inspection_failed", "unavailable"].includes(c.ai_status) ? "warn" : "gray")}</span></summary>
-    <div class="abuse-case-body">${evidenceDetail({"记录 ID": c.id, "目标": c.target, "创建时间": abuseTime(c.created), "完成时间": abuseTime(c.finished), "处置状态": knownStatus(abuseCaseLabels, c.status), "处置错误": c.error, "封禁前快照": snapshot, "AI 状态": knownStatus(abuseAILabels, c.ai_status), "取证错误": c.inspection_error, ...(numericId ? {"AI 报告 ID": reportId} : {})})}
-    ${c.error ? `<p class="note abuse-error">处置错误：${esc(c.error)}</p>` : ""}
-    ${c.inspection_error ? `<p class="note abuse-error">取证未完成：${esc(c.inspection_error)}</p>` : ""}
-    ${["failed", "inspection_failed"].includes(c.ai_status) ? '<p class="note abuse-error">AI 或取证未完成。规则命中记录仍可核查；如已保存进程证据，可继续读取，不代表 AI 已成功或无风险。</p>' : ""}
+  return `<details class="abuse-case"><summary><span><b>${esc(c.target || "未知实例")}</b><small>${esc(abuseTime(c.created))} · #${esc(c.id)}</small></span><span class="abuse-badges">${tag(caseLabel, failed ? "warn" : succeeded ? "" : "gray")}${suppressed ? tag("未请求 AI", "gray") : tag(knownStatus(abuseAILabels, c.ai_status), ["failed", "inspection_failed", "unavailable"].includes(c.ai_status) ? "warn" : "gray")}</span></summary>
+    <div class="abuse-case-body">${evidenceDetail({"记录 ID": c.id, "目标": c.target, "创建时间": abuseTime(c.created), "完成时间": abuseTime(c.finished), "处置状态": caseLabel, ...(suppressed ? {"自动任务":"未下发", "AI 状态":"未请求 AI"} : {"处置错误": c.error, "封禁前快照": snapshot, "AI 状态": knownStatus(abuseAILabels, c.ai_status), "取证错误": c.inspection_error, ...(numericId ? {"AI 报告 ID": reportId} : {})})})}
+    ${suppressed ? abuseSafety(c) : c.error ? `<p class="note abuse-error">处置错误：${esc(c.error)}</p>` : ""}
+    ${!suppressed && c.inspection_error ? `<p class="note abuse-error">取证未完成：${esc(c.inspection_error)}</p>` : ""}
+    ${!suppressed && ["failed", "inspection_failed"].includes(c.ai_status) ? '<p class="note abuse-error">AI 或取证未完成。规则命中记录仍可核查；如已保存进程证据，可继续读取，不代表 AI 已成功或无风险。</p>' : ""}
     <div><b>触发原因 · ${Array.isArray(c.reasons) ? c.reasons.length : 0}</b><div class="abuse-reasons">${Array.isArray(c.reasons) && c.reasons.length ? c.reasons.map(abuseReason).join("") : "<p>未记录触发详情。</p>"}</div></div>
-    ${reportBody ? `<div class="report-ai"><div class="report-section-title"><h3>AI 报告 · 仅供参考</h3></div><div class="markdown">${markdown(reportBody)}</div></div>` : ""}
-    ${numericId ? `<section class="report-evidence"><div class="report-section-title"><h3>关联报告的封禁前证据</h3></div>${btn("读取已保存证据", "loadEvidence", reportId)}<div class="evidence-body" aria-live="polite"></div></section>` : ""}
-    <small>此记录仅表示当时的处置结果；当前状态请在实例详情核对，已受管封禁仍可手动解封。</small></div></details>`;
+    ${!suppressed && reportBody ? `<div class="report-ai"><div class="report-section-title"><h3>AI 报告 · 仅供参考</h3></div><div class="markdown">${markdown(reportBody)}</div></div>` : ""}
+    ${!suppressed && numericId ? `<section class="report-evidence"><div class="report-section-title"><h3>关联报告的封禁前证据</h3></div>${btn("读取已保存证据", "loadEvidence", reportId)}<div class="evidence-body" aria-live="polite"></div></section>` : ""}
+    <small>${suppressed ? "此记录仅表示当时未执行自动处置；当前状态请在实例详情核对。" : "此记录仅表示当时的处置结果；当前状态请在实例详情核对，已受管封禁仍可手动解封。"}</small></div></details>`;
 }
 function abusePanel(n) {
   const policy = n.abuse_policy, h = abuseHealth(n), cases = n.abuse_cases;
@@ -910,7 +1065,7 @@ function agents() {
   const summary = n ? `<section class="card">
     <div class="line row agent-heading"><div><h2>节点管理</h2><small>${total} 个节点 · ${online} 在线 · ${total-online} 离线或等待</small></div><div class="spacer"></div>
     <select id="agent-select" aria-label="选择管理节点">${state.nodes.map(a=>`<option value="${a.id}" ${a.id === n.id ? "selected" : ""}>${esc(a.name)} · ${a.online ? "在线" : "离线或等待"}</option>`).join("")}</select></div>
-    <div class="row agent-heading"><span class="node-icon">${icon("agents")}</span><b>${esc(n.name)}</b>${status(n)}${tag(n.version ? "v"+n.version : "等待上报", n.version === state.version ? "" : "warn")}${n.seen && Math.abs(n.sampled-n.seen)>90 ? tag("时钟偏差", "warn") : ""}<div class="spacer"></div>${btn("整机状态", "select", n.id)}${btn("重命名", "rename", n.id)}</div>
+    <div class="row agent-heading"><span class="node-icon">${icon("agents")}</span><b>${esc(n.name)}</b>${status(n)}${tag(n.version ? "v"+n.version : "等待上报", n.version === state.version ? "" : "warn")}${n.seen && Math.abs(n.sampled-n.seen)>90 ? tag("时钟偏差", "warn") : ""}<div class="spacer"></div>${btn("整机状态", "select", n.id)}${btn("资源历史", "selectHostHistory", n.id)}${btn("重命名", "rename", n.id)}</div>
     <div class="host-grid agent-metrics">
     <div><small>运行方式</small><b>${mode}</b><small>${esc(n.arch || "—")} · 主控 v${state.version}</small></div>
     <div><small>上报周期</small><b>${n.interval} 秒</b><small>${n.host?.record_peers == null ? "对端策略未上报" : n.host.record_peers ? "记录对端 IP" : "仅统计对端数量"}</small></div>
@@ -927,7 +1082,7 @@ function agents() {
       <section class="card"><small class="step">02 · 检查与维护</small><h2>本机维护命令</h2><p>在对应被控终端运行。诊断会核对本地实例和连接可见性，不会修改 Incus。</p>
       <small>检查采集环境</small>${commandBox("sudo iaudit probe", "probe-command")}<small>更新 Agent 并保留配对</small>${commandBox("sudo iaudit update", "update-command")}</section>
     </div>
-    ${n ? `<section class="card"><div class="row capacity-heading">${head("容器业务备份 · 独立 WebDAV")}<div class="spacer"></div>${tag("本机手动","gray")}</div><p>在被控宿主机配置专用目录和凭据，不复用主控审计数据库备份。当前不通过主控远程触发，适用于指定维护窗口、获得授权的容器。</p><div class="agent-steps"><div><small>初次独立配置（均需 Agent 更新）</small>${commandBox("sudo iaudit container-backup-config", "backup-config-command")}</div><div><small>查询本机独立配置状态（不显示凭据）</small>${commandBox("sudo iaudit container-backup-status", "backup-status-command")}</div></div><small>在「节点与实例 → 实例详情」复制身份绑定的备份命令。安全停机、快照、导出和恢复操作由本机确认；网页任务、计划和恢复演练为后续功能。</small></section>` : ""}
+    ${n ? `<section class="card"><div class="row capacity-heading">${head("容器业务备份 · 独立 WebDAV")}<div class="spacer"></div>${tag("本机手动","gray")}</div><p>在被控宿主机配置专用目录和凭据，不复用主控审计数据库备份。当前不通过主控远程触发，适用于指定维护窗口、获得授权的容器。</p><div class="agent-steps"><div><small>初次独立配置（均需 Agent 更新）</small>${commandBox("sudo iaudit container-backup-config", "backup-config-command")}</div><div><small>查询本机独立配置与最近一次运行回执（不显示凭据）</small>${commandBox("sudo iaudit container-backup-status", "backup-status-command")}</div></div><small>在「节点与实例 → 实例详情」复制身份绑定的备份命令。最近一次本机运行回执包含各阶段、结果、时间戳及可用时的归档大小与 SHA-256；并非主控任务状态，也不代表上传后已验证可恢复。安全停机、快照、导出和恢复操作由本机确认；网页任务、计划和恢复演练为后续功能。</small></section>` : ""}
     ${pending.length ? `<section class="card">${head("待使用的配对码")}${pending.map((p,i)=>`<div class="line row"><b>${esc(p.name)}</b><small>有效至 ${date(p.expires)}</small><div class="spacer"></div>${btn("取消配对码", "cancelPair", i, "danger")}</div>`).join("")}</section>` : ""}
     ${n ? `<section class="card"><div class="row agent-heading"><h2>卸载与解绑 · ${esc(n.name)}</h2><div class="spacer"></div>${btn("解除绑定", "revoke", n.id, "danger")}</div>
     <p>先在被控终端卸载 Agent，再解除绑定。主控会撤销令牌并移除当前快照，保留历史记录。不会删除或停止 Incus 实例。</p>
@@ -1481,7 +1636,7 @@ function manageStorage() {
       $("#storage-size").innerHTML = `<b>数据库总占用 · ${bytes(data.size)}</b><small>包含索引和可复用空间，逻辑删除后文件不一定立即缩小。</small>`;
       result.innerHTML = `<b>${esc(form.elements.node.selectedOptions[0].text)} · 匹配 ${unit(total)} 条</b>
         <small>${scope.start ? date(scope.start) : "最早"} 至 ${date(scope.end)}（不含）</small>
-        <div class="host-grid">${Object.entries({samples:"采样明细",hourly:"小时趋势",events:"已结束事件",reports:"审计报告",abuse_cases:"已完成自动处置"}).map(([k,label]) => `<div><small>${label}</small><b>${unit(counts[k])}</b></div>`).join("")}</div>
+        <div class="host-grid">${Object.entries({samples:"实例采样明细",host_samples:"宿主机资源采样",hourly:"小时趋势",events:"已结束事件",reports:"审计报告",abuse_cases:"已结束处置与抑制记录"}).map(([k,label]) => `<div><small>${label}</small><b>${unit(counts[k])}</b></div>`).join("")}</div>
         ${total ? `<p>匹配记录：${date(data.first)} 至 ${date(data.last)}。保留节点、最新快照、活动告警、操作日志和系统配置。删除不可撤销，建议先备份。</p>
         <form id="purge"><label>输入「清除历史」确认<input required name="confirm" autocomplete="off" pattern="清除历史"></label><button class="danger">永久清除 ${unit(total)} 条</button></form>` : "<small>此范围没有可清理的历史记录。</small>"}`;
       if (total) $("#purge").preview = {...scope, counts};
@@ -1578,9 +1733,28 @@ document.addEventListener("click", async (e) => {
         $(`#sort-bar [data-id="${id}"]`).focus({preventScroll: true});
         $("#instances").innerHTML = instances();
         return;
+      case "toggleHostHistory":
+        hostHistoryOpen = !hostHistoryOpen;
+        if (!hostHistoryOpen) hostHistoryRequest = null;
+        $("#host-history").innerHTML = hostHistoryControls();
+        $("#host-history-toggle").focus({preventScroll:true});
+        if (hostHistoryOpen) loadHostHistory();
+        return;
+      case "refreshHostHistory":
+        await loadHostHistory();
+        return;
       case "period":
         period = +id;
         render();
+        return;
+      case "selectHostHistory":
+        if (!n) return;
+        selected = n.id;
+        query = filter = riskFilter = "";
+        hostHistoryOpen = true;
+        hostHistoryRequest = null;
+        go("nodes");
+        $("#host-history")?.scrollIntoView({block:"start"});
         return;
       case "select":
         selected = +id;
@@ -1636,7 +1810,7 @@ document.addEventListener("click", async (e) => {
         form("rename", "重命名节点", `<input type="hidden" name="id" value="${n.id}"><label>新名称<input name="name" value="${esc(n.name)}" maxlength="48" required></label><small>不改变历史记录和令牌。尚未使用的重新绑定码会失效。</small>`, "保存名称");
         return;
       case "rebind":
-        form("rebind", "重新绑定", `<input type="hidden" name="id" value="${n.id}"><p>保留节点 ID、周期及历史。新码兑换后旧令牌失效，当前快照重置。仅为同一宿主机使用；替换机器请添加新节点。</p><label>输入 ${esc(n.name)} 确认<input name="confirm" required></label>`, "生成重新绑定码");
+        form("rebind", "重新绑定", `<input type="hidden" name="id" value="${n.id}"><p>保留节点 ID、周期及历史记录；宿主机资源趋势将在新码兑换后从新时间线开始显示。旧令牌失效，当前快照重置。仅为同一宿主机使用；替换机器请添加新节点。</p><label>输入 ${esc(n.name)} 确认<input name="confirm" required></label>`, "生成重新绑定码");
         return;
       case "cancelPair":
         await api("pair/cancel", state.pending[+id]);
@@ -1783,6 +1957,12 @@ document.addEventListener("change", (e) => {
   }
   if (id === "auto") {
     localStorage.pause = e.target.checked ? "no" : "yes";
+    return;
+  }
+  if (id === "host-history-range") {
+    if (!Object.hasOwn(hostHistoryWindows, value)) return;
+    hostHistoryHours = +value;
+    loadHostHistory();
     return;
   }
   if (id === "agent-select") selected = +value;

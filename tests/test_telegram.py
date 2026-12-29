@@ -86,6 +86,134 @@ class TelegramTests(unittest.TestCase):
             svc.poll()
             self.assertNotIn('主人', bot.call_args.kwargs['text'])
 
+    def health_storage(self, **changes):
+        """A valid, synthetic saved aggregate; no agent or network involved."""
+        storage = dict(measured_at=self.ts-250, host_measured_at=self.ts-5,
+                       host_scope='filesystem_anchor', host_status='ok', host_total=100, host_used=25,
+                       pools_status='partial', pools=[
+                           dict(name='shared', driver='ceph', scope='shared', status='ok', total=200, used=50),
+                           dict(name='unknown', driver='dir', scope='unknown', status='unavailable', total=None, used=None)],
+                       containers_scope='local_root_volumes', container_count=3,
+                       containers_status='partial', containers_measured=2, containers_bytes=0,
+                       logs_scope='local_instance_log_files', logs_status='unavailable', logs_measured=0, logs_bytes=None,
+                       status='partial', limitations=['container_inventory_incomplete', 'pool_usage_incomplete',
+                                                      'logs_unavailable'])
+        return s.clean_storage(storage | changes)
+
+    def health_node(self, ident, name, *, seen=None, sampled=None, storage=None, snapshot_at=None):
+        with s.connect(self.path, True) as db:
+            db.execute('INSERT INTO nodes(id,name,seen,sampled,interval) VALUES(?,?,?,?,?)',
+                       (ident, name, seen, sampled, 15))
+            if storage is not None:
+                db.execute('INSERT INTO host_snapshot(node,sampled,metrics) VALUES(?,?,?)',
+                           (ident, sampled if snapshot_at is None else snapshot_at, json.dumps({'storage': storage})))
+
+    def test_health_empty_help_arguments_and_private_authorization(self):
+        self.assertIn('/health [页码]', self.command('/help'))
+        for arg in ('0', '-1', '1000001', 'x', '1 extra'):
+            self.assertIn('用法', self.command('/health ' + arg))
+        self.assertIn('不存在', self.command('/health 2'))
+        self.assertIsNone(self.command('/health', chat={'type': 'group', 'id': 7}))
+        self.assertIsNone(self.command('/health', chat={'type': 'private', 'id': 8}))
+        self.assertIsNone(self.command('/health', **{'from': {'id': 8}}))
+        text = self.command('/health@bot', 'plain')
+        for value in ('暂无节点', '节点在线：0/0', '离线：0', 'TG 待发送：0', '1/1 页', 'UTC'):
+            self.assertIn(value, text)
+        self.assertNotIn('主人', text)
+        self.assertIn('主人', self.command('/health'))
+
+    def test_health_mixed_availability_coverage_and_read_only(self):
+        self.health_node(1, 'online_<&>', seen=self.ts, sampled=self.ts-1, storage=self.health_storage())
+        self.health_node(2, 'offline', seen=self.ts-100, sampled=self.ts-100, storage=self.health_storage(
+            measured_at=self.ts-150, host_measured_at=self.ts-100, host_status='unavailable',
+            host_used=None, host_total=None, logs_status='partial', logs_measured=1, logs_bytes=40,
+            logs_measured_at=self.ts-110, limitations=['pool_usage_incomplete', 'logs_incomplete']))
+        self.health_node(3, 'legacy', seen=self.ts, sampled=self.ts)
+        with s.connect(self.path, True) as db:
+            db.execute('INSERT INTO host_snapshot(node,sampled,metrics) VALUES(?,?,?)',
+                       (3, self.ts, json.dumps({'disk': 0, 'disk_total': 500})))
+        self.health_node(4, 'mismatched', seen=self.ts, sampled=self.ts, storage=self.health_storage(),
+                         snapshot_at=self.ts-1)
+        self.health_node(5, 'never')
+        self.enqueue('not a health message', ts=self.ts-10)
+        self.enqueue('another queued message')
+        # A read-only SQLite connection proves the command doesn't mutate any
+        # settings, queues, logs, commands, jobs, or saved observations.
+        with s.connect(self.path) as db, patch('audit.services.s.now', return_value=self.ts):
+            db.execute('PRAGMA query_only=ON')
+            first = telegram_command(db, self.message('/health'), 7, 'plain')
+            second = telegram_command(db, self.message('/health 2'), 7, 'plain')
+        for value in ('节点在线：3/5 · 离线：2', '存储已上报：2/5 · 未上报：3', '部分可用：2',
+                      'Incus 近期采集：1/2', '系统文件系统容量可用：1/5', '存储池容量可用：2/4',
+                      'TG 待发送：2', notify.timestamp(self.ts-10), notify.timestamp(self.ts-250),
+                      notify.timestamp(self.ts-5), 'online_<&>', '已用 25 B / 总量 100 B · 剩余 75 B',
+                      '容器根盘已测（不含附加盘）：0 B · 部分可用 · 覆盖 2/3',
+                      '实例日志已测分配：未取得 · 不可用 · 覆盖 0/3', '容器清单不完整',
+                      '存储池 shared', '共享后端', '存储池 unknown', '归属未知', '历史/延迟',
+                      '系统文件系统：不可用', '日志元数据采集：' + notify.timestamp(self.ts-110) + '（历史/延迟）',
+                      '/health 2 下一页'):
+            self.assertIn(value, first)
+        self.assertIn('2/2 页', second)
+        self.assertEqual(second.count('存储：未上报'), 3)
+        self.assertIn('#5 离线 · never', second)
+        text = first + second
+        # The shared pool is displayed twice as observations, never as 400 B.
+        self.assertEqual(text.count('已用 50 B / 总量 200 B'), 2)
+        self.assertNotIn('400 B', text)
+        self.assertNotIn('500 B', text)
+        self.assertNotIn('not a health message', text)
+        self.assertEqual(self.pending(), 2)
+
+    def test_health_zero_empty_inventory_and_clock_freshness(self):
+        self.health_node(1, 'empty', seen=self.ts, sampled=self.ts, storage=self.health_storage(
+            measured_at=self.ts-901, host_measured_at=self.ts, host_used=0, pools=[], pools_status='ok',
+            container_count=0, containers_status='ok', containers_measured=0, containers_bytes=0,
+            logs_status='ok', logs_measured=0, logs_bytes=0, status='ok', limitations=[]))
+        self.health_node(2, 'no-data', seen=self.ts, sampled=self.ts, storage=self.health_storage(
+            measured_at=self.ts+600, host_measured_at=2**53, host_status='unavailable', host_used=None,
+            host_total=None, pools=[], pools_status='unavailable', containers_status='unavailable',
+            containers_measured=0, containers_bytes=None, status='unavailable'))
+        with patch('audit.services.s.now', return_value=self.ts):
+            text = self.command('/health')
+        for value in ('全量可用：1 · 部分可用：0 · 不可用：1', 'Incus 近期采集：0/2',
+                      '已用 0 B / 总量 100 B · 剩余 100 B', '0 B · 可用 · 覆盖 0/0',
+                      '未发现存储池', '存储池清单或容量未取得', '时间异常', '历史/延迟'):
+            self.assertIn(value, text)
+
+    def test_health_pool_pagination_size_and_mocked_transport(self):
+        pools = [dict(name=f'pool{i:02d}-' + 'x'*120, driver='d'*128, scope='shared', status='ok',
+                      total=2**63-1, used=0) for i in range(64)]
+        self.health_node(1, 'private-bot-token_<&>\u202e\x00\n' + '😀'*1000, seen=self.ts, sampled=self.ts,
+                         storage=self.health_storage(pools=pools, pools_status='ok'))
+        update = dict(update_id=1, message=self.message('/health'))
+        with patch('audit.services.s.now', return_value=self.ts), \
+                patch.object(self.svc, 'telegram', side_effect=[[update], True]) as bot:
+            self.svc.poll()
+        self.assertEqual([call.args[0] for call in bot.call_args_list], ['getUpdates', 'sendMessage'])
+        payload = bot.call_args.kwargs
+        first = payload['text']
+        self.assertLessEqual(notify.units(first), notify.LIMIT)
+        self.assertNotIn('private-bot-token', first)
+        self.assertIn('[已隐藏]_<&>', first)
+        self.assertNotIn('\u202e', first)
+        self.assertNotIn('\x00', first)
+        self.assertNotIn('parse_mode', payload)
+        self.assertTrue(payload['link_preview_options']['is_disabled'])
+        self.assertIn('1/13 页', first)
+        self.assertIn('/health 2 下一页', first)
+        texts = [first]
+        for page in range(2, 14):
+            text = self.command(f'/health {page}')
+            self.assertLessEqual(notify.units(text), notify.LIMIT)
+            self.assertNotIn('内容过长', text)
+            if page < 13:
+                self.assertIn(f'/health {page+1} 下一页', text)
+            texts.append(text)
+        self.assertEqual(sum(t.count('· 存储池 pool') for t in texts), 64)
+        self.assertIn('pool63-', texts[-1])
+        self.assertNotIn('下一页', texts[-1])
+        self.assertIn('不存在', self.command('/health 14'))
+
     def test_web_tone_change_preserves_offset_and_queue(self):
         from audit import integrations
         file = Path(self.tmp.name) / 'integration-settings.json'

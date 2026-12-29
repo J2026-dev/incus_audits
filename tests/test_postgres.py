@@ -18,13 +18,13 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from audit import abuse, control, inspection, storage, store as s
+from audit import abuse, control, inspection, storage, host_history, store as s
 from audit.database import dump_postgres
 from audit.services import evidence, telegram_command
 
 
 EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations')
-TABLES = ('pairing', 'nodes', 'host_snapshot', 'samples', 'hourly', 'events',
+TABLES = ('pairing', 'nodes', 'host_snapshot', 'host_samples', 'samples', 'hourly', 'events',
           'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases')
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy' / 'iaudit'
 
@@ -167,6 +167,8 @@ class PostgreSQL(unittest.TestCase):
     def test_postgres(self):
         with s.connect(None, True) as db:
             self.assertEqual(s.dashboard(db)['nodes'], [], 'requires a fresh database')
+            db.execute('ALTER TABLE nodes DROP COLUMN host_epoch')
+            db.execute('DROP TABLE host_samples')
             db.execute('ALTER TABLE reports DROP COLUMN node')
             db.execute('ALTER TABLE reports DROP COLUMN evidence')
             db.execute('ALTER TABLE outbox DROP COLUMN kind')
@@ -200,9 +202,14 @@ class PostgreSQL(unittest.TestCase):
             scope = dict(node=1, start=0, end=s.now()+1)
             preview = storage.preview(db, scope)
             self.assertGreater(preview['size'], 0)
+            history = host_history.history(db, dict(node=1,hours=1))
+            self.assertEqual(history['samples'], 2)
+            self.assertEqual(next(b['cpu'] for b in history['rows'] if b['samples']), 42)
+            self.assertEqual(preview['counts']['host_samples'], 2)
             self.assertEqual(preview['counts']['samples'], 2)
             storage.purge(db, dict(scope, counts=preview['counts'], confirm='清除历史'))
             self.assertEqual(storage.preview(db, scope)['counts']['samples'], 0)
+            self.assertEqual(host_history.history(db, dict(node=1,hours=1))['samples'], 0)
             self.assertEqual(len(s.dashboard(db)['nodes'][0]['instances']), 1)
 
     def seed_control(self):

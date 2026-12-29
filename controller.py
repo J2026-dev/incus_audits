@@ -18,7 +18,7 @@ from audit import store as s
 from audit.services import Services
 from audit.geoip import GeoDB
 from audit.presets import public_presets
-from audit import VERSION, auth, control, inspection, integrations, storage, abuse
+from audit import VERSION, auth, control, inspection, integrations, storage, abuse, host_history
 
 
 # The shipped Compose deployment exposes only Caddy; its private web network is
@@ -276,6 +276,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/v1/storage':
             with s.connect(app.path) as db:
                 result = storage.preview(db, data)
+            return self.send(result)
+        if path == '/api/v1/host-history':
+            with s.connect(app.path) as db:
+                result = host_history.history(db, data)
             return self.send(result)
         if path == '/api/v1/network':
             with s.connect(app.path) as db:

@@ -256,7 +256,7 @@ class Store(unittest.TestCase):
                 db.execute('INSERT INTO events(node,ended) VALUES(?,NULL)', (node,))
             db.execute('INSERT INTO reports(ts) VALUES(4000)')
             counts = storage.preview(db, scope)['counts']
-            self.assertEqual(counts, dict(samples=2,hourly=1,events=1,reports=1,abuse_cases=0))
+            self.assertEqual(counts, dict(samples=2,host_samples=0,hourly=1,events=1,reports=1,abuse_cases=0))
             self.assertEqual(storage.preview(db, dict(scope, start=3601))['counts']['hourly'], 0)
             for invalid in [dict(node=9),dict(start=7200),dict(node=False),dict(end=s.now()+7200)]:
                 with self.assertRaises(ValueError):
@@ -306,7 +306,7 @@ class Store(unittest.TestCase):
                                                action='ban', confirm='p/private-ct'))
             job = s.inspection.enqueue(db, dict(id=1, target='p/private-ct', uuid=uid))
             before = {table: s.records(db, 'SELECT * FROM ' + table) for table in
-                      ('nodes', 'host_snapshot', 'samples', 'hourly', 'events', 'outbox',
+                      ('nodes', 'host_snapshot', 'host_samples', 'samples', 'hourly', 'events', 'outbox',
                        'commands', 'inspection_jobs', 'abuse_observations')}
         # Duplicate, older, future-dated, and a newer-but-too-old sample.
         for advance, sampled in ((1, first), (1, first-1), (1, first+600), (60, first+1)):
@@ -469,7 +469,7 @@ class Contract(unittest.TestCase):
                 headers['X-Audit']='1'
                 req('/api/v1/login',401,{'password':'incorrect'})
                 req('/api/v1/integrations',401)
-                for route in ('storage', 'purge', 'network', 'backup', 'settings', 'pair', 'integrations', 'rebind', 'pair/cancel'):
+                for route in ('storage', 'purge', 'network', 'host-history', 'backup', 'settings', 'pair', 'integrations', 'rebind', 'pair/cancel'):
                     req('/api/v1/' + route, 401, {})
                 req('/api/v1/login',200,{'password':'test'})
                 api.services.file = Path(tmp)/'settings.json'
@@ -484,6 +484,10 @@ class Contract(unittest.TestCase):
                 state=req('/api/v1/dashboard',200)
                 self.assertTrue({'nodes','trend','events','reports','settings','services','logs'}<=state.keys())
                 self.assertNotIn('hash',state['nodes'][0])
+                self.assertNotIn('host_epoch', state['nodes'][0])
+                trends = req('/api/v1/host-history',200,dict(node=1,hours=1))
+                self.assertEqual(trends['samples'], 1)
+                req('/api/v1/host-history',400,dict(node=9,hours=1))
                 req('/api/v1/purge',400,{'confirm':'wrong'})
                 history = dict(node=1, start=0, end=s.now())
                 preview = req('/api/v1/storage',200,history)

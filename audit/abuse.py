@@ -13,6 +13,12 @@ from . import control, inspection, store as s
 MAX_WINDOW = 1440  # minutes
 COOLDOWN = 1800  # after a decision, prevents repeated snapshots during an incident
 AUTO_TTL = 600
+# Controller-owned limits: every admission consumes budget, even if it never
+# reaches the Agent or its outcome is unknown. Not user policy fields.
+NODE_ACTION_WINDOW = 1800
+NODE_DAILY_WINDOW = 86400
+NODE_DAILY_LIMIT = 3
+SUPPRESSION_INTERVAL = 1800
 RULES = {
     'traffic': {'enabled': True, 'window_minutes': 60, 'threshold_gb': 50},
     'new_tcp': {'enabled': True, 'window_minutes': 30, 'threshold': 500, 'observations': 15},
@@ -238,6 +244,106 @@ def evaluate(policy, observations, sampled):
     return reasons
 
 
+def safety_budget(db, node, ts, *, exclude_id=None):
+    """Count distinct admissions, not successful stops or deliveries.
+
+    Cases survive missing commands (e.g. restores); commands survive history
+    purges. Use both, counting each ID once and aging from its latest known
+    transition. A first delivery can exclude its own reservation, never other
+    attempts. Unknown/nonterminal states never release an outstanding slot.
+    """
+    cutoff = ts - NODE_DAILY_WINDOW
+    terminal = "('succeeded','failed','expired','cancelled')"
+    recent = f'(created>? OR finished>? OR finished IS NULL OR status NOT IN {terminal})'
+    rows = db.execute(
+        'SELECT id,created,finished,status,CAST(NULL AS BIGINT) AS delivered,CAST(NULL AS BIGINT) AS expires FROM abuse_cases '
+        "WHERE node=? AND status<>'suppressed' AND " + recent +
+        ' UNION ALL SELECT id,created,finished,status,delivered,expires FROM commands '
+        "WHERE node=? AND action='auto_ban' AND (" + recent + ' OR delivered>? OR '
+        "(status='expired' AND delivered IS NOT NULL AND expires>?))",
+        (node, cutoff, cutoff, node, cutoff, cutoff, cutoff, ts - control.ACK_GRACE)).fetchall()
+    attempts, outstanding = {}, set()
+    for row in rows:
+        ident = row['id']
+        if ident == exclude_id:
+            continue
+        latest = max(v for v in (row['created'], row['finished'], row['delivered']) if v is not None)
+        attempts[ident] = max(attempts.get(ident, latest), latest)
+        if (row['status'] not in ('succeeded', 'failed', 'expired', 'cancelled') or
+                row['finished'] is None or
+                (row['status'] == 'expired' and row['delivered'] is not None and
+                 ts < row['expires'] + control.ACK_GRACE)):
+            outstanding.add(ident)
+    return dict(outstanding=len(outstanding),
+                recent=sum(t > ts - NODE_ACTION_WINDOW for t in attempts.values()),
+                daily=sum(t > cutoff for t in attempts.values()),
+                minimum_spacing_seconds=NODE_ACTION_WINDOW,
+                daily_window_seconds=NODE_DAILY_WINDOW, daily_limit=NODE_DAILY_LIMIT)
+
+
+def safety_causes(safety, qualified_instances):
+    causes = []
+    if qualified_instances > 1:
+        causes.append('shared_anomaly')
+    if safety['outstanding']:
+        causes.append('auto_action_unresolved')
+    if safety['recent']:
+        causes.append('node_action_spacing')
+    if safety['daily'] >= NODE_DAILY_LIMIT:
+        causes.append('node_daily_budget')
+    return causes
+
+
+def guard_queued(db, node, ts, qualified_instances):
+    """Cancel blocked reservations lacking a delivery marker before dispatch.
+
+    A queued task admitted before the current limits must not bypass them at
+    first delivery. A delivered ID is deliberately untouched, including its
+    acknowledgement path after expiry. Cancellation does not refund budget or
+    assert that an inconsistent legacy record never ran.
+    """
+    ident = node['id']
+    queued = db.execute("SELECT c.id,c.target,a.status AS case_status,a.context FROM commands c "
+                        'LEFT JOIN abuse_cases a ON a.id=c.id AND a.node=c.node AND a.uuid=c.uuid AND a.target=c.target '
+                        "WHERE c.node=? AND c.action='auto_ban' "
+                        "AND c.status='pending' AND c.delivered IS NULL", (ident,)).fetchall()
+    for task in queued:
+        safety = safety_budget(db, ident, ts, exclude_id=task['id'])
+        causes = safety_causes(safety, qualified_instances)
+        # A missing or inconsistent case is not authorization for first delivery.
+        if task['case_status'] != 'pending':
+            causes.append('auto_case_unresolved')
+        if not causes:
+            continue
+        error = causes[0]
+        safety.update(causes=causes, qualified_instances=qualified_instances, phase='first_delivery')
+        db.execute("UPDATE commands SET status='cancelled',error=?,finished=? WHERE id=? "
+                   "AND status='pending' AND delivered IS NULL", (error, ts, task['id']))
+        if task['context'] is not None:
+            context = dict(json.loads(task['context']), safety=safety)
+            db.execute('UPDATE abuse_cases SET context=?,dispatch_allowed=0 WHERE id=?', (dump(context), task['id']))
+        s.log(db, f"自动封禁下发已抑制 · {node['name']} · {task['target']} · {error}")
+    if queued:
+        reconcile(db, ts, ident)
+
+
+def record_suppression(db, node, row, ts, policy, context, safety):
+    """A local decision only: no command, inspection, AI work or notification."""
+    ident, uuid, target = node['id'], row['uuid'], control.target_of(row)
+    error = safety['causes'][0]
+    # Keep a bounded audit trail of persistent conditions without making a new
+    # case every heartbeat. A change of primary cause is separately auditable.
+    if db.execute("SELECT 1 FROM abuse_cases WHERE node=? AND uuid=? AND target=? AND status='suppressed' "
+                  'AND error=? AND created>? LIMIT 1',
+                  (ident, uuid, target, error, ts - SUPPRESSION_INTERVAL)).fetchone():
+        return
+    context = dict(context, safety=safety)
+    db.execute('INSERT INTO abuse_cases(id,node,target,uuid,created,finished,status,error,policy,context,ai_status,dispatch_allowed) '
+               'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+               (str(uuid4()), ident, target, uuid, ts, ts, 'suppressed', error, dump(policy), dump(context), 'disabled', 0))
+    s.log(db, f"自动封禁已抑制 · {node['name']} · {target} · {error}")
+
+
 def on_report(db, node, rows, sampled, ts, *, deliver):
     """Capture policy-scoped observations only for currently authorized instances."""
     policy, since = get_policy(db, node['id'])
@@ -263,6 +369,7 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
     control.expire(db, ts)
     reconcile(db, ts, ident)
     busy = bool(db.execute("SELECT 1 FROM commands WHERE node=? AND status='pending' LIMIT 1", (ident,)).fetchone())
+    qualified = []
     for row in candidates:
         uuid, target = row['uuid'], control.target_of(row)
         values = observation(row, previous, sampled, since)
@@ -271,10 +378,7 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
         db.execute('INSERT INTO abuse_observations(node,uuid,target,sampled,span,rx,tx,new_tcp,tcp,src,dst) '
                    'VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(node,uuid,target,sampled) DO NOTHING',
                    (ident, uuid, target, sampled, *values))
-        if busy or not deliver:
-            continue
-        if db.execute('SELECT 1 FROM abuse_cases WHERE node=? AND uuid=? AND created>? LIMIT 1',
-                      (ident, uuid, ts - COOLDOWN)).fetchone():
+        if not deliver:
             continue
         # Skip expensive scans when none of the current values could trigger.
         potential = values[1] is not None and policy['rules']['traffic']['enabled']
@@ -290,9 +394,36 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
         reasons = evaluate(policy, history, sampled)
         if not reasons:
             continue
-        task_id = str(uuid4())
         metrics = {k: row[k] for k in s.METRICS if row.get(k) is not None}
-        context = {'reasons': reasons, 'metrics': metrics}
+        qualified.append((row, {'reasons': reasons, 'metrics': metrics}))
+
+    if not deliver:
+        return True
+    # Also check existing reservations, even if nothing qualifies right now.
+    # This runs before control.dispatch and never alters a delivered command.
+    if busy:
+        guard_queued(db, node, ts, len(qualified))
+    if not qualified:
+        return True
+    # Decide only after seeing every candidate in this report. Multiple distinct
+    # instances meeting existing rules are a shared anomaly, not an invitation
+    # to pick the first container to stop. Include targets still in cooldown in
+    # this check, since a previous disposition does not rule out a shared cause.
+    safety = safety_budget(db, ident, ts)
+    causes = safety_causes(safety, len(qualified))
+    safety.update(causes=causes, qualified_instances=len(qualified), phase='admission')
+    for row, context in qualified:
+        uuid, target = row['uuid'], control.target_of(row)
+        # Suppressions are not admissions and must not extend action cooldown.
+        if db.execute("SELECT 1 FROM abuse_cases WHERE node=? AND uuid=? AND status<>'suppressed' AND created>? LIMIT 1",
+                      (ident, uuid, ts - COOLDOWN)).fetchone():
+            continue
+        if causes:
+            record_suppression(db, node, row, ts, policy, context, safety)
+            continue
+        if busy:
+            continue
+        task_id = str(uuid4())
         expires = ts + max(AUTO_TTL, node['interval'] + 60)
         db.execute('INSERT INTO commands(id,node,target,uuid,action,status,created,expires) VALUES(?,?,?,?,?,?,?,?)',
                    (task_id, ident, target, uuid, 'auto_ban', 'pending', ts, expires))
@@ -301,18 +432,26 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
                    (task_id, ident, target, uuid, ts, 'pending', dump(policy), dump(context),
                     'pending' if policy['auto_ai'] else 'disabled'))
         reset_observations(db, ident, uuid)
-        s.log(db, f"自动封禁请求 · {node['name']} · {target} · " + '、'.join(LABELS[r['rule']] for r in reasons))
-        busy = True  # Serialize at most one action per node and avoid snapshot storms.
+        s.log(db, f"自动封禁请求 · {node['name']} · {target} · " + '、'.join(LABELS[r['rule']] for r in context['reasons']))
+        busy = True  # Preserve the existing node-level serialization gate.
     return True
 
 
 def dispatch_info(db, task):
-    case = db.execute('SELECT dispatch_allowed,policy FROM abuse_cases WHERE id=?', (task['id'],)).fetchone()
-    if not case or not case['dispatch_allowed']:
+    case = db.execute('SELECT status,dispatch_allowed,policy FROM abuse_cases WHERE id=? AND node=? AND uuid=? AND target=?',
+                      (task['id'], task['node'], task['uuid'], task['target'])).fetchone()
+    if not case or case['status'] not in ('pending', 'sent') or not case['dispatch_allowed']:
         return None
     policy, _ = get_policy(db, task['node'])
     if not policy['enabled']:
         return None
+    if task['delivered'] is None:
+        # Defense in depth for a first delivery; the report path above supplies
+        # shared-anomaly cancellation and its audit record. Never gate a valid
+        # same-ID retry on its own admission or invalidate a delivered result.
+        if case['status'] != 'pending' or safety_causes(
+                safety_budget(db, task['node'], s.now(), exclude_id=task['id']), 0):
+            return None
     return {'inspect': bool(json.loads(case['policy'])['auto_ai'])}
 
 
@@ -431,7 +570,10 @@ def enrich(db, nodes):
         for case in db.execute('SELECT id,target,created,finished,status,error,snapshot,context,ai_status,ai_report,inspection_error '
                                'FROM abuse_cases WHERE node=? ORDER BY created DESC,id DESC LIMIT 10', (node['id'],)):
             summary = dict(case)
-            summary['reasons'] = json.loads(summary.pop('context'))['reasons']
+            context = json.loads(summary.pop('context'))
+            summary['reasons'] = context['reasons']
+            if 'safety' in context:
+                summary['safety'] = context['safety']
             node['abuse_cases'].append(summary)
         for row in node['instances']:
             row.setdefault('auto_ban_capable', False)

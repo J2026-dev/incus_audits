@@ -12,6 +12,7 @@
 | POST `/logout` | `{}` → 立即注销 |
 | GET `/dashboard` | 只读一致性快照，结构见下文 |
 | POST `/network` | `{"id":1,"target":"default/ct-01","hours":1}` 查询单实例，窗口 1/24/168/336 小时，返回 `rows,step,retention,peers,limited`。按时间倒序聚合，`step` 单位秒，`retention` 单位小时，`traffic` 为有效样本双向增量之和，`speed` 为同次双向合计峰值，`deltas` 表示完整流量样本数。`peers` 是各对端并发峰值或 null；`current`、`counts`、`limited_by_side`、`peer_stats` 按 `src/dst` 区分当前明细、当前不同地址数、历史是否截断、历史观察信息（地址 → `observations,first,last`）。`locations` 为已记录地址的本地查询结果（`code,country,region,city,asn,org` 或 `special:true`）；`instance_ips` 为当前上报的网卡地址；Geo `locations` 同时覆盖这些地址。`locations[ip].ip2region` 可为独立 `{code,country,region,city,isp}` 参考；CDN 匹配可含 `cdn,cdn_source,cdn_confidence`（`cloudflare/fastly/cloudfront`、`official_prefix`、`confirmed`；或 `akamai`、`asn`、`possible`）。`databases` 含 `city/asn` 的 `edition,checked`，`ip2region.ipv4/ipv6` 的 `ready,checked,updated`，以及 `cdn:{checked,providers}`（各提供商 `checked,prefixes`）。每桶可含 `subnet_scan,subnet_scan_samples`，为最强真实分组及有效采样数，而非窗口求和。使用数据的页面须标注 [IP Geolocation by DB-IP](https://db-ip.com/)（CC BY 4.0）。 |
+| POST `/host-history` | `{"node":1,"hours":24}`：整机有效样本平均及逐字段覆盖，见节点历史章节。 |
 | POST `/pair` | `{"name":"node-01"}` → `{"code":"..."}`，10 分钟，一次性；重发作废同名未用配对码 |
 | POST `/rebind` | `{"id":1,"confirm":"node-01"}` → 10 分钟内有效的单次 `code`。兑换时旧令牌失效、当前快照清空，保留 ID 与历史 |
 | POST `/pair/cancel` | `{"name":"node-01","expires":1700000600}` 取消对应的待用配对码 |
@@ -113,7 +114,7 @@ Agent 只执行只读、范围验证的取证；`POST /inspection/result` 要求
 }
 ```
 
-上报可附带 `host`（缺省 `{}`）：`mode` 为 `native` 或 `docker`，`record_peers` 为布尔值，数值字段有 `cpu`（整机 0–100）、`cores,uptime,load1,load5,load15,memory,memory_total,swap,swap_total,disk,disk_total,rx_rate,tx_rate,tcp`。仅保留最新整机快照，不叠加至实例流量。常驻 Agent 采集或上报失败后等待 30 秒再采集和上报一次，成功后按主控周期执行；不持久化积压数据。
+上报可附带 `host`（缺省 `{}`）：`mode` 为 `native` 或 `docker`，`record_peers` 为布尔值，数值字段有 `cpu`（整机 0–100）、`cores,uptime,load1,load5,load15,memory,memory_total,swap,swap_total,disk,disk_total,rx_rate,tx_rate,tcp`。保留最新整机快照，并在主控保存一份限时的数值型整机趋势记录，不叠加至实例流量。常驻 Agent 采集或上报失败后等待 30 秒再采集和上报一次，成功后按主控周期执行；不持久化积压数据。
 
 `project,name,status` 必填；未知数值可省略或为 null，禁止用 0 代替未知。`rx/tx` 为网卡累计，`*_bytes` 为本周期增量。`info` 只允许镜像、存储池、配额、CPU、内存和网卡展示字段。主控可补充 `cpu_pct`、`rx_pct`、`tx_pct` 作为套餐占用率。`processes` 为进程数，`tcp` 为 ESTABLISHED，`new_tcp` 是连续有效采样中新增可观察的 ESTABLISHED 套接字数（不是全部真实短连接）；`sample_span` 为本次增量跨度秒数（向上取整，1–600），`tcp_total` 不含监听，`syn` 为握手状态合计，`time_wait` 为等待关闭计时的数量。`listen` 为最多 128 个 TCP 监听端口，`listen_count` 是实际端口数。`src_count`、`dst_count` 为估计来源/去向的不同 IP 数量。仅在被控显式开启时提交 `src`、`dst`（各最多 16 个 IP 到并发数的映射），不提交原始连接表、载荷、密码或完整配置。
 
@@ -150,3 +151,17 @@ Agent 的实例快照可含 `subnet_scan:{window_seconds:120,port,destinations,s
 `host.storage` 可选：`incus_version`（可缺失）、`measured_at`、`host_measured_at`、`logs_measured_at`（最后可缺失；Unix 秒），`status`、`pools_status`、`containers_status`、`logs_status`（`ok/partial/unavailable`），`host_status`（`ok/unavailable`），`host_total,host_used`、`pools:[{name,driver,scope,status,total,used}]`、`container_count,containers_measured,containers_bytes,logs_measured,logs_bytes,logs_fs_total,logs_fs_used`（日志文件系统容量可能缺失）、`limitations` 固定枚举数组。字节值为非负整数或 null；`scope` 为 `local/shared/unknown`，根文件系统、各池、根盘、日志为独立口径。覆盖不完整时显示已测部分；没有可用值不得填零。最多每 5 分钟刷新 Incus 资源，宿主文件系统独立上报。主控验证并保留允许字段，不保存任意宿主机路径、池配置、日志内容或临时身份签名。历史版本不传 `storage` 时不影响既有报表。Docker 日志空间由宿主只读元数据任务最近一次聚合结果支持，不挂载日志文件。
 
 本机独立业务备份没有新增管理 HTTP API 或 Agent 下发任务，配置/凭据不属于 `/integrations`、数据库备份或 Agent token 文件。
+
+
+## 节点历史资源（下一版本开发）
+
+管理员认证 `POST /api/v1/host-history`（同源、`X-Audit: 1`）请求 `{"node":1,"hours":24}`；`hours` 只接受 1、6、24、72、168、336。返回 `node,hours,start,end,step,retention,interval,expected,samples,rows`，时间为 UTC Unix 秒，范围 `[start,end)`，依据 `raw_hours` 截断。每个 `rows[]` 元素含 `ts`（UTC 桶起点）、`samples`（有效上报条数）、`coverage`（逐字段有效值计数）及 `cpu,memory_pct,disk_pct,rx_rate,tx_rate,running,instances`。桶边界对齐 UTC，首尾桶可能部分覆盖。各值为对应字段有效样本的算术平均，不是时间加权平均、峰值或累计量；缺测为 `null`，有测量的 0 保留为 0。`expected` 仅为按当前节点 `interval` 估算的样本数，不能直接作为精确在线率；配置周期调整、启动或保留范围会改变预期覆盖。
+
+CPU 为整机百分比；内存和磁盘由单次有效用量/总量求百分比，零分母或超总量视为未知；磁盘仅宿主采样锚点文件系统，不代表所有 Incus 存储池。网络速率为所选默认路由接口 B/s（不是所有接口的合计，不叠加实例流量）。`running` / `instances` 为上报的本地容器运行/总数，不代表所有集群成员或虚拟机；旧版缺少整机数值时仍可显示已上报的容器数量。
+
+仅主控增加 `host_samples` 历史表；同一已接受采样只写一条聚合数值记录，拒绝重复/过期上报，查询不返回尚在未来的样本。新配对/重绑分隔历史代际，防止相同节点名/编号的不同宿主机数据混合；历史旧代仍受保留期和管理员清理约束，不显示在新代趋势。`POST /storage` 预览以及 `/purge` 确认计数新增 `host_samples`，沿用半开区间、节点范围、事务回滚和 `raw_hours` 自动保留；不修改当前快照。PostgreSQL 审计数据库备份包含整机历史，旧归档缺失历史时不补算，升级后首次新上报开始记录。普通 Agent 不保存历史，无新增权限。
+
+
+自动处置附加安全预算：`/dashboard.nodes[].abuse_cases[]` 可含 `status:"suppressed"`；无处置命令、无取证或 AI 动作。尚未交付即被安全门槛取消的旧预约为 `cancelled`。`safety` 可含 `causes`、`qualified_instances`、`outstanding`、`recent`、`daily`、固定预算参数和可选阶段；表示风险命中当时的安全抑制，并非容器当前状态或违规结论。保留原有 `reasons`。`shared_anomaly` 为同批多个不同实例命中，`auto_action_unresolved` 为未结自动请求，`node_action_spacing` 为 30 分钟最小间隔，`node_daily_budget` 为滚动 24 小时最多 3 个预约；包括未送达或结果失败的预约，历史删除/旧数据迁移后预算仅以仍存在的相关记录为准。保留既有已送达 ID 的回执关联。
+
+Telegram `/health [页码]` 是已授权私聊中的只读命令，分页输出节点心跳、容量时间与覆盖、各池独立容量记录、TG 队列；不发起额外采集、不暴露凭据、不执行容器操作。历史/缺测不表示实时状态或零用量。

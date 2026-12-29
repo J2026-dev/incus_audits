@@ -233,14 +233,26 @@ def telegram_command(db, message, allowed, tone='cat'):
         expired = s.settings(db).get('tg_expired_count', 0)
         return say('值班总览') + (f'\n节点在线：{sum(s.online(n,ts) for n in nodes)}/{len(nodes)}'
                 f'\n活动风险：{count} · 待确认已阅：{unacked}\n通知：{state}\n'
-                f'待发送：{pending} · 累计过期未送达：{expired}\n时间：{notify.timestamp(ts)}\n/nodes 查看节点 · /alerts 查看风险')
-    if cmd in ('/nodes', '/alerts'):
+                f'待发送：{pending} · 累计过期未送达：{expired}\n时间：{notify.timestamp(ts)}\n'
+                '/nodes 查看节点 · /alerts 查看风险 · /health 查看容量')
+    if cmd in ('/nodes', '/alerts', '/health'):
         try:
             if len(parts) > 2:
                 raise ValueError
             page = s.number(int(parts[1]), 1, 1000000) if len(parts) == 2 else 1
         except ValueError:
             return usage(cmd + ' [页码≥1]')
+        if cmd == '/health':
+            # Use the same sample watermark as the dashboard; never request a new
+            # observation or accidentally display a superseded host snapshot.
+            nodes = s.records(db, 'SELECT n.id,n.name,n.seen,n.sampled,n.interval,h.metrics '
+                              'FROM nodes n LEFT JOIN host_snapshot h ON h.node=n.id '
+                              'AND h.sampled=n.sampled ORDER BY n.id')
+            for node in nodes:
+                host = json.loads(node.pop('metrics') or '{}')
+                node.update(online=s.online(node, ts), storage=host.get('storage'))
+            queue = db.execute('SELECT count(*) AS pending,min(ts) AS oldest FROM outbox').fetchone()
+            return notify.health(nodes, queue['pending'], queue['oldest'], ts, page, tone)
         size = 15 if cmd == '/nodes' else 5
         offset = (page - 1) * size
         if cmd == '/nodes':

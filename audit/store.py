@@ -1,6 +1,6 @@
 """Metric storage, enrollment, rollups and incident lifecycle."""
 from .database import connect, initialize
-from . import control, inspection, abuse
+from . import control, inspection, abuse, host_history
 import hashlib
 import ipaddress
 import json
@@ -13,7 +13,7 @@ SCHEMA = '''
 CREATE TABLE IF NOT EXISTS pairing(hash TEXT PRIMARY KEY, name TEXT UNIQUE, expires INTEGER);
 CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY, name TEXT UNIQUE, hash TEXT UNIQUE,
  created INTEGER, seen INTEGER, sampled INTEGER, interval INTEGER DEFAULT 15, version TEXT, arch TEXT,
- snapshot TEXT DEFAULT '[]');
+ snapshot TEXT DEFAULT '[]', host_epoch TEXT);
 CREATE TABLE IF NOT EXISTS host_snapshot(node INTEGER PRIMARY KEY, sampled INTEGER, metrics TEXT);
 CREATE TABLE IF NOT EXISTS samples(ts INTEGER, node INTEGER, target TEXT, metrics TEXT);
 CREATE INDEX IF NOT EXISTS samples_time ON samples(ts);
@@ -87,10 +87,10 @@ def now():
 
 
 def init(path):
-    initialize(path, SCHEMA + abuse.SCHEMA)
+    initialize(path, SCHEMA + abuse.SCHEMA + host_history.SCHEMA)
     with connect(path, True) as db:
         # Upgrade existing installations and restored pre-policy snapshots in place.
-        for table, column, dtype in [('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
+        for table, column, dtype in [('nodes', 'host_epoch', 'TEXT'), ('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
                                      ('reports', 'node', 'BIGINT'), ('reports', 'evidence', 'TEXT')]:
             columns = db.execute(f'SELECT * FROM {table} LIMIT 0').description
             if column not in {c[0] for c in columns}:
@@ -170,9 +170,10 @@ def enroll(db, code):
         abuse.clear_node(db, existing[0])
         control.clear_node(db, existing[0])
         inspection.clear_node(db, existing[0])
-        db.execute("UPDATE nodes SET hash=?,created=?,seen=NULL,sampled=NULL,snapshot='[]',arch=NULL,version=NULL WHERE id=?",
+        db.execute("UPDATE nodes SET hash=?,created=?,seen=NULL,sampled=NULL,snapshot='[]',arch=NULL,version=NULL,host_epoch=NULL WHERE id=?",
                    (digest(token), now(), existing[0]))
         db.execute('DELETE FROM host_snapshot WHERE node=?', (existing[0],))
+        # A new history epoch avoids joining a replacement host to previous data.
         log(db, '重新绑定，旧令牌已失效 · ' + row[0])
     else:
         db.execute('INSERT INTO nodes(name,hash,created) VALUES(?,?,?)', (row[0], digest(token), now()))
@@ -506,6 +507,7 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
     db.execute('INSERT INTO host_snapshot(node,sampled,metrics) VALUES(?,?,?) '
                'ON CONFLICT(node) DO UPDATE SET sampled=excluded.sampled,metrics=excluded.metrics',
                (ident, sampled, json.dumps(host)))
+    host_history.record(db, node, sampled, host, rows)
     cfg = settings(db)
     transition(db, node, '', 'offline', '节点重新上线', None, ts, cfg)
     for r in rows:
@@ -603,6 +605,7 @@ def maintain(db):
     db.execute('DELETE FROM pairing WHERE expires<=?', (ts,))
     expire_outbox(db, ts)
     db.execute('DELETE FROM samples WHERE ts<?', (ts - cfg['raw_hours'] * 3600,))
+    db.execute('DELETE FROM host_samples WHERE ts<?', (ts - cfg['raw_hours'] * 3600,))
     db.execute('DELETE FROM hourly WHERE hour<?', (ts - cfg['trend_days'] * 86400,))
     cutoff = ts - cfg['event_days'] * 86400
     db.execute('DELETE FROM events WHERE ended<?', (cutoff,))

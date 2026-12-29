@@ -66,6 +66,291 @@ class AutomaticAbuse(unittest.TestCase):
         with s.connect(self.path, True) as db:
             return control.result(db,self.token,dict(id=task['id'], **kw))
 
+    def push_rows(self, rows, *, advance=15, token=None):
+        self.clock += advance
+        with s.connect(self.path, True) as db:
+            return s.report(db, token or self.token, dict(instances=rows, sampled=self.clock,
+                            version='test', arch='amd64'), response=True)
+
+    def budget(self, node=1):
+        with s.connect(self.path) as db:
+            return abuse.safety_budget(db, node, self.clock)
+
+    def short_tcp_policy(self, **overrides):
+        p = self.policy('tcp', **overrides)
+        p['rules']['tcp']['observations'] = 1
+        return p
+
+    def test_budget_shared_report_suppresses_all_and_is_order_independent(self):
+        self.save(self.short_tcp_policy(auto_ai=True))
+        a = dict(self.row, tcp=900)
+        b = dict(a, name='other', uuid=str(uuid4()))
+        self.assertNotIn('command', self.push_rows([a, b]))
+        self.assertNotIn('command', self.push_rows([b, a]))
+        self.assertNotIn('command', self.push_rows([a, b]))
+        cases = self.cases()
+        self.assertEqual(len(cases), 2)  # no per-heartbeat audit storm
+        self.assertEqual({c['uuid'] for c in cases}, {a['uuid'], b['uuid']})
+        for c in cases:
+            self.assertEqual((c['status'], c['error'], c['finished'], c['dispatch_allowed'], c['ai_status']),
+                             ('suppressed', 'shared_anomaly', c['created'], 0, 'disabled'))
+            self.assertIsNone(c['snapshot'])
+            self.assertIsNone(c['evidence'])
+            context = json.loads(c['context'])
+            self.assertEqual(context['safety']['qualified_instances'], 2)
+            self.assertEqual(context['reasons'][0]['rule'], 'tcp')
+        with s.connect(self.path) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM commands').fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM outbox WHERE kind LIKE 'abuse:%'").fetchone()[0], 0)
+            summary = next(n['abuse_cases'] for n in s.dashboard(db)['nodes'] if n['id'] == 1)
+            self.assertEqual(len(summary), 2)
+            self.assertTrue(all(c['safety']['causes'] == ['shared_anomaly'] for c in summary))
+        self.assertEqual(self.budget()['daily'], 0)
+        # A now quiet peer no longer qualifies. Suppression itself must not
+        # consume budget or suppress an otherwise eligible isolated decision.
+        cmd = self.push_rows([dict(b, tcp=0), a])['command']
+        self.assertEqual(cmd['uuid'], a['uuid'])
+        self.assertEqual(self.budget()['daily'], 1)
+
+    def test_budget_multiple_rules_on_one_instance_are_not_a_shared_burst(self):
+        p = self.short_tcp_policy()
+        p['rules']['src'].update(enabled=True, observations=1)
+        self.save(p)
+        a = dict(self.row, tcp=900, src_count=101)
+        b = dict(a, name='other', uuid=str(uuid4()), tcp=0, src_count=0)
+        self.assertNotIn('command', self.push_rows([b, a]))
+        cmd = self.push_rows([a, b])['command']
+        self.assertEqual(cmd['uuid'], a['uuid'])
+        self.assertEqual({r['rule'] for r in json.loads(self.cases()[0]['context'])['reasons']}, {'tcp', 'src'})
+        self.assertEqual(self.budget()['daily'], 1)
+
+    def test_budget_sent_expired_and_late_result_count_as_one_attempt(self):
+        self.save(self.short_tcp_policy())
+        a = dict(self.row, tcp=900)
+        b = dict(a, name='other', uuid=str(uuid4()), tcp=0)
+        self.push_rows([a, b])
+        cmd = self.push_rows([a, b])['command']
+        a, b = dict(a, tcp=0), dict(b, tcp=900)
+        self.assertEqual(self.push_rows([a, b])['command']['id'], cmd['id'])
+        self.assertEqual(self.push_rows([a, b])['command']['id'], cmd['id'])
+        self.assertEqual(self.budget()['outstanding'], 1)
+        self.assertEqual(self.budget()['daily'], 1)
+        suppressed = [c for c in self.cases() if c['status'] == 'suppressed']
+        self.assertEqual([c['error'] for c in suppressed], ['auto_action_unresolved'])
+        self.assertNotIn('command', self.push_rows([a, b], advance=cmd['expires']-self.clock))
+        self.assertEqual(self.budget()['outstanding'], 1)  # still in ACK grace
+        self.ack(cmd, ok=False, error='snapshot_failed')
+        finished = self.clock
+        self.assertEqual(self.budget()['outstanding'], 0)
+        self.assertEqual(self.budget()['daily'], 1)
+        self.assertNotIn('command', self.push_rows([a, b]))
+        self.assertNotIn('command', self.push_rows([a, b], advance=finished+abuse.NODE_ACTION_WINDOW-1-self.clock))
+        later = self.push_rows([a, b], advance=1)['command']
+        self.assertNotEqual(later['id'], cmd['id'])
+        self.assertEqual(later['uuid'], b['uuid'])
+        self.assertEqual(self.budget()['daily'], 2)
+
+    def test_budget_daily_cap_is_per_node_and_ages_out(self):
+        self.save(self.short_tcp_policy())
+        first = None
+        for _ in range(abuse.NODE_DAILY_LIMIT):
+            self.row['uuid'] = str(uuid4())
+            self.assertNotIn('command', self.push(tcp=900))
+            cmd = self.push(tcp=900)['command']
+            self.ack(cmd, ok=False, error='snapshot_failed')
+            if first is None:
+                first = self.clock
+            self.clock += abuse.NODE_ACTION_WINDOW
+        self.row['uuid'] = str(uuid4())
+        self.assertNotIn('command', self.push(tcp=900))
+        self.assertNotIn('command', self.push(tcp=900))
+        self.assertEqual(self.cases()[-1]['error'], 'node_daily_budget')
+        self.assertEqual(self.budget()['daily'], abuse.NODE_DAILY_LIMIT)
+        # Saving policy again does not zero budget; another node is independent.
+        self.save(self.short_tcp_policy())
+        self.assertNotIn('command', self.push(tcp=900))
+        self.assertNotIn('command', self.push(tcp=900))
+        self.save(self.short_tcp_policy(), node=2)
+        self.assertNotIn('command', self.push(token=self.other, tcp=900))
+        self.assertIn('command', self.push(token=self.other, tcp=900))
+        self.assertEqual(self.budget(2)['daily'], 1)
+        self.assertEqual(self.budget()['daily'], abuse.NODE_DAILY_LIMIT)
+        self.assertNotIn('command', self.push(tcp=900, advance=first+abuse.NODE_DAILY_WINDOW-1-self.clock))
+        self.assertIn('command', self.push(tcp=900, advance=1))
+
+    def test_budget_survives_history_purge_or_missing_command(self):
+        p = self.short_tcp_policy()
+        self.save(p)
+        self.push(tcp=900)
+        task = self.push(tcp=900)['command']
+        self.ack(task, ok=False, error='snapshot_failed')
+        # A backup can omit commands; the surviving case still counts.
+        with s.connect(self.path, True) as db:
+            db.execute('DELETE FROM commands WHERE id=?', (task['id'],))
+        self.row['uuid'] = str(uuid4())
+        self.assertNotIn('command', self.push(tcp=900))
+        self.assertNotIn('command', self.push(tcp=900))
+        self.assertEqual(self.budget()['daily'], 1)
+        self.clock += abuse.NODE_ACTION_WINDOW
+        self.push(tcp=900)
+        task = self.push(tcp=900)['command']
+        self.ack(task, ok=False, error='snapshot_failed')
+        scope = dict(node=1, start=self.clock-60, end=self.clock+1)
+        with s.connect(self.path, True) as db:
+            preview = storage.preview(db, scope)
+            storage.purge(db, dict(scope, counts=preview['counts'], confirm='清除历史'))
+        self.assertEqual(self.budget()['daily'], 2)  # second command, first case
+        self.row['uuid'] = str(uuid4())
+        self.assertNotIn('command', self.push(tcp=900))
+        self.assertNotIn('command', self.push(tcp=900))
+        self.assertEqual(self.cases()[-1]['error'], 'node_action_spacing')
+
+    def test_budget_unresolved_legacy_case_blocks_even_if_old(self):
+        p = self.short_tcp_policy()
+        self.save(p)
+        old = self.clock - 2*abuse.NODE_DAILY_WINDOW
+        with s.connect(self.path, True) as db:
+            db.execute('INSERT INTO abuse_cases(id,node,target,uuid,created,status,policy,context,ai_status) '
+                       'VALUES(?,?,?,?,?,?,?,?,?)', (str(uuid4()), 1, 'p/old', str(uuid4()), old, 'sent',
+                       abuse.dump(p), abuse.dump({'reasons': []}), 'disabled'))
+        self.assertEqual(self.budget()['outstanding'], 1)
+        # Reconciliation cannot assume the orphaned sent case never ran.
+        self.assertNotIn('command', self.push(tcp=900))
+        self.assertNotIn('command', self.push(tcp=900))
+        self.assertEqual(self.budget()['recent'], 1)
+        self.assertEqual(self.cases()[-1]['error'], 'node_action_spacing')
+
+    def legacy_task(self, row, *, delivered=None, expires=None):
+        """Seed an already-admitted automatic reservation, without executing anything."""
+        ident = str(uuid4())
+        expires = self.clock + abuse.AUTO_TTL if expires is None else expires
+        target = control.target_of(row)
+        with s.connect(self.path, True) as db:
+            policy, _ = abuse.get_policy(db, 1)
+            context = abuse.dump({'reasons': [], 'metrics': {}})
+            db.execute('INSERT INTO commands(id,node,target,uuid,action,status,created,expires,delivered) '
+                       'VALUES(?,?,?,?,?,?,?,?,?)', (ident, 1, target, row['uuid'], 'auto_ban', 'pending',
+                       self.clock, expires, delivered))
+            db.execute('INSERT INTO abuse_cases(id,node,target,uuid,created,status,policy,context,ai_status) '
+                       'VALUES(?,?,?,?,?,?,?,?,?)', (ident, 1, target, row['uuid'], self.clock,
+                       'sent' if delivered is not None else 'pending', abuse.dump(policy), context, 'disabled'))
+        return dict(id=ident, expires=expires)
+
+    def test_budget_shared_report_blocks_legacy_first_delivery(self):
+        self.save(self.short_tcp_policy())
+        a = dict(self.row, tcp=900)
+        b = dict(a, name='other', uuid=str(uuid4()))
+        self.push_rows([a, b])
+        task = self.legacy_task(a)
+        with s.connect(self.path) as db:
+            pending = db.execute('SELECT * FROM commands WHERE id=?', (task['id'],)).fetchone()
+            self.assertIsNotNone(abuse.dispatch_info(db, pending))  # own reservation is not a second action
+        self.assertNotIn('command', self.push_rows([b, a]))
+        with s.connect(self.path) as db:
+            cmd = db.execute('SELECT * FROM commands WHERE id=?', (task['id'],)).fetchone()
+            self.assertEqual((cmd['status'], cmd['error'], cmd['delivered']), ('cancelled', 'shared_anomaly', None))
+            self.assertEqual(db.execute('SELECT count(*) FROM commands').fetchone()[0], 1)
+        case = next(c for c in self.cases() if c['id'] == task['id'])
+        self.assertEqual((case['status'], case['error'], case['dispatch_allowed']), ('cancelled', 'shared_anomaly', 0))
+        self.assertEqual(json.loads(case['context'])['safety']['phase'], 'first_delivery')
+        self.assertEqual(self.budget()['daily'], 1)  # cancellation does not refund admission
+        self.assertNotIn('command', self.push_rows([dict(a, tcp=0), b]))
+
+    def test_budget_shared_report_preserves_delivered_id_and_result(self):
+        self.save(self.short_tcp_policy())
+        a = dict(self.row, tcp=900)
+        b = dict(a, name='other', uuid=str(uuid4()))
+        self.push_rows([a, b])
+        delivered = self.clock
+        task = self.legacy_task(a, delivered=delivered)
+        queued = self.legacy_task(b)
+        # No first delivery for B; A can still retry the same already-issued ID.
+        self.assertEqual(self.push_rows([b, a])['command']['id'], task['id'])
+        with s.connect(self.path) as db:
+            old = db.execute('SELECT * FROM commands WHERE id=?', (task['id'],)).fetchone()
+            blocked = db.execute('SELECT * FROM commands WHERE id=?', (queued['id'],)).fetchone()
+            self.assertEqual((old['status'], old['delivered']), ('pending', delivered))
+            self.assertEqual((blocked['status'], blocked['error'], blocked['delivered']),
+                             ('cancelled', 'shared_anomaly', None))
+        self.assertEqual(self.ack(task, ok=True, snapshot=abuse.expected_snapshot(task['id'])), {'ok': True})
+        self.assertEqual(next(c for c in self.cases() if c['id'] == task['id'])['status'], 'succeeded')
+
+    def test_budget_legacy_first_delivery_blocked_during_expired_ack_grace(self):
+        self.save(self.short_tcp_policy())
+        a = dict(self.row, tcp=0)
+        b = dict(a, name='other', uuid=str(uuid4()))
+        self.push_rows([a, b])
+        old = self.legacy_task(a, delivered=self.clock, expires=self.clock+15)
+        queued = self.legacy_task(b)
+        self.assertNotIn('command', self.push_rows([a, b]))  # no current rule hit
+        deadline = old['expires'] + control.ACK_GRACE
+        with s.connect(self.path) as db:
+            expired = db.execute('SELECT * FROM commands WHERE id=?', (old['id'],)).fetchone()
+            blocked = db.execute('SELECT * FROM commands WHERE id=?', (queued['id'],)).fetchone()
+            self.assertEqual(expired['status'], 'expired')
+            self.assertIsNotNone(expired['delivered'])
+            self.assertEqual((blocked['status'], blocked['error'], blocked['delivered']),
+                             ('cancelled', 'auto_action_unresolved', None))
+            self.assertEqual(abuse.safety_budget(db, 1, deadline-1)['outstanding'], 1)
+            boundary = abuse.safety_budget(db, 1, deadline)
+            self.assertEqual((boundary['outstanding'], boundary['recent'], boundary['daily']), (0, 2, 2))
+        self.clock = deadline-1
+        self.assertEqual(self.ack(old, ok=False, error='snapshot_failed'), {'ok': True})
+        self.assertEqual(self.budget()['outstanding'], 0)
+        self.assertEqual(self.budget()['daily'], 2)
+
+    def test_budget_legacy_first_delivery_rechecks_other_reservations(self):
+        self.save(self.short_tcp_policy())
+        a = dict(self.row, tcp=900)
+        b = dict(a, name='other', uuid=str(uuid4()), tcp=0)
+        self.push_rows([a, b])
+        cmd = self.push_rows([a, b])['command']
+        self.ack(cmd, ok=False, error='snapshot_failed')
+        queued = self.legacy_task(b)
+        with s.connect(self.path) as db:
+            pending = db.execute('SELECT * FROM commands WHERE id=?', (queued['id'],)).fetchone()
+            self.assertIsNone(abuse.dispatch_info(db, pending))  # first-delivery backstop
+        # An older reservation is not entitled to first delivery just because
+        # it has a case ID; a completed failure on this node still spends budget.
+        self.assertNotIn('command', self.push_rows([dict(a, tcp=0), b]))
+        case = next(c for c in self.cases() if c['id'] == queued['id'])
+        self.assertEqual((case['status'], case['error']), ('cancelled', 'node_action_spacing'))
+        self.assertEqual(self.budget()['daily'], 2)
+
+    def test_budget_suppression_history_can_be_purged_without_counting_as_action(self):
+        self.save(self.short_tcp_policy())
+        a = dict(self.row, tcp=900)
+        b = dict(a, name='other', uuid=str(uuid4()))
+        self.push_rows([a, b])
+        self.assertNotIn('command', self.push_rows([a, b]))
+        self.assertEqual(len(self.cases()), 2)
+        self.assertEqual(self.budget()['daily'], 0)
+        scope = dict(node=1, start=self.clock-30, end=self.clock+1)
+        with s.connect(self.path, True) as db:
+            preview = storage.preview(db, scope)
+            self.assertEqual(preview['counts']['abuse_cases'], 2)
+            storage.purge(db, dict(scope, counts=preview['counts'], confirm='清除历史'))
+        self.assertEqual(self.cases(), [])
+        self.assertEqual(self.budget()['daily'], 0)
+        self.push_rows([a, b])
+        self.assertNotIn('command', self.push_rows([a, b]))
+        self.clock += abuse.NODE_DAILY_WINDOW + 1
+        with s.connect(self.path, True) as db:
+            abuse.maintain(db, self.clock, 1)
+        self.assertEqual(self.cases(), [])
+        self.assertEqual(self.budget()['daily'], 0)
+
+    def test_budget_failure_rolls_back_instead_of_admitting_work(self):
+        self.save(self.short_tcp_policy())
+        self.assertNotIn('command', self.push(tcp=900))
+        with patch('audit.abuse.safety_budget', side_effect=RuntimeError('synthetic budget failure')):
+            with self.assertRaises(RuntimeError):
+                self.push(tcp=900)
+        self.assertEqual(self.cases(), [])
+        self.assertEqual(self.obs(), 1)
+        with s.connect(self.path) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM commands').fetchone()[0], 0)
+
     def test_defaults_and_validation(self):
         self.assertFalse(abuse.default_policy()['enabled'])
         for _ in range(20):
@@ -117,6 +402,8 @@ class AutomaticAbuse(unittest.TestCase):
                 cmd=self.push(**{field:limit+1})['command']
                 self.assertEqual(json.loads(self.cases()[-1]['context'])['reasons'][0]['hits'],3)
                 self.ack(cmd,ok=False,error='snapshot_failed')
+                # Each independent rule still has to respect node spacing.
+                self.clock += abuse.NODE_ACTION_WINDOW
 
     def test_default_ip_observations_thirty_is_not_enough(self):
         self.save(self.policy('src'))
