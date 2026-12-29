@@ -55,6 +55,7 @@ setup=$(curl -fsSL https://raw.githubusercontent.com/J2026-dev/incus_audits/main
 | `iaudit start` / `stop` / `restart` | 启动、停止、重启本项目，不删除数据卷 |
 | `iaudit probe` | 主控检查数据库、API 和 HTTPS；被控检查实例与套接字可见性 |
 | `iaudit update` | 从上述 root 管理的源码目录快进更新并重建，主控先做本地备份。离线安装可用新版源码执行 `sudo bash install.sh --upgrade controller`（或 `native` / `docker`） |
+| `iaudit passwd` | 仅在主控终端重置管理员密码（16–256 位，输入隐藏）。自动重建 API，旧会话立即失效。配置只保存加盐的 PBKDF2-SHA256 摘要，旧版明文配置在升级时迁移 |
 | `iaudit config` | 主控再次进入配置向导；空输入保留，`d` 禁用某项集成。重建 API 和前端时需重新登录 |
 | `iaudit backup` / `iaudit dav` | 主控手动生成本地备份 / 上传 WebDAV |
 | `iaudit restore /绝对路径/可信备份.dump` | 先校验目录、二次确认、停 API、备份现有库，再以单事务恢复，重启 API |

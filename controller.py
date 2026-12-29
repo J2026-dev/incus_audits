@@ -13,12 +13,14 @@ import threading
 
 from audit import store as s
 from audit.services import Services
-from audit import VERSION
+from audit import VERSION, auth
 
 
 class Controller(ThreadingHTTPServer):
     def __init__(self, path, password, port, env=None, demo=False, bind='127.0.0.1'):
-        self.password = s.digest(password)
+        self.password = (env or {}).get('ADMIN_PASSWORD_HASH') or auth.encode(password)
+        if not auth.valid(self.password):
+            raise ValueError('Invalid administrator password hash')
         self.path = path
         self.demo = demo
         self.lock = threading.Lock()
@@ -33,7 +35,7 @@ class Controller(ThreadingHTTPServer):
         with self.lock:
             if len(self.failures) == 20 and self.failures[0] > ts - 60:
                 raise s.Denied
-            if not isinstance(password, str) or not secrets.compare_digest(self.password, s.digest(password)):
+            if not auth.verify(self.password, password):
                 self.failures.append(ts)
                 raise s.Denied
             self.failures.clear()
@@ -176,7 +178,7 @@ def main():
         if config.get('CONFIG_FILE'):
             config.update(json.loads(Path(config['CONFIG_FILE']).read_text(encoding='utf8')))
         password = config.get('ADMIN_PASSWORD', '')
-        if len(password) < 16:
+        if not auth.valid(config.get('ADMIN_PASSWORD_HASH')) and len(password) < 16:
             parser.error('Set ADMIN_PASSWORD (16+ characters) before starting')
     with Controller(database, password, args.port, {} if args.demo else config, args.demo, args.bind) as app:
         if args.demo:

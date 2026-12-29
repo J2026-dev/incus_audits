@@ -31,6 +31,8 @@ class PostgreSQL(unittest.TestCase):
             self.assertIn('series',evidence(db,1,'default/demo','hour')[1])
             self.assertIn('demo',telegram_command(db,{'chat':{'type':'private','id':3},'from':{'id':3},'text':'/alerts'},3))
             s.acknowledge(db,1)
+            history = s.network(db, dict(id=1, target='default/demo', hours=1))
+            self.assertEqual(sum(b['traffic'] for b in history['rows']), 24)
             json.dumps(data)
         with tempfile.TemporaryDirectory() as tmp:
             archive=Path(tmp)/'db.dump'

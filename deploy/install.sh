@@ -4,6 +4,7 @@ umask 077
 [[ $EUID == 0 ]] || { echo '请使用 sudo 执行安装。' >&2; exit 1; }
 base=/opt/incus-audits
 conf=/etc/incus-audits
+export IA_CONF="$conf"
 src=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$src"
 upgrade=no
@@ -64,7 +65,11 @@ for port in (80,443):
         except OSError: raise SystemExit(f'TCP {port} 已占用，未修改当前 Web 服务。')
 PY
     fi
-    if [[ $upgrade == no ]]; then python3 -B deploy/wizard.py "$conf"; fi
+    if [[ $upgrade == no ]]; then
+        python3 -B -m deploy.wizard "$conf"
+    else
+        python3 -B -m deploy.wizard "$conf" migrate
+    fi
 fi
 if [[ $src == /opt/incus-audits-src && -d $src/.git && $(stat -c %u "$src") == 0 && $(stat -c %u "$src/.git") == 0 ]] && ! find "$src" -maxdepth 0 -perm /022 | grep -q .; then
     printf '%s\n' "$src" > "$conf/source"
@@ -102,7 +107,14 @@ if [[ $mode != controller ]]; then
         privacy=()
         read -rp '记录已建立 TCP 对端 IP？每方向最多 16 个，进入明细和备份，默认只统计数量。[y/N] ' peers
         if [[ $peers == y || $peers == Y ]]; then privacy+=(--record-peers); fi
-        python3 -B agent.py --config "$conf/sampler/agent.json" --pair "$url" "${privacy[@]}"
+        if [[ $mode == docker ]]; then
+            # Enroll through the same DNS and TLS environment as the service.
+            dc=(docker compose -f compose.agent.yaml)
+            if [[ -f $conf/agent-dns.yaml ]]; then dc+=(-f "$conf/agent-dns.yaml"); fi
+            "${dc[@]}" run --rm --no-deps -v "$conf/sampler:/pair:rw" agent --config /pair/agent.json --pair "$url" "${privacy[@]}"
+        else
+            python3 -B agent.py --config "$conf/sampler/agent.json" --pair "$url" "${privacy[@]}"
+        fi
     else
         echo '保留已配对的主控地址及令牌。'
     fi

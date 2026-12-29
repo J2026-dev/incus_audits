@@ -333,7 +333,21 @@ function historyTable(result) {
     <td>${b.samples}</td></tr>`).join("");
   return `<div class="scroll history"><table><thead><tr><th>时间</th><th>区间流量 / 峰速</th><th>资源峰值</th><th>TCP 低 / 峰</th><th>IP 低 / 峰</th><th>样本</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
-function profile(n, r) {
+function historySection() {
+  return `<div class="row"><b>网络历史与峰值</b><div class="spacer"></div>
+      <select id="history-range" aria-label="网络历史范围"><option value="1">最近 60 分钟</option><option value="24">最近 24 小时</option><option value="168">最近 7 天</option><option value="336">最近 14 天</option></select></div>
+      <div id="network"></div>`;
+}
+function eventHistory(id) {
+  const event = state.events.find((item) => item.id === id);
+  const n = state.nodes.find((item) => item.id === event.node);
+  if (!n) return toast("节点已撤销");
+  const [project, name] = event.target.split("/");
+  show(head(esc(event.target)) + `<small>事件 #${id} · ${date(event.first)} · ${esc(event.detail)}</small>${historySection()}`);
+  $("#history-range").value = "24";
+  profile(n, {project, name}, true);
+}
+function profile(n, r, archived = false) {
   const panel = $("#network");
   const range = $("#history-range");
   const speed = r.rx_rate == null || r.tx_rate == null ? null : r.rx_rate + r.tx_rate;
@@ -341,7 +355,7 @@ function profile(n, r) {
     "累计接收":bytes(r.rx), "累计发送":bytes(r.tx), "CPU":unit(r.cpu,"%"), 内存:bytes(r.memory), 磁盘:bytes(r.disk), 进程:unit(r.processes),
     "TCP 非监听":unit(r.tcp_total), "UDP 套接字":unit(r.udp), ESTABLISHED:unit(r.tcp),
     "TIME_WAIT / SYN":`${unit(r.time_wait)} / ${unit(r.syn)}`, "来源 IP":unit(r.src_count), "去向 IP":unit(r.dst_count)};
-  $("#net-metrics").innerHTML = Object.entries(metrics).map(([k,v]) => `<div><small>${k}</small><b>${v}</b></div>`).join("");
+  if (!archived) $("#net-metrics").innerHTML = Object.entries(metrics).map(([k,v]) => `<div><small>${k}</small><b>${v}</b></div>`).join("");
   let sequence = 0;
   async function load() {
     const request = ++sequence;
@@ -355,6 +369,10 @@ function profile(n, r) {
         <div class="row"><select aria-label="连接方向" id="peer-side"><option value="src">来源 IP</option><option value="dst">去向 IP</option></select><input id="peer-filter" aria-label="筛选对端" placeholder="筛选 IPv4 / IPv6"></div>
         <div id="peer-list"></div><small>按本地 TCP 监听端口推断方向，可能受 NAT、端口复用影响。历史显示各地址同时在线峰值，不累计重复采样。</small>
         <div><b>TCP 监听端口 · ${unit(r.listen_count)}</b><p>${r.listen?.map((p)=>tag(p)).join(" ") || (r.listen ? "无" : "未采集")}${r.listen_count > 128 ? "（仅前 128 个）" : ""}</p></div>`;
+      if (archived) {
+        $("#peer-range").value = "period";
+        $("#peer-range").disabled = true;
+      }
       function peers() {
         const k = $("#peer-side").value, current = $("#peer-range").value === "now";
         const list = current ? r[k] : data.peers?.[k];
@@ -400,14 +418,11 @@ function detail(i) {
     网卡: a.network,
     "下行 / 上行": bytes(r.rx_rate) + "/s · " + bytes(r.tx_rate) + "/s",
     带宽配额占用: unit(r.rx_pct, "%") + " / " + unit(r.tx_pct, "%"),
-
   };
   show(
     head(esc(r.name)) +
       `<small>${esc(r.project)} · ${esc(n.name)} · ${esc(r.status)} · 上报于 ${date(n.seen)}${n.online ? "" : " · 离线快照"}</small>
-      <div id="net-metrics"></div><div class="row"><b>网络历史与峰值</b><div class="spacer"></div>
-      <select id="history-range" aria-label="网络历史范围"><option value="1">最近 60 分钟</option><option value="24">最近 24 小时</option><option value="168">最近 7 天</option><option value="336">最近 14 天</option></select></div>
-      <div id="network"></div><details><summary>实例配置与套餐</summary><div class="details">${Object.entries(values)
+      <div id="net-metrics"></div>${historySection()}<details><summary>实例配置与套餐</summary><div class="details">${Object.entries(values)
         .map(([k, v]) => `<span>${k}</span><b>${esc(v || "—")}</b>`)
         .join(
           "",
@@ -435,7 +450,7 @@ function events() {
   );
   return (
     title("显示最近 500 条，未恢复事件优先。确认事件不会关闭监控。") +
-    `<section class="card"><div class="toolbar"><select id="severity" aria-label="风险等级">${options({ "": "全部等级", 中风险: "中风险", 高风险: "高风险" }, severity)}</select><select id="phase" aria-label="处理状态">${options({ "": "全部状态", active: "待处理", acked: "已确认", closed: "已恢复" }, phase)}</select><div class="spacer"></div><small>${rows.length} 条事件</small></div>${rows.map((e) => `<div class="row line">${tag(e.severity, e.severity === "高风险" ? "red" : "warn")}<div><b>${esc(e.detail)}</b><p>#${e.id} · ${esc(e.host)} · ${esc(e.target || "宿主机")}</p><small>${date(e.first)} · 累计 ${e.hits} 次${e.ended ? " · 恢复于 " + date(e.ended) : ""}</small></div><div class="spacer"></div>${e.ended ? tag("已恢复", "gray") : e.ack ? tag("已确认") : btn("确认事件", "ack", e.id)}</div>`).join("") || empty("没有符合条件的风险事件")}</section>`
+    `<section class="card"><div class="toolbar"><select id="severity" aria-label="风险等级">${options({ "": "全部等级", 中风险: "中风险", 高风险: "高风险" }, severity)}</select><select id="phase" aria-label="处理状态">${options({ "": "全部状态", active: "待处理", acked: "已确认", closed: "已恢复" }, phase)}</select><div class="spacer"></div><small>${rows.length} 条事件</small></div>${rows.map((e) => `<div class="row line">${tag(e.severity, e.severity === "高风险" ? "red" : "warn")}<div><b>${esc(e.detail)}</b><p>#${e.id} · ${esc(e.host)} · ${esc(e.target || "宿主机")}</p><small>${date(e.first)} · 累计 ${e.hits} 次${e.ended ? " · 恢复于 " + date(e.ended) : ""}</small></div><div class="spacer"></div>${e.target ? btn("网络历史", "history", e.id) : ""}${e.ended ? tag("已恢复", "gray") : e.ack ? tag("已确认") : btn("确认事件", "ack", e.id)}</div>`).join("") || empty("没有符合条件的风险事件")}</section>`
   );
 }
 function targets() {
@@ -560,6 +575,9 @@ document.addEventListener("click", async (e) => {
         selected = +id;
         query = filter = "";
         go("nodes");
+        return;
+      case "history":
+        eventHistory(+id);
         return;
       case "detail":
         detail(+id);

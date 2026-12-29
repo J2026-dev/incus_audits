@@ -138,6 +138,9 @@ class Store(unittest.TestCase):
             self.assertEqual({e['kind'] for e in s.dashboard(db)['events'] if e['ended']}, {'memory_pct','processes'})
             with self.assertRaises(ValueError):
                 s.network(db, dict(id=1, target='p/private-ct', hours=123))
+        with s.connect(self.path, True) as db:
+            s.report(db,self.token,dict(instances=[],sampled=s.now(),version='test',arch='test'))
+            self.assertTrue(s.network(db, dict(id=1, target='p/private-ct', hours=24))['rows'])
 
     def test_offline_and_recovery(self):
         self.push()
@@ -217,6 +220,9 @@ class Contract(unittest.TestCase):
                 req('/api/v1/dashboard',401)
                 req('/api/v1/login',401,{'password':'test'})
                 headers['X-Audit']='1'
+                req('/api/v1/login',401,{'password':'incorrect'})
+                for route in ('network', 'backup', 'settings', 'pair'):
+                    req('/api/v1/' + route, 401, {})
                 req('/api/v1/login',200,{'password':'test'})
                 code=req('/api/v1/pair',200,{'name':'one'})['code']
                 origin='http://127.0.0.1:'+str(api.server_port)

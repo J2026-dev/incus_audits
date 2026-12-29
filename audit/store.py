@@ -293,7 +293,10 @@ def network(db, data):
     hours = number(data['hours'])
     require(hours in (1, 24, 168, 336))
     node = db.execute('SELECT snapshot FROM nodes WHERE id=?', (ident,)).fetchone()
-    require(node and any(r['project'] + '/' + r['name'] == target for r in json.loads(node[0])), '实例不存在')
+    require(node, '节点已撤销')
+    if not any(r['project'] + '/' + r['name'] == target for r in json.loads(node[0])):
+        require(db.execute('SELECT 1 FROM events WHERE node=? AND target=? LIMIT 1',
+                           (ident, target)).fetchone(), '实例不存在')
     retention = settings(db)['raw_hours']
     step = {1: 60, 24: 900, 168: 3600, 336: 7200}[hours]
     start = now() - min(hours, retention) * 3600

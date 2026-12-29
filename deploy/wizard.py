@@ -1,5 +1,6 @@
 """First-run controller settings. Local files only, no request or shell interpolation."""
 from getpass import getpass
+from audit import auth
 import json
 import os
 from pathlib import Path
@@ -47,6 +48,37 @@ def save(path, content, owner=0):
     os.replace(tmp.name, path)
 
 
+def set_password(settings, keep=False):
+    old = settings.get('ADMIN_PASSWORD_HASH')
+    if keep and not old and settings.get('ADMIN_PASSWORD'):
+        old = auth.encode(settings['ADMIN_PASSWORD'])
+    while True:
+        password = getpass('管理员密码（16–256 位）' + (' [回车保留]' if keep and old else '') + ': ')
+        if not password and keep and auth.valid(old):
+            settings['ADMIN_PASSWORD_HASH'] = old
+            break
+        if 16 <= len(password) <= 256 and password == getpass('再次输入管理员密码: '):
+            settings['ADMIN_PASSWORD_HASH'] = auth.encode(password)
+            break
+        print('两次输入不一致或长度不符，请重新设置')
+    settings.pop('ADMIN_PASSWORD', None)
+
+
+def update_password(folder, migrate=False):
+    path = folder / 'config.json'
+    settings = json.loads(path.read_text(encoding='utf8'))
+    if migrate:
+        if 'ADMIN_PASSWORD' not in settings:
+            return
+        password = settings.pop('ADMIN_PASSWORD')
+        if len(password) < 16:
+            raise SystemExit('请先设置至少 16 位的管理员密码。')
+        settings['ADMIN_PASSWORD_HASH'] = auth.encode(password)
+    else:
+        set_password(settings)
+    save(path, json.dumps(settings), 10001)
+
+
 def configure(folder):
     env = folder / 'compose.env'
     file = folder / 'config.json'
@@ -56,13 +88,7 @@ def configure(folder):
     values['AUDIT_DOMAIN'] = ask('审计域名（例如 audit.example.com）', domain, current=values.get('AUDIT_DOMAIN'))
     values.setdefault('PG_ROOT_PASSWORD',secrets.token_hex(32))
     values.setdefault('PG_APP_PASSWORD',secrets.token_hex(32))
-    while True:
-        old = settings.get('ADMIN_PASSWORD')
-        password = ask('管理员密码（至少 16 位）', hidden=True, current=old)
-        if len(password) >= 16 and (password == old or password == getpass('再次输入管理员密码: ')):
-            settings['ADMIN_PASSWORD'] = password
-            break
-        print('两次输入不一致或长度不足，请重新设置')
+    set_password(settings, keep=True)
     groups = [
         ('WebDAV', [('DAV_URL', '已存在的 WebDAV 目录', https), ('DAV_USER','用户名',str), ('DAV_PASSWORD','密码',str)]),
         ('AI', [('AI_BASE_URL','模型 Base URL（含 /v1）',https), ('AI_MODEL','模型名称',str), ('AI_API_KEY','API Key',str)]),
@@ -86,4 +112,10 @@ def user_id(value):
 
 
 if __name__ == '__main__':
-    configure(Path(sys.argv[1]))
+    folder = Path(sys.argv[1])
+    if len(sys.argv) == 2:
+        configure(folder)
+    elif sys.argv[2] in ('passwd', 'migrate'):
+        update_password(folder, sys.argv[2] == 'migrate')
+    else:
+        raise SystemExit('Unknown operation')

@@ -103,7 +103,8 @@ def tcp_profile(pid, root=Path('/proc'), record_peers=False):
                 # /proc encodes each 32-bit word in host byte order.
                 packed = b''.join(int(raw[i:i+8], 16).to_bytes(4, sys.byteorder) for i in range(0, len(raw), 8))
                 address = ipaddress.ip_address(packed)
-                counts[key][str(getattr(address, 'ipv4_mapped', None) or address)] = n
+                ip = str(getattr(address, 'ipv4_mapped', None) or address)
+                counts[key][ip] = counts[key].get(ip, 0) + n
     return counts
 
 

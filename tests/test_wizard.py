@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from deploy import wizard
+from audit import auth
 
 
 class Wizard(unittest.TestCase):
@@ -16,6 +17,21 @@ class Wizard(unittest.TestCase):
                 wizard.domain(name)
         with self.assertRaises(ValueError):
             wizard.https('http://example.org')
+
+    def test_migration(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            path = folder / 'config.json'
+            path.write_text(json.dumps({'ADMIN_PASSWORD': 'test-password-123456', 'AI_MODEL': 'example'}))
+            with patch.object(wizard, 'save', side_effect=lambda file, body, owner: file.write_text(body)):
+                wizard.update_password(folder, migrate=True)
+                first = path.read_text()
+                wizard.update_password(folder, migrate=True)
+            self.assertEqual(path.read_text(), first)
+            cfg = json.loads(first)
+            self.assertEqual(cfg['AI_MODEL'], 'example')
+            self.assertNotIn('ADMIN_PASSWORD', cfg)
+            self.assertTrue(auth.verify(cfg['ADMIN_PASSWORD_HASH'], 'test-password-123456'))
 
     def test_install_and_reconfigure(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -32,4 +48,14 @@ class Wizard(unittest.TestCase):
                 with patch('builtins.input',side_effect=['','d','','']),patch.object(wizard,'getpass',return_value=''):
                     wizard.configure(directory)
                 self.assertEqual(env,(directory/'compose.env').read_text())
-                self.assertNotIn('DAV_PASSWORD',json.loads((directory/'config.json').read_text()))
+                cfg = json.loads((directory/'config.json').read_text())
+                self.assertNotIn('DAV_PASSWORD', cfg)
+                self.assertNotIn('ADMIN_PASSWORD', cfg)
+                self.assertTrue(auth.verify(cfg['ADMIN_PASSWORD_HASH'], sample))
+                new = sample + '2'
+                with patch.object(wizard, 'getpass', side_effect=[new, new]):
+                    wizard.update_password(directory)
+                cfg = json.loads((directory/'config.json').read_text())
+                self.assertTrue(auth.verify(cfg['ADMIN_PASSWORD_HASH'], new))
+                self.assertFalse(auth.verify(cfg['ADMIN_PASSWORD_HASH'], sample))
+                self.assertNotIn(new, str(cfg))

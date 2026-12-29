@@ -4,6 +4,7 @@ umask 077
 [[ $EUID == 0 ]] || { echo '请使用 sudo iaudit'; exit 1; }
 cd /opt/incus-audits
 conf=/etc/incus-audits
+export IA_CONF="$conf"
 unit=incus-audits-agent.service
 cmd=${1:-menu}
 if [[ $cmd == probe-install ]]; then
@@ -13,18 +14,20 @@ else
 fi
 case $mode in
     controller) dc=(docker compose --env-file "$conf/compose.env" -f compose.yaml) ;;
-    docker) dc=(docker compose -f compose.agent.yaml) ;;
+    docker)
+        dc=(docker compose -f compose.agent.yaml)
+        if [[ -f $conf/agent-dns.yaml ]]; then dc+=(-f "$conf/agent-dns.yaml"); fi;;
     native) ;;
     *) echo '无效安装模式'; exit 1 ;;
 esac
 if [[ $cmd == menu ]]; then
     echo "Incus Audits · $mode"
     echo '1 状态   2 启动   3 停止   4 重启   5 日志   6 更新   7 诊断'
-    if [[ $mode == controller ]]; then echo '8 修改配置   9 本地备份   10 WebDAV 备份'; fi
+    if [[ $mode == controller ]]; then echo '8 修改配置   9 本地备份   10 WebDAV 备份   11 修改管理员密码'; fi
     read -rp '请选择 [1]: ' choice
     case $choice in
         1|'') cmd=status;; 2) cmd=start;; 3) cmd=stop;; 4) cmd=restart;; 5) cmd=logs;;
-        6) cmd=update;; 7) cmd=probe;; 8) cmd=config;; 9) cmd=backup;; 10) cmd=dav;; *) exit 1;;
+        6) cmd=update;; 7) cmd=probe;; 8) cmd=config;; 9) cmd=backup;; 10) cmd=dav;; 11) cmd=passwd;; *) exit 1;;
     esac
 fi
 case $cmd in
@@ -86,11 +89,15 @@ if not agent['running']:
     print('没有运行中的容器，连接可见性尚未验证；开通后请再次执行 iaudit probe。')
 PY
         fi;;
-    config|backup|dav|restore)
+    config|passwd|backup|dav|restore)
         [[ $mode == controller ]] || { echo '该命令仅限主控'; exit 1; }
         case $cmd in
+            passwd)
+                python3 -B -m deploy.wizard "$conf" passwd
+                "${dc[@]}" up -d --force-recreate --wait --no-deps api
+                echo '管理员密码已更新，所有旧登录会话已失效。';;
             config)
-                python3 -B deploy/wizard.py "$conf"
+                python3 -B -m deploy.wizard "$conf"
                 "${dc[@]}" up -d --force-recreate --wait --no-deps api frontend;;
             backup)
                 dest=/var/backups/incus-audits
@@ -112,5 +119,5 @@ PY
                 "$0" backup
                 "${dc[@]}" exec -T postgres pg_restore -U postgres --role=auditor --no-owner --no-acl --clean --if-exists --single-transaction --exit-on-error -d incusaudits < "$file";;
         esac;;
-    *) echo 'iaudit status | start | stop | restart | logs | update | probe | config | backup | dav | restore /绝对路径.dump'; exit 1;;
+    *) echo 'iaudit status | start | stop | restart | logs | update | probe | config | passwd | backup | dav | restore /绝对路径.dump'; exit 1;;
 esac
