@@ -32,7 +32,14 @@ setup=$(curl -fsSL https://raw.githubusercontent.com/J2026-dev/incus_audits/main
 
 首次安装向导默认选择 `direct`，发布主机 `80/443`，由 Caddy ACME 自动签发、续期；也可选择 `cloudflare`，仅发布一个主机高位 HTTPS 回源端口（默认 `8443`）到 Caddy 容器 `443`，即 `8443:443`，不绑定主机 `80/443`。该端口是审计主控的 HTTPS 回源入口，与被控 Incus 管理端口无关。向导检查所选主机端口能否绑定；新旧配置共用的旧端口，仅在确认属于当前正在运行的本 Compose 项目 `frontend` 的实际监听时才豁免，否则仍检查端口冲突。冲突时停止保存配置；不会接管其他服务或修改已有站点。防火墙/安全组放行及 Cloudflare 配置由用户完成，安装器只给出提示，不自动核验或修改这些配置。
 
-向导要求输入**已上传到主控宿主机**的 PEM 证书和未加密私钥的绝对路径，支持 Cloudflare Origin CA 或其他受信任 CA 证书。安装器校验文件格式、证书/私钥匹配、SAN 域名覆盖及有效期，不验证签发 CA 是否受 Cloudflare 信任；`summary` 明确提示证书签发信任及 Full (strict) 回源结果需在 Cloudflare 确认。文件导入 `/etc/incus-audits/tls/bundle-*/`（目录 `0700`、证书与私钥 `0600`），供 Caddy 只读使用。无需 Cloudflare API token，不代建证书或操作 Cloudflare。Origin CA 用于 Cloudflare 到源站的 TLS，不能作为浏览器或 Agent 直连源站的公信证书。此模式由管理员手动更新证书，通过 `sudo iaudit config` 重新导入并重建服务，不使用 ACME 自动续期。
+向导提供两种证书来源，支持 Cloudflare Origin CA 或其他受信任 CA 证书：
+
+1. **直接粘贴（首次安装默认）**：按提示先粘贴完整 PEM 证书（可含证书链），再粘贴未加密私钥；各自包含 `BEGIN` / `END` 行。每段粘贴后按回车，另起一行输入英文句点 `.` 并回车结束该段。两段输入均不回显，不需要先手工创建或上传文件。
+2. **从文件导入**：输入主控宿主机上的证书和未加密私钥的绝对路径。
+
+重新执行 `sudo iaudit config` 时默认**保留已有证书**，也可重新粘贴或导入；保留时仍检查域名和有效期。粘贴需要 Linux 交互终端，没有安全终端时拒绝读取而不回退为明文输入。`Ctrl+C`、EOF 或超限会取消配置；不要在粘贴传输尚未结束时取消或挂起程序，终端稍后发送的内容无法由程序撤回。不要通过 shell 命令、环境变量、聊天或有录制功能的终端传递私钥。
+
+安装器校验证书格式、证书/私钥匹配、SAN 域名覆盖及有效期，每段最多 128 KiB；不验证签发 CA 是否受 Cloudflare 信任。粘贴内容仅在私有临时目录校验，正常返回或可处理异常后清理；校验失败不替换当前配置，不能保证强制终止后的自动清理。完成向导后自动保存到 `/etc/incus-audits/tls/bundle-*/origin.crt` 和 `origin.key`（目录 `0700`、文件 `0600`），并显示保存目录，供 Caddy 只读使用；PEM 内容不会写入环境配置或普通安装输出。无需 Cloudflare API token，不代建证书或操作 Cloudflare。Origin CA 用于 Cloudflare 到源站的 TLS，不能作为浏览器或 Agent 直连源站的公信证书。`summary` 提醒在 Cloudflare 确认证书签发信任及 Full (strict) 回源结果。此模式由管理员通过 `sudo iaudit config` 手动更新证书并重建服务，不使用 ACME 自动续期。
 
 向导分别保存主机回源端口和对外端口，并提供两种公网入口：
 

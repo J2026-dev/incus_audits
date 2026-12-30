@@ -1,18 +1,21 @@
 """Controller ingress settings shared by the installer and maintenance commands."""
 from pathlib import Path
 import json
+import os
 import re
 import socket
 import ssl
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 
 
 CF_HTTPS_PORTS = {443, 2053, 2083, 2087, 2096, 8443}
+PEM_LIMIT = 131072
 PARAMETER_ERROR = '请求参数不正确'
 
 
@@ -112,7 +115,7 @@ def certificate_files(cert_path, key_path, hostname):
             raise ValueError('请输入本机证书和私钥的绝对路径')
         for path in (cert_path, key_path):
             meta = path.stat()
-            if not stat.S_ISREG(meta.st_mode) or not 0 < meta.st_size <= 131072:
+            if not stat.S_ISREG(meta.st_mode) or not 0 < meta.st_size <= PEM_LIMIT:
                 raise ValueError('证书及私钥须为不超过 128 KiB 的 PEM 文件')
         cert, key = cert_path.read_text(encoding='ascii'), key_path.read_text(encoding='ascii')
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -136,6 +139,32 @@ def certificate_files(cert_path, key_path, hostname):
     except (OSError, UnicodeError, ssl.SSLError, KeyError):
         # OpenSSL diagnostics can contain paths; never print certificate material.
         raise ValueError('证书或私钥无法读取、格式无效或不匹配，请检查 PEM 文件') from None
+
+
+def certificate_text(cert, key, hostname):
+    """Validate pasted PEM in an ephemeral private directory, not the active TLS bundle."""
+    normalized = []
+    for value in (cert, key):
+        if not isinstance(value, str) or not 0 < len(value) <= PEM_LIMIT:
+            raise ValueError('证书及私钥内容不能为空，且各自不得超过 128 KiB')
+        if not value.isascii() or any(ord(c) < 32 and c not in '\t\r\n' for c in value) or '\x7f' in value:
+            raise ValueError('请粘贴完整的 ASCII PEM 内容，不能包含其他控制字符')
+        value = value.replace('\r\n', '\n').replace('\r', '\n').strip() + '\n'
+        if not value.strip() or len(value) > PEM_LIMIT:
+            raise ValueError('证书及私钥内容不能为空，且各自不得超过 128 KiB')
+        normalized.append(value)
+    try:
+        with tempfile.TemporaryDirectory(prefix='incus-audits-tls-') as tmp:
+            directory = Path(tmp)
+            directory.chmod(0o700)
+            paths = [directory / name for name in ('origin.crt', 'origin.key')]
+            for path, value in zip(paths, normalized):
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, 'w', encoding='ascii', newline='\n') as stream:
+                    stream.write(value)
+            return certificate_files(str(paths[0]), str(paths[1]), hostname)
+    except OSError:
+        raise ValueError('无法安全校验证书内容，请检查本机临时目录权限和空间') from None
 
 
 def certificate_bundle(values):

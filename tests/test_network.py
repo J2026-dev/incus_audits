@@ -144,7 +144,7 @@ class OriginTLS(unittest.TestCase):
                 path.write_text(body, encoding='utf8')
             with (patch.object(wizard, 'save', side_effect=save), patch.object(network, 'check_ports'),
                   patch.object(wizard, 'prompt_password', return_value=secret),
-                  patch('builtins.input', side_effect=['audit.example.com', '2', '', '2', '', str(cert), str(key), '', '', '', ''])):
+                  patch('builtins.input', side_effect=['audit.example.com', '2', '', '2', '', '2', str(cert), str(key), '', '', '', ''])):
                 wizard.configure(folder)
             before = network.read_env(folder)
             self.assertEqual(before['IA_PUBLIC_PORT'], '8443')
@@ -154,7 +154,7 @@ class OriginTLS(unittest.TestCase):
             self.assertNotIn(key.read_text(), (folder / 'compose.env').read_text())
             self.assertNotIn(key.read_text(), output.getvalue())
             with (patch.object(wizard, 'save', side_effect=save), patch.object(network, 'check_ports'),
-                  patch('builtins.input', side_effect=[''] * 11)):
+                  patch('builtins.input', side_effect=[''] * 9)):
                 wizard.configure(folder)
             self.assertEqual(network.read_env(folder), before)
             self.assertEqual(list((folder / 'tls').iterdir()), [bundle])
@@ -167,8 +167,145 @@ class OriginTLS(unittest.TestCase):
             (folder / 'compose.env').write_text('AUDIT_DOMAIN=audit.example.com\n')
             before = (folder / 'compose.env').read_bytes()
             with (patch('builtins.input', side_effect=['', '2', '8443', '1',
-                                                     str(self.root / 'other.crt'), str(self.root / 'other.key')]),
+                                                     '2', str(self.root / 'other.crt'), str(self.root / 'other.key')]),
                   redirect_stdout(StringIO()), self.assertRaises(StopIteration)):
                 wizard.configure(folder)
             self.assertEqual((folder / 'compose.env').read_bytes(), before)
             self.assertFalse((folder / 'tls').exists())
+
+    def test_paste_normalizes_crlf_and_certificate_chain_and_cleans_staging(self):
+        cert, key = ((self.root / ('valid.' + ext)).read_text() for ext in ('crt', 'key'))
+        # A PEM bundle may include an intermediate/root certificate after the leaf.
+        chain = cert + (self.root / 'other.crt').read_text()
+        validate = network.certificate_files
+        observed = []
+        def inspect(cert_path, key_path, host):
+            paths = [Path(cert_path), Path(key_path)]
+            observed.extend(paths)
+            if os.name != 'nt':
+                self.assertEqual(paths[0].parent.stat().st_mode & 0o777, 0o700)
+                self.assertEqual([path.stat().st_mode & 0o777 for path in paths], [0o600, 0o600])
+            return validate(cert_path, key_path, host)
+        with patch.object(network, 'certificate_files', side_effect=inspect):
+            self.assertEqual(network.certificate_text(chain.replace('\n', '\r\n'), key, 'audit.example.com'),
+                             (chain, key))
+        self.assertTrue(observed)
+        self.assertFalse(observed[0].parent.exists())
+        observed.clear()
+        with patch.object(network, 'certificate_files', side_effect=inspect):
+            with self.assertRaisesRegex(ValueError, '不匹配') as raised:
+                network.certificate_text(cert, (self.root / 'other.key').read_text(), 'audit.example.com')
+        self.assertNotIn(key, str(raised.exception))
+        self.assertFalse(observed[0].parent.exists())
+
+    def test_invalid_paste_rejected_without_staging_private_material(self):
+        for body in ('', ' \r\n ', 'x' * (network.PEM_LIMIT + 1), '\x00PEM', '\x1b[31m', '中文', '\x7f'):
+            for cert, key in ((body, 'key'), ('cert', body)):
+                with (self.subTest(body=repr(body[:20])), patch.object(network.tempfile, 'TemporaryDirectory') as staging,
+                      self.assertRaises(ValueError)):
+                    network.certificate_text(cert, key, 'audit.example.com')
+                staging.assert_not_called()
+
+    def test_staging_write_failure_or_interruption_cleans_private_directory(self):
+        directory_factory, original_open = network.tempfile.TemporaryDirectory, network.os.open
+        cert, key = ((self.root / ('valid.' + ext)).read_text() for ext in ('crt', 'key'))
+        for action in ('write-failure', 'interrupt'):
+            with self.subTest(action=action):
+                staged = []
+                def staging(*args, **kwargs):
+                    result = directory_factory(*args, **kwargs)
+                    staged.append(Path(result.name))
+                    return result
+                def write(path, *args, **kwargs):
+                    if action == 'write-failure' and str(path).endswith('origin.key'):
+                        raise PermissionError('private-error-marker')
+                    return original_open(path, *args, **kwargs)
+                original_validate = network.certificate_files
+                def validate(*args):
+                    if action == 'interrupt':
+                        raise KeyboardInterrupt
+                    return original_validate(*args)
+                with (patch.object(network.tempfile, 'TemporaryDirectory', side_effect=staging),
+                      patch.object(network.os, 'open', side_effect=write),
+                      patch.object(network, 'certificate_files', side_effect=validate),
+                      self.assertRaises(ValueError if action == 'write-failure' else KeyboardInterrupt) as raised):
+                    network.certificate_text(cert, key, 'audit.example.com')
+                self.assertNotIn('private-error-marker', str(raised.exception))
+                self.assertTrue(staged)
+                self.assertFalse(staged[0].exists())
+
+    def test_encrypted_paste_never_prompts_for_password(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            encrypted = Path(tmp) / 'encrypted.key'
+            subprocess.run([OPENSSL, 'pkey', '-in', str(self.root / 'valid.key'), '-aes256',
+                            '-passout', 'stdin', '-out', str(encrypted)],
+                           input=b'ephemeral-test-password\n', check=True, capture_output=True, timeout=15)
+            with self.assertRaisesRegex(ValueError, '未加密'):
+                network.certificate_text((self.root / 'valid.crt').read_text(), encrypted.read_text(), 'audit.example.com')
+
+    @unittest.skipUnless(hasattr(os, 'geteuid') and os.geteuid() == 0, 'requires POSIX root file ownership')
+    def test_paste_final_install_uses_real_private_permissions(self):
+        cert, key = ((self.root / ('valid.' + ext)).read_text() for ext in ('crt', 'key'))
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+            folder = Path(tmp)
+            with (patch.object(network, 'check_ports'),
+                  patch.object(wizard, 'prompt_password', return_value='test-only-admin-password'),
+                  patch.object(wizard, 'paste_certificates', return_value=(cert, key)),
+                  patch('builtins.input', side_effect=['audit.example.com', '2', '', '', '', '', '', '', ''])):
+                wizard.configure(folder)
+            bundle = folder / 'tls' / network.certificate_bundle(network.read_env(folder))
+            for directory in (folder / 'tls', bundle):
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(directory.stat().st_uid, 0)
+            for name in ('origin.crt', 'origin.key'):
+                meta = (bundle / name).stat()
+                self.assertEqual(meta.st_mode & 0o777, 0o600)
+                self.assertEqual(meta.st_uid, 0)
+
+    def test_paste_installs_and_reuses_private_bundle_without_secrets_in_config(self):
+        cert, key = ((self.root / ('valid.' + ext)).read_text() for ext in ('crt', 'key'))
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as output:
+            folder = Path(tmp)
+            def save(path, body, owner=0):
+                path.write_text(body, encoding='utf8')
+            with (patch.object(wizard, 'save', side_effect=save), patch.object(network, 'check_ports'),
+                  patch.object(wizard, 'prompt_password', return_value='test-only-admin-password'),
+                  patch.object(wizard, 'paste_certificates', return_value=(cert, key)) as pasted,
+                  patch('builtins.input', side_effect=['audit.example.com', '2', '', '', '', '', '', '', ''])):
+                wizard.configure(folder)
+            pasted.assert_called_once()
+            before = network.read_env(folder)
+            bundle = folder / 'tls' / network.certificate_bundle(before)
+            self.assertEqual((bundle / 'origin.crt').read_text(), cert)
+            self.assertEqual((bundle / 'origin.key').read_text(), key)
+            with (patch.object(wizard, 'save', side_effect=save), patch.object(network, 'check_ports'),
+                  patch.object(wizard, 'paste_certificates', return_value=(cert, key)),
+                  patch('builtins.input', side_effect=['', '', '', '', '1', '', '', ''])):
+                wizard.configure(folder)
+            self.assertEqual(network.read_env(folder), before)
+            self.assertEqual(list((folder / 'tls').iterdir()), [bundle])
+            for path in (folder / 'compose.env', folder / 'config.json'):
+                self.assertNotIn(key, path.read_text())
+                self.assertNotIn(cert, path.read_text())
+            self.assertNotIn(key, output.getvalue())
+            self.assertNotIn(cert, output.getvalue())
+
+    def test_failed_or_cancelled_paste_preserves_existing_configuration(self):
+        cert = (self.root / 'valid.crt').read_text()
+        for action in ('bad', 'cancel'):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                bundle = folder / 'tls' / ('bundle-' + 'a' * 32)
+                bundle.mkdir(parents=True)
+                (bundle / 'origin.crt').write_text(cert)
+                (bundle / 'origin.key').write_text((self.root / 'valid.key').read_text())
+                (folder / 'compose.env').write_text('AUDIT_DOMAIN=audit.example.com\nIA_TLS_BUNDLE=' + bundle.name + '\n')
+                before = {path: path.read_bytes() for path in folder.rglob('*') if path.is_file()}
+                failure = SystemExit if action == 'cancel' else StopIteration
+                with (patch('builtins.input', side_effect=['', '2', '', '', '1']), redirect_stdout(StringIO()),
+                      patch.object(wizard, 'paste_certificates',
+                                   **({'side_effect': SystemExit('cancelled')} if action == 'cancel' else
+                                      {'return_value': (cert, (self.root / 'other.key').read_text())})),
+                      self.assertRaises(failure)):
+                    wizard.configure(folder)
+                self.assertEqual({path: path.read_bytes() for path in folder.rglob('*') if path.is_file()}, before)

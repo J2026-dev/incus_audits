@@ -16,6 +16,7 @@
 - [x] 入口 Compose 分离：基础 `compose.yaml` 不发布任何主机端口；`compose.https.yaml` 提供默认主机 `80/443` 和 Caddy ACME 签发/续期，`compose.cloudflare.yaml` 仅发布所选高位端口到 Caddy `443`，默认 `8443:443`，不占主机 `80/443`。手工 Docker 部署须用 `-f compose.yaml -f <入口覆盖文件>` 二选一；安装器和 `iaudit` 自动选择，旧配置默认 `direct`。
 - [x] 向导选择 `direct` / `cloudflare` 并检查所选发布端口是否可在本机绑定；新旧配置共用的旧端口，只有确认是当前运行的本 Compose 项目 `frontend` 的实际监听才可豁免，否则仍检查端口冲突。冲突时停止保存，不停止其他服务或改写已有站点。防火墙/安全组放行仅提示用户处理，不自动核验或修改。
 - [x] PEM 证书导入：用户提供本机绝对路径的证书及未加密私钥，支持 Origin CA 或其他受信任 CA 证书；校验格式、匹配关系、有效期和 DNS SAN 域名覆盖，导入 `/etc/incus-audits/tls/bundle-*/`，目录 `0700`、文件 `0600`，Caddy 只读挂载。无需 Cloudflare API token，不代建证书或调用 Cloudflare API；本机校验及证书信任锚不验证签发 CA 是否受 Cloudflare 信任，`summary` 明确要求用户在 Cloudflare 确认证书签发信任与 Full (strict) 回源结果。
+- [x] 直接粘贴证书和未加密私钥：首次安装默认粘贴、多行输入（包含 BEGIN/END，每段以单独一行 `.` 结束）、两段均不回显，保留路径导入；重配置默认保留已有证书。私有临时目录校验后沿用上述正式证书包存储，不将 PEM 放入命令、环境配置或普通输出；支持 CRLF、证书链和每段 128 KiB 限制。取消/校验失败不替换原配置，可处理的退出/挂起信号先恢复终端；强制终止、终端录制和退出后才送达的粘贴内容不在保密保证内。Linux 真实伪终端、临时/正式文件权限及失败清理另有回归；未据此声明已通过 Docker 发布或 Cloudflare 实网验收。
 - [x] 标准对外 `443`：`public_url` 如 `https://audit.example.com`，回源端口允许 `1024..65535`，默认 `8443`；摘要提示用户为主控域名手工创建 Origin Rule，Destination port 等于所选回源端口，保留 Host/SNI。公网 `443` 不要求源站主机绑定 `443`，程序不验证该规则是否存在或正确。
 - [x] 对外带端口：仅接受高位 HTTPS 端口 `2053/2083/2087/2096/8443`，默认 `8443`，强制外部与回源端口同值，`public_url` 保留端口。已有目标端口改写规则由用户自行核查。
 - [x] Cloudflare 操作提示：橙云代理、Full (strict)、本域名 Always Use HTTPS、标准 `443` 所需 Origin Rule、缓存绕过（至少 `/api/v1/*`）及 Agent 接口避免交互式浏览器验证。以上均为用户操作指引，不表示已验证 Cloudflare 配置或公网防火墙。

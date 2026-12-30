@@ -1,10 +1,12 @@
 """First-run controller settings. Local files only, no request or shell interpolation."""
+from contextlib import contextmanager
 from getpass import GetPassWarning, getpass
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -143,6 +145,72 @@ def update_password(folder, migrate=False):
         save(path, json.dumps(settings), 10001)
 
 
+def _pem_block(stream):
+    """Read a bounded multiline paste; a dot on its own line ends one PEM field."""
+    lines, size = [], 0
+    while True:
+        line = stream.readline(network.PEM_LIMIT + 1)
+        if not line:
+            raise EOFError
+        if line.strip() == '.':
+            return ''.join(lines)
+        size += len(line)
+        if size > network.PEM_LIMIT:
+            # Abort the session instead of interpreting the remaining paste as menu input.
+            raise SystemExit('粘贴内容超过 128 KiB，已取消，未修改配置。请重新运行向导。')
+        lines.append(line)
+
+
+@contextmanager
+def _paste_signals():
+    """Treat catchable termination/suspend signals as cancellation, restoring the TTY first."""
+    handlers = {}
+    def cancel(signum, frame):
+        raise KeyboardInterrupt
+    try:
+        for name in ('SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT', 'SIGTSTP'):
+            sig = getattr(signal, name, None)
+            if sig is not None:
+                handlers[sig] = signal.signal(sig, cancel)
+        yield
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+
+
+def paste_certificates():
+    """Read both PEM fields from one no-echo TTY session; never fall back to stdin."""
+    try:
+        import termios  # Linux installer; no insecure non-TTY/Windows fallback.
+        with (open('/dev/tty', 'r', encoding='utf8') as source,
+              open('/dev/tty', 'w', encoding='utf8') as terminal, _paste_signals()):
+            if not source.isatty() or not terminal.isatty():
+                raise OSError
+            fd = source.fileno()
+            try:
+                original = termios.tcgetattr(fd)
+                hidden = original[:]
+                hidden[3] = (hidden[3] | termios.ICANON | termios.ISIG) & ~(termios.ECHO | termios.ECHONL)
+                try:
+                    termios.tcsetattr(fd, termios.TCSAFLUSH, hidden)
+                    blocks = []
+                    for label in ('证书（可包含完整证书链）', '未加密私钥'):
+                        print(f'请粘贴完整 PEM {label}（含 BEGIN / END 行，输入不回显）。', file=terminal)
+                        print('粘贴后另起一行输入英文句点 . 并回车；Ctrl+C 取消整个配置。',
+                              file=terminal, flush=True)
+                        blocks.append(_pem_block(source))
+                        print('已接收。', file=terminal, flush=True)
+                    return tuple(blocks)
+                finally:
+                    # Restore on success and cancellation. Flush input already queued;
+                    # this cannot erase input sent by the terminal after restoration.
+                    termios.tcsetattr(fd, termios.TCSAFLUSH, original)
+            except termios.error:
+                raise OSError from None
+    except (ImportError, OSError, UnicodeError, EOFError, KeyboardInterrupt, ValueError):
+        raise SystemExit('粘贴已取消或无法使用无回显终端，未修改配置。请在终端重试，或选择从文件导入。') from None
+
+
 def ingress(folder, values):
     previous_public_port = values.get('IA_PUBLIC_PORT', '443')
     print('网站入口：1 直接访问（80/443，自动 HTTPS） / 2 Cloudflare CDN（自定义高位 HTTPS 回源）')
@@ -169,15 +237,26 @@ def ingress(folder, values):
                                         default=values['IA_ORIGIN_PORT'] if int(values['IA_ORIGIN_PORT']) in network.CF_HTTPS_PORTS else '8443')
         values['IA_PUBLIC_PORT'] = values['IA_ORIGIN_PORT']
     print('在 Cloudflare → SSL/TLS → Origin Server 创建覆盖审计域名的 Origin CA 证书。')
-    print('将 PEM 证书和未加密私钥保存到本机文件；也可使用其他受信任 CA 证书。证书由管理员更新。')
+    print('可直接粘贴 PEM 证书和未加密私钥，或从本机文件导入；也可使用其他受信任 CA 证书。证书由管理员更新。')
+    print(f'校验通过并完成向导后自动保存到 {folder / "tls"}，无需手工创建证书文件。')
     current = None
     if values.get('IA_TLS_BUNDLE'):
         bundle = network.certificate_bundle(values)
         current = folder / 'tls' / bundle
     while True:
-        cert_path = ask('本机 PEM 证书路径', current=str(current / 'origin.crt') if current else None)
-        key_path = ask('本机 PEM 私钥路径', current=str(current / 'origin.key') if current else None)
+        print('证书来源：1 直接粘贴（不回显） / 2 从文件导入' + (' / 3 保留已有证书' if current else ''))
+        def source_choice(value):
+            if value not in (('1', '2', '3') if current else ('1', '2')):
+                raise ValueError('请选择有效的证书来源编号')
+            return value
+        source = ask('选择证书来源', source_choice, default='3' if current else '1')
         try:
+            if source == '1':
+                return network.certificate_text(*paste_certificates(), values['AUDIT_DOMAIN'])
+            if source == '3':
+                return network.certificate_files(str(current / 'origin.crt'), str(current / 'origin.key'), values['AUDIT_DOMAIN'])
+            cert_path = ask('本机 PEM 证书路径', current=str(current / 'origin.crt') if current else None)
+            key_path = ask('本机 PEM 私钥路径', current=str(current / 'origin.key') if current else None)
             return network.certificate_files(cert_path, key_path, values['AUDIT_DOMAIN'])
         except ValueError as exc:
             print(exc)
@@ -242,6 +321,8 @@ def configure(folder):
     save(env,''.join(f'{k}={v}\n' for k,v in values.items()))
     split_settings(folder, settings)
     save(file,json.dumps(settings),10001)
+    if certificates:
+        print(f'回源证书已保存到 {folder / "tls" / network.certificate_bundle(values)}（目录 0700，文件 0600）。')
     network.summary(values)
 
 
