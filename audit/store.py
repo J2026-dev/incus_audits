@@ -1,6 +1,6 @@
 """Metric storage, enrollment, rollups and incident lifecycle."""
 from .database import connect, initialize
-from . import control, inspection, abuse, host_history, pool_history, maintenance, instance_meta, backup_projection, remote_backup
+from . import administrators, control, inspection, abuse, host_history, pool_history, maintenance, instance_meta, backup_projection, remote_backup
 import hashlib
 import ipaddress
 import json
@@ -88,7 +88,7 @@ def now():
 
 def init(path):
     initialize(path, SCHEMA + abuse.SCHEMA + host_history.SCHEMA + pool_history.SCHEMA
-               + maintenance.SCHEMA + instance_meta.SCHEMA + backup_projection.SCHEMA + remote_backup.SCHEMA)
+               + maintenance.SCHEMA + instance_meta.SCHEMA + backup_projection.SCHEMA + remote_backup.SCHEMA + administrators.SCHEMA)
     with connect(path, True) as db:
         # Upgrade existing installations and restored pre-policy snapshots in place.
         for table, column, dtype in [('nodes', 'host_epoch', 'TEXT'), ('nodes', 'pool_sampled', 'BIGINT'), ('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),

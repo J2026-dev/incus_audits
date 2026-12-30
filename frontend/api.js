@@ -1,10 +1,12 @@
 // The only transport dependency of the web UI. Same-origin deployment via reverse proxy.
 const base = "/api/v1/";
 let unauthorized = () => {};
+let session = 0;
 export function onUnauthorized(fn) {
   unauthorized = fn;
 }
 export async function api(name, data) {
+  const requestSession = session;
   const init =
     data === undefined
       ? {}
@@ -14,11 +16,21 @@ export async function api(name, data) {
           body: JSON.stringify(data),
         };
   const response = await fetch(base + name, init);
-  if (response.status === 401) unauthorized();
-  if (!response.headers.get("Content-Type")?.includes("application/json")) {
-    throw Error("主控 API 不可用，请检查反向代理");
+  if (response.status === 401 && name !== "login" && requestSession === session) {
+    ++session;
+    unauthorized();
   }
+  const isJSON = response.headers.get("Content-Type")?.includes("application/json");
+  if (!response.ok) {
+    const json = isJSON ? await response.json().catch(() => null) : null;
+    const fallback = response.status === 403 ? "当前账号没有此操作的权限。" :
+      response.status === 401 ? (name === "login" ? "用户名或密码错误。" : "会话已失效，请重新登录。") :
+      isJSON ? "操作失败" : "主控 API 不可用，请检查反向代理";
+    throw Object.assign(Error(json?.error || fallback), {status: response.status});
+  }
+  if (!isJSON) throw Error("主控 API 不可用，请检查反向代理");
   const json = await response.json();
-  if (!response.ok) throw Error(json.error || "操作失败");
+  if (name === "login" || name === "logout") ++session;
+  else if (requestSession !== session) throw Error("此请求所属的会话已结束。");
   return json;
 }

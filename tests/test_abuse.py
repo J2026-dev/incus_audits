@@ -701,7 +701,7 @@ class AbuseAPI(unittest.TestCase):
                     p=abuse.default_policy() | {'enabled':True}
                     request=dict(id=1,policy=p,confirm='node')
                     post('abuse/policy',request,401,admin=True)
-                    post('login',{'password':'test'},200,admin=True)
+                    post('login',{'username': 'incus', 'password':'test'},200,admin=True)
                     post('abuse/policy',request,401,agent=True)
                     post('abuse/policy',request,401,admin=True,csrf=False)
                     post('abuse/policy',request,400 if demo else 200,admin=True)

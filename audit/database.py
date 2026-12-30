@@ -66,6 +66,7 @@ def initialize(path, schema):
 
 def dump_postgres(path):
     subprocess.run(['pg_dump', '--no-password', '--format=custom', '--no-owner', '--no-acl',
+                    '--exclude-table=public.administrators',
                     '--exclude-table-data=public.pairing', '--exclude-table-data=public.outbox',
                     '--exclude-table-data=public.commands', '--exclude-table-data=public.inspection_jobs',
                     '--exclude-table-data=public.abuse_observations', '--exclude-table-data=public.backup_latest',

@@ -20,7 +20,7 @@ setup=$(curl -fsSL https://raw.githubusercontent.com/J2026-dev/incus_audits/main
 
 1. 准备专用域名，A/AAAA 正确解析，且公网可访问 TCP 80 和 443。若端口已占用先规划独立主控，不要覆盖原有站点。
 2. 选择 `1` 主控。自动检查 Docker Engine、Buildx 及支持 `docker compose up --wait-timeout` 的 Compose 插件。
-3. 输入域名（不带协议和路径）。首次设置管理员密码时，**直接回车自动生成 16 位随机密码**，仅在交互终端显示一次，请保存后再按回车继续。也可手动输入 16–256 位密码并再次确认，输入过程隐藏。数据库密码自动生成。按需配置 WebDAV、AI 和 Telegram，不要把真实配置放入仓库。
+3. 输入域名（不带协议和路径）和首个全权管理员用户名（默认 `incus`）。首次设置管理员密码时，**直接回车自动生成 16 位随机密码**，仅在交互终端显示一次，请保存后再按回车继续。也可手动输入 16–1024 位密码并再次确认，输入过程隐藏。数据库密码自动生成。按需配置 WebDAV、AI 和 Telegram，不要把真实配置放入仓库。
 4. 安装器启动 `incusaudits-poastgresql`（PostgreSQL 17）、`incusaudits-api` 和 `incusaudits-frontend`。仅 Caddy 发布公网端口，自动申请并续期 HTTPS，证书保存在独立卷。首次签发可能需要等待，执行 `sudo iaudit probe` 检查，失败时查看日志及 DNS、端口。生产环境建议另加访问控制、限流与监控。
 5. 登录 `https://你的域名`，进入「Agent 管理 → 添加节点」获得 10 分钟内有效的一次性配对码。
 
@@ -134,7 +134,7 @@ sudo iaudit auto-ban-enable  # 再单独授权自动快照+封禁，输入 ENABL
 | `iaudit start` / `stop` / `restart` | 启动、停止、重启本项目，不删除数据卷 |
 | `iaudit probe` | 主控检查数据库、API 和 HTTPS；被控检查实例与套接字可见性 |
 | `iaudit update` | 从上述 root 管理的源码目录快进更新并重建，主控先做本地备份。离线安装可用新版源码执行 `sudo bash install.sh --upgrade controller`（或 `native` / `docker`） |
-| `iaudit passwd` | 在主控终端重置管理员密码。直接回车随机生成 16 位密码（只显示一次），或手动输入 16–256 位并确认。自动重建 API，旧会话失效。管理员密码只保存加盐的 PBKDF2-SHA256 摘要，旧版明文配置在升级时迁移 |
+| `sudo iaudit passwd [用户名]` | 用主控宿主机 root 权限重置指定管理员，不需要旧密码或网页登录。API 容器及数据库须在运行；不重启服务，只有该账号的旧会话失效。不指定用户名时操作 `incus`。回车可生成 16 位随机密码（只显示一次） |
 | `iaudit config` | 主控再次进入配置向导；空输入保留，`d` 禁用并删除所选集成配置（AI 的开关及提示词也移除，不同于网页停用保留配置）。重建 API 和前端时需重新登录 |
 | `iaudit backup` / `iaudit dav` | 主控手动生成本地备份 / 上传 WebDAV |
 | `iaudit control-enable` / `iaudit control-disable` | 仅被控本机：授权（输入 `ENABLE`）/ 停止人工封禁解封权限，重启 Agent；停止授权不自动解封 |
@@ -143,6 +143,12 @@ sudo iaudit auto-ban-enable  # 再单独授权自动快照+封禁，输入 ENABL
 | `iaudit restore` 或 `iaudit restore /绝对路径/可信备份.dump` | 先校验归档、二次确认、停 API、备份现有库；仅单事务恢复及清除历史控制任务均成功后启动 API，失败保持停机 |
 
 运行文件位于 `/opt/incus-audits`；密钥与域名位于受限的 `/etc/incus-audits`。`compose.env` 只供 Compose 读取，`config.json` 只读挂载给 API 用户，`sampler/agent.json` 保存本节点令牌、主控地址和本地隐私/处置授权选项。不要分享 `docker inspect`、展开后的 Compose 配置、环境文件、备份或真实部署截图。主控数据库角色为非超级用户 `auditor`。不要单独改动已初始化数据库的环境密码。
+
+## 管理员账号和权限
+
+- **从旧版升级**：原管理员用户名为 `incus`，原密码不变；升级后用用户名和密码登录。配置里的初始密码哈希只用于初始化空库，之后改密或重启都不会用它覆盖数据库里的账号。
+- **管理多个账号**：全权管理员打开「系统设置 → 管理员账号」，可新增、删除、编辑密码和权限。普通账号默认仅查看全部节点的监控数据，可选授予节点管理、告警确认、AI 审计与证据、封禁与策略、备份、数据库盘点与清理、系统设置。外部集成配置和账号管理仅全权管理员可用；目前不支持按节点授权。Agent 和 Telegram 的既有授权不变。
+- **防止锁死**：最后一个全权账号不能删除或降权。要替换它，先创建/提升另一账号并验证可登录。账号删除、密码或权限变更后，对应的旧会话失效。忘记密码时，在主控运行 `sudo iaudit passwd <用户名>`；如沿用默认账号，执行 `sudo iaudit passwd incus`。
 
 ## 审计与外部服务
 
@@ -162,7 +168,7 @@ sudo iaudit auto-ban-enable  # 再单独授权自动快照+封禁，输入 ENABL
 
 生产仅使用 PostgreSQL。默认明细 24h、趋势 7 天、已恢复事件、自动封禁记录与报告 30 天、操作日志 90 天。「系统设置 → 数据管理 → 查看与清理」显示数据库总占用。选择节点与本地时间段（含起点、不含终点），可预览采样、完整小时趋势、已结束事件、自动封禁记录和报告的记录数。起止留空表示全部历史至预览时刻；不含尚未结束的小时。事件按结束时间筛选，旧版无节点编号的报告仅参与全部节点清理。清理需输入确认文字，若行数变化则整笔回滚；保留节点、最新快照、未恢复告警与操作日志，不删除远端 Incus 快照；清理重置对应自动观察窗口并取消尚未下发的自动任务，已送达任务仍可能回执。数据库按保留期逻辑清理，不保证立即返还磁盘空间。
 
-`pg_dump -Fc` 在线备份，本地和 WebDAV 备份均排除一次性配对码、待发消息、控制任务、临时进程取证任务、自动观察明细、远程业务备份就绪记录与任务（`commands`、`inspection_jobs`、`abuse_observations`、`remote_backup_workers`、`remote_backup_jobs` 表数据），归档执行 `pg_restore --list` 校验。导出使用独立临时卷，需预留足够空间。本地备份在 `/var/backups/incus-audits`。归档未加密，含节点、IP、令牌摘要与审计记录，只能存入可信的私有目录；密钥配置需另行保管，远端保留策略单独管理。
+`pg_dump -Fc` 在线备份，本地和 WebDAV 备份均排除一次性配对码、待发消息、控制任务、临时进程取证任务、自动观察明细、远程业务备份就绪记录与任务（`commands`、`inspection_jobs`、`abuse_observations`、`remote_backup_workers`、`remote_backup_jobs` 表数据），管理员账号表（包括密码哈希）不进入本地或 WebDAV 审计归档；恢复保留目标主控的当前账号。换机时先设置新主控的全权账号，并按需重新创建其他账号。归档执行 `pg_restore --list` 校验。导出使用独立临时卷，需预留足够空间。本地备份在 `/var/backups/incus-audits`。归档未加密，含节点、IP、令牌摘要与审计记录，只能存入可信的私有目录；密钥配置需另行保管，远端保留策略单独管理。
 
 ### 如何恢复数据库
 

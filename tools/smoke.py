@@ -33,7 +33,7 @@ def smoke():
                 conn.close()
 
         try:
-            call('login', {'password': password})
+            call('login', {'username': 'incus', 'password': password})
             code = call('pair', {'name': 'smoke'})['code']
             key = agent.post(origin, '/api/v1/enroll', code, {})['token']
             call('node', {'id': 1, 'interval': 5})

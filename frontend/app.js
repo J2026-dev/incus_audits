@@ -1,13 +1,23 @@
 import { api, onUnauthorized } from "./api.js";
 
 onUnauthorized(() => {
+  const username = state?.administrator?.username;
+  const wasSignedIn = !!state;
+  ++seq;
   state = null;
   dashboardReady = false;
   resetHostHistory();
   resetPoolHistory();
   modal.close();
+  $("#modal").replaceChildren();
+  $("main").replaceChildren();
+  $("nav").replaceChildren();
+  $("#session-account").textContent = "";
   $("#shell").hidden = true;
   $("#login").hidden = false;
+  $("#toast").hidden = true;
+  if (username) $("#sign").elements.username.value = username;
+  if (wasSignedIn) $("#error").textContent = "会话已失效，请重新登录。";
 });
 const $ = (selector) => document.querySelector(selector);
 const esc = (x) =>
@@ -87,8 +97,33 @@ const date = (t) =>
   t
     ? new Date(t * 1000).toLocaleString("zh-CN", { hour12: false })
     : "尚未上报";
-const btn = (label, action, id = "", css = "") =>
-  `<button class="${css}" data-action="${action}" data-id="${esc(id)}">${label}</button>`;
+// Hide protected controls as well as checking delegated events. The API still authorizes every request.
+const SUPERUSER = "superuser";
+const actionPermissions = {
+  pair: "nodes", cancelPair: "nodes", rebind: "nodes", rename: "nodes", interval: "nodes", revoke: "nodes",
+  nodeMaintenance: "nodes", instanceMaintenance: "nodes", instanceMeta: "nodes",
+  ack: "alerts", review: "audit", loadEvidence: "audit",
+  containerControl: "control", abusePolicy: "control",
+  backup: "backup", remoteBackup: "backup", refreshRemoteBackup: "backup", restoreGuide: "backup",
+  purge: "data", policyPage: "settings",
+  loadAI: SUPERUSER, integration: SUPERUSER, disableIntegration: SUPERUSER,
+  administrators: SUPERUSER, createAdministrator: SUPERUSER, editAdministrator: SUPERUSER, deleteAdministrator: SUPERUSER,
+};
+const formPermissions = {
+  pair: "nodes", rebind: "nodes", rename: "nodes", interval: "nodes", revoke: "nodes",
+  "maintenance-form": "nodes", "instance-meta-form": "nodes", review: "audit",
+  "container-control-form": "control", "abuse-policy-form": "control", "remote-backup-form": "backup",
+  policies: "settings", config: "settings", purge: "data",
+  integration: SUPERUSER, "ai-integration": SUPERUSER, "administrator-form": SUPERUSER,
+};
+const hasPermission = (permission, dashboard = state) => {
+  const administrator = dashboard?.administrator;
+  return !permission || administrator?.superuser === true ||
+    (permission !== SUPERUSER && administrator?.permissions?.includes(permission) === true);
+};
+const permissionDenied = () => Error("当前账号没有此操作的权限。");
+const btn = (label, action, id = "", css = "") => hasPermission(actionPermissions[action])
+  ? `<button type="button" class="${css}" data-action="${action}" data-id="${esc(id)}">${label}</button>` : "";
 const tag = (msg, css = "") => `<span class="badge ${css}">${esc(msg)}</span>`;
 const status = (n) =>
   tag(n.online ? "在线" : n.seen ? "离线" : "等待上报", n.online ? "" : "gray");
@@ -180,6 +215,7 @@ async function refresh() {
     const currentTable = $("#instances");
     if (scroll && currentTable) [currentTable.scrollLeft, currentTable.scrollTop] = scroll;
   } catch (e) {
+    if (id !== seq) return;
     if (state) {
       dashboardReady = false;
       document.querySelectorAll("[data-action=containerControl], [data-action=abusePolicy], [data-action=nodeMaintenance], [data-action=instanceMaintenance], [data-action=instanceMeta]").forEach(b => { b.disabled = true; b.title = "主控连接中断"; });
@@ -187,7 +223,7 @@ async function refresh() {
       if ($("[data-abuse-health]")) $("[data-abuse-health]").textContent = "待核实";
       const poolPanel = $("#pool-history-result");
       if (poolPanel && poolHistoryRequest?.status === "ready") poolPanel.innerHTML = poolHistoryResult();
-      $("#health").textContent = "主控连接中断";
+      $("#health").textContent = e.status === 403 ? "主控拒绝访问" : "主控连接中断";
       $("#stamp").textContent = "数据已过期";
     } else if ($("#login").hidden) {
       $("#login").hidden = false;
@@ -196,8 +232,18 @@ async function refresh() {
   }
 }
 function render() {
+  if (page === "audit" && !hasPermission("audit")) {
+    page = "overview";
+    history.replaceState(null, "", "#overview");
+  }
   $("#title").textContent = pages[page];
+  const administrator = state.administrator;
+  const account = $("#session-account");
+  account.textContent = administrator?.username ?
+    `${administrator.username} · ${administrator.superuser ? "全权管理员" : administrator.permissions?.length ? "受限管理员" : "监控只读"}` : "";
+  account.title = account.textContent;
   $("nav").innerHTML = Object.entries(pages)
+    .filter(([key]) => key !== "audit" || hasPermission("audit"))
     .map(([k, v]) =>
       btn(
         icon(k, 21) +
@@ -224,7 +270,7 @@ function render() {
   $("main").innerHTML = { overview, nodes, events, agents, audit, settings }[
     page
   ]();
-  if (page === "settings") loadAIIntegration();
+  if (page === "settings" && hasPermission(SUPERUSER)) loadAIIntegration();
   if (page === "nodes" && hostHistoryOpen && !hostHistoryRequest) loadHostHistory();
   if (poolHistorySelection && !poolHistoryRequest) loadPoolHistory();
 }
@@ -712,6 +758,7 @@ function instanceAnnotationIdentity(n, r) {
   return {node:n.id, target:key, uuid};
 }
 function annotationReason(available, identity) {
+  if (!hasPermission("nodes")) return "需要节点与实例设置权限";
   if (!available) return "当前主控未提供此功能";
   if (state.demo) return "演示模式不可修改";
   if (!dashboardReady) return "主控连接中断，请刷新后重试";
@@ -808,6 +855,7 @@ async function submitAnnotation(f, submitter) {
   try {
     const fresh = await api("dashboard");
     if (!state || !modal.open || !f.isConnected) return;
+    if (!hasPermission("nodes", fresh)) throw permissionDenied();
     const n = fresh.nodes.find(n => n.id === identity.node);
     if (!n || fresh.demo) throw Error("节点不存在或当前模式不允许修改。");
     const r = identity.target === null ? null : n.instances.find(r => target(r) === identity.target && uuidForAnnotation(r.uuid) === identity.uuid);
@@ -848,6 +896,7 @@ const controlLabels = { pending: "待下发", sent: "已下发", succeeded: "执
 const controlActions = { ban: "封禁", unban: "解封", auto_ban: "自动封禁" };
 const controlAction = r => r.ban === true ? "unban" : "ban";
 function controlReason(n, r) {
+  if (!hasPermission("control")) return "需要封禁与解封权限";
   if (state.demo) return "演示模式不执行手动处置";
   if (!dashboardReady) return "主控状态未更新，请刷新后重试";
   if (!n.online) return "节点离线或尚未上报";
@@ -1164,6 +1213,7 @@ function remoteBackupIdentity(n, r) {
 }
 const remoteBackupActive = r => ["pending", "claimed"].includes(r.remote_backup?.status);
 function remoteBackupReason(dashboard, n, r, identity) {
+  if (!hasPermission("backup", dashboard)) return "需要备份权限。";
   if (dashboard.demo) return "演示模式不可提交备份。";
   if (!n.online) return "节点离线或尚未上报。";
   if (n.remote_backup_ready !== true) return "节点尚未报告远程备份就绪。";
@@ -1198,6 +1248,7 @@ function remoteBackupSummary(summary) {
       <small>此记录不代表归档已验证可恢复。</small></div>` : ""}</div>`;
 }
 function remoteBackupPanel(n, r, i) {
+  if (!hasPermission("backup")) return "";
   const identity = remoteBackupIdentity(n, r);
   const reason = !dashboardReady ? "主控连接中断，请刷新后重试。" : remoteBackupReason(state, n, r, identity);
   return `<section class="remote-backup" aria-labelledby="remote-backup-heading">
@@ -1295,6 +1346,7 @@ async function submitRemoteBackup(f) {
 }
 
 function localBackupPanel(n,r) {
+  if (!hasPermission("backup")) return "";
   const names = [r.project,r.name], valid = names.every(x=>typeof x === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/.test(x)) && typeof r.uuid === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(r.uuid) && r.uuid !== "00000000-0000-0000-0000-000000000000" && n.instances.filter(x=>x.uuid===r.uuid).length===1;
   return `<details class="local-backup"><summary>容器业务备份（本机操作）</summary><p>独立 WebDAV，不使用审计数据库备份的凭据或目录。下方命令仅在被控宿主机执行，与网页远程请求分开。</p>${valid ? `<small>UUID：${esc(r.uuid)}</small>${commandBox(esc(`sudo iaudit container-backup ${r.project} ${r.name} ${r.uuid}`), "instance-backup-command")}` : `<div class="note">实例身份缺失、重复或不可用，不能生成安全备份命令。</div>`}<small>需要 Agent v0.10.0 或更高版本；先运行 sudo iaudit container-backup-config，暂停本机控制与其他 Incus 写入任务。初始运行的实例会在安全条件下尝试恢复；失败、快照及上传结果须在本机核验。归档恢复请在本机核验后操作。</small></details>`;
 }
@@ -1522,7 +1574,8 @@ function abuseSafety(c) {
   return `<div class="abuse-safety"><b>未执行 · 安全门槛</b><small>${reasons.length ? esc(reasons.join("；")) : "未记录具体门槛"}${Number.isFinite(safety.qualified_instances) ? ` · 满足连续覆盖 ${unit(safety.qualified_instances)} 个` : ""}${Number.isFinite(safety.coverage_potential) && safety.coverage_potential > 0 ? ` · 旧口径疑似但缺覆盖 ${unit(safety.coverage_potential)} 个（只用于抑制）` : ""}</small><small>未下发自动封禁或取证任务；不代表没有风险。</small></div>`;
 }
 function abuseCase(c) {
-  const reportId = typeof c.ai_report === "object" ? c.ai_report?.id : c.ai_report;
+  const canAudit = hasPermission("audit");
+  const reportId = canAudit ? (typeof c.ai_report === "object" ? c.ai_report?.id : c.ai_report) : null;
   const report = reportId != null && state.reports?.find(r => String(r.id) === String(reportId));
   const numericId = /^[1-9]\d*$/.test(String(reportId ?? "")) && Number.isSafeInteger(Number(reportId));
   const reportBody = report?.body || (typeof c.ai_report === "object" ? c.ai_report?.body : !numericId && typeof c.ai_report === "string" ? c.ai_report : "");
@@ -1530,13 +1583,13 @@ function abuseCase(c) {
   const held = c.status === "cancelled" && c.error === "maintenance_hold";
   const coverageCancelled = c.status === "cancelled" && c.error === "observation_coverage";
   const notRun = suppressed || held || coverageCancelled;
-  const showAI = !notRun;
+  const showAI = canAudit && !notRun;
   const caseLabel = coverageCancelled ? "未下发 · 采样覆盖或证据不足" : held ? "未下发 · 维护暂停" : suppressed ? "未执行 · 安全门槛" : knownStatus(abuseCaseLabels, c.status);
   const snapshot = c.snapshot || "—";
   const failed = !notRun && ["failed", "expired", "snapshot_failed", "stop_failed", "cancelled"].includes(c.status);
   const succeeded = ["succeeded", "banned"].includes(c.status);
-  return `<details class="abuse-case"><summary><span><b>${esc(c.target || "未知实例")}</b><small>${esc(abuseTime(c.created))} · #${esc(c.id)}</small></span><span class="abuse-badges">${tag(caseLabel, failed ? "warn" : succeeded ? "" : "gray")}${notRun ? tag("未请求 AI", "gray") : tag(knownStatus(abuseAILabels, c.ai_status), ["failed", "inspection_failed", "unavailable"].includes(c.ai_status) ? "warn" : "gray")}</span></summary>
-    <div class="abuse-case-body">${evidenceDetail({"记录 ID": c.id, "目标": c.target, "创建时间": abuseTime(c.created), "完成时间": abuseTime(c.finished), "处置状态": caseLabel, ...(notRun ? {"自动任务":"未下发", "AI 状态":"未请求 AI"} : {"处置错误": c.error, "封禁前快照": snapshot, "AI 状态": knownStatus(abuseAILabels, c.ai_status), "取证错误": c.inspection_error, ...(numericId ? {"AI 报告 ID": reportId} : {})})})}
+  return `<details class="abuse-case"><summary><span><b>${esc(c.target || "未知实例")}</b><small>${esc(abuseTime(c.created))} · #${esc(c.id)}</small></span><span class="abuse-badges">${tag(caseLabel, failed ? "warn" : succeeded ? "" : "gray")}${!canAudit ? "" : notRun ? tag("未请求 AI", "gray") : tag(knownStatus(abuseAILabels, c.ai_status), ["failed", "inspection_failed", "unavailable"].includes(c.ai_status) ? "warn" : "gray")}</span></summary>
+    <div class="abuse-case-body">${evidenceDetail({"记录 ID": c.id, "目标": c.target, "创建时间": abuseTime(c.created), "完成时间": abuseTime(c.finished), "处置状态": caseLabel, ...(notRun ? {"自动任务":"未下发", "AI 状态":"未请求 AI"} : {"处置错误": c.error, "封禁前快照": snapshot, "AI 状态": knownStatus(abuseAILabels, c.ai_status), ...(canAudit ? {"取证错误": c.inspection_error, ...(numericId ? {"AI 报告 ID": reportId} : {})} : {})})})}
     ${coverageCancelled ? '<p class="note">因连续采样覆盖不足或证据不够新鲜，首发自动封禁预约已取消，未下发，不触发自动 AI。此取消不表示实例已恢复或风险已解除。</p>' : held ? '<p class="note">维护期间取消了尚未下发的自动封禁；不代表风险已解除。</p>' : suppressed ? abuseSafety(c) : c.error ? `<p class="note abuse-error">处置错误：${esc(c.error)}</p>` : ""}
     ${showAI && c.inspection_error ? `<p class="note abuse-error">取证未完成：${esc(c.inspection_error)}</p>` : ""}
     ${showAI && ["failed", "inspection_failed"].includes(c.ai_status) ? '<p class="note abuse-error">AI 或取证未完成。规则命中记录仍可核查；如已保存进程证据，可继续读取，不代表 AI 已成功或无风险。</p>' : ""}
@@ -1549,7 +1602,7 @@ function abusePanel(n) {
   const policy = n.abuse_policy, h = abuseHealth(n), cases = n.abuse_cases;
   const ruleCount = Object.keys(abuseRules).filter(k => policy?.rules?.[k]?.enabled === true).length;
   const health = !dashboardReady || !n.online ? "待核实" : policy?.enabled !== true ? "策略未启用" : !ruleCount ? "无启用规则" : h.capable ? "部分或全部实例具备能力" : "本机能力不足或未知";
-  return `<section class="card abuse-panel"><div class="row agent-heading"><div><h2>自动滥用处置 · ${esc(n.name)}</h2><small>按节点独立配置，默认关闭；仅在策略和 Agent 本机许可均满足时才可自动封禁。</small></div><div class="spacer"></div><button type="button" data-action="abusePolicy" data-id="${esc(n.id)}" ${!policy || state.demo || !dashboardReady ? "disabled" : ""}>编辑策略</button></div>
+  return `<section class="card abuse-panel"><div class="row agent-heading"><div><h2>自动滥用处置 · ${esc(n.name)}</h2><small>按节点独立配置，默认关闭；仅在策略和 Agent 本机许可均满足时才可自动封禁。</small></div><div class="spacer"></div><button type="button" data-action="abusePolicy" data-id="${esc(n.id)}" ${!hasPermission("control") ? 'disabled title="需要封禁与解封权限"' : !policy || state.demo || !dashboardReady ? "disabled" : ""}>编辑策略</button></div>
     ${maintenancePanel(n)}<div class="abuse-health"><div><small>主控策略</small>${tag(!policy ? "未提供" : policy.enabled === true ? "已启用" : "已关闭", policy?.enabled === true ? "warn" : "gray")}<small>${ruleCount} / 5 条规则启用</small></div><div><small>本机自动封禁能力</small><b data-abuse-local>${esc(h.local)}</b><small>${h.unknown ? `${h.unknown} 个运行实例能力未知 · ` : ""}须在宿主机显式许可</small></div><div><small>健康状态</small><b data-abuse-health>${esc(health)}</b><small>${n.online ? "节点在线" : "节点离线或未上报"} · 上报于 ${esc(date(n.seen))}</small></div><div><small>后续分析与通知</small><b>${!policy ? "—" : `AI ${policy.auto_ai ? state.services.ai ? "开" : "未配置服务" : "关"} · Telegram ${policy.telegram ? state.services.tg ? "开" : "未配置服务" : "关"}`}</b><small>${policy?.telegram && policy.telegram_details ? "发送详细信息" : "不发送详细信息"}</small></div></div>
     ${abuseSavedCapacity(n)}
     <p class="note">网页不能开启本机许可。需在此节点宿主机显式执行 <code class="abuse-inline-code">sudo iaudit auto-ban-enable</code>。自动封禁先创建快照，再停止实例；快照创建失败则不得自动封禁。</p>
@@ -1684,7 +1737,7 @@ function agents() {
   const running = n?.instances.filter(r => r.status === "Running") || [];
   const readable = running.filter(r => r.tcp != null && r.udp != null).length;
   const mode = {native: "原生 systemd", docker: "Docker"}[n?.host?.mode] || "未上报";
-  const pending = state.pending || [];
+  const pending = hasPermission("nodes") ? state.pending || [] : [];
   const summary = n ? `<section class="card">
     <div class="line row agent-heading"><div><h2>节点管理</h2><small>${total} 个节点 · ${online} 在线 · ${total-online} 离线或等待</small></div><div class="spacer"></div>
     <select id="agent-select" aria-label="选择管理节点">${state.nodes.map(a=>`<option value="${a.id}" ${a.id === n.id ? "selected" : ""}>${esc(a.name)} · ${a.online ? "在线" : "离线或等待"}</option>`).join("")}</select></div>
@@ -1697,17 +1750,17 @@ function agents() {
     <div class="row agent-heading"><div><b>验证 Agent 连接</b><small>以最近认证上报为准。Agent 0.4.0 起失败后每 30 秒重试，成功后恢复原周期。</small></div><div class="spacer"></div>${btn("采集周期", "interval", n.id)}${btn("验证连接", "verify", n.id, "primary")}</div>
     </section>` : "";
   return title("被控主动上报，主控不在宿主机执行远程命令。", btn(icon("plus") + "添加节点", "pair", "", "primary")) + summary + (n ? incusStorage(n) + abusePanel(n) : "") +
-    `<div class="agent-steps">
+    `${hasPermission("nodes") ? `<div class="agent-steps">
       <section class="card"><small class="step">01 · 安装或重新绑定</small><h2>在被控宿主机执行</h2>
       <p>以 root 运行安装向导，选择原生或 Docker 模式。到达配对提示后再生成一次性配对码。</p>
       ${commandBox(agentCommand(), "install-command")}
       <div class="row agent-heading">${btn("新节点配对", "pair")}${n ? btn("重新绑定此节点", "rebind", n.id) : ""}</div></section>
       <section class="card"><small class="step">02 · 检查与维护</small><h2>本机维护命令</h2><p>在对应被控终端运行。诊断会核对本地实例和连接可见性，不会修改 Incus。</p>
       <small>检查采集环境</small>${commandBox("sudo iaudit probe", "probe-command")}<small>更新 Agent 并保留配对</small>${commandBox("sudo iaudit update", "update-command")}</section>
-    </div>
-    ${n ? `<section class="card"><div class="row capacity-heading">${head("容器业务备份 · 独立 WebDAV")}<div class="spacer"></div>${tag("本机手动","gray")}</div><p>在被控宿主机配置专用目录和凭据，不复用主控审计数据库备份。下方命令用于本机手动备份；远程请求及其状态在实例详情中查看。</p><div class="agent-steps"><div><small>初次独立配置（均需 Agent 更新）</small>${commandBox("sudo iaudit container-backup-config", "backup-config-command")}</div><div><small>查询本机独立配置与最近一次运行回执（不显示凭据）</small>${commandBox("sudo iaudit container-backup-status", "backup-status-command")}</div></div><small>在「节点与实例 → 实例详情」复制身份绑定的备份命令。最近一次本机运行回执包含各阶段、结果、时间戳及可用时的归档大小与 SHA-256；并非主控任务状态，也不代表上传后已验证可恢复。安全停机、快照、导出和恢复操作由本机确认；本机回执与远程请求状态分别显示。</small>${backupReceipt(n)}</section>` : ""}
+    </div>` : ""}
+    ${n && hasPermission("backup") ? `<section class="card"><div class="row capacity-heading">${head("容器业务备份 · 独立 WebDAV")}<div class="spacer"></div>${tag("本机手动","gray")}</div><p>在被控宿主机配置专用目录和凭据，不复用主控审计数据库备份。下方命令用于本机手动备份；远程请求及其状态在实例详情中查看。</p><div class="agent-steps"><div><small>初次独立配置（均需 Agent 更新）</small>${commandBox("sudo iaudit container-backup-config", "backup-config-command")}</div><div><small>查询本机独立配置与最近一次运行回执（不显示凭据）</small>${commandBox("sudo iaudit container-backup-status", "backup-status-command")}</div></div><small>在「节点与实例 → 实例详情」复制身份绑定的备份命令。最近一次本机运行回执包含各阶段、结果、时间戳及可用时的归档大小与 SHA-256；并非主控任务状态，也不代表上传后已验证可恢复。安全停机、快照、导出和恢复操作由本机确认；本机回执与远程请求状态分别显示。</small>${backupReceipt(n)}</section>` : ""}
     ${pending.length ? `<section class="card">${head("待使用的配对码")}${pending.map((p,i)=>`<div class="line row"><b>${esc(p.name)}</b><small>有效至 ${date(p.expires)}</small><div class="spacer"></div>${btn("取消配对码", "cancelPair", i, "danger")}</div>`).join("")}</section>` : ""}
-    ${n ? `<section class="card"><div class="row agent-heading"><h2>卸载与解绑 · ${esc(n.name)}</h2><div class="spacer"></div>${btn("解除绑定", "revoke", n.id, "danger")}</div>
+    ${n && hasPermission("nodes") ? `<section class="card"><div class="row agent-heading"><h2>卸载与解绑 · ${esc(n.name)}</h2><div class="spacer"></div>${btn("解除绑定", "revoke", n.id, "danger")}</div>
     <p>先在被控终端卸载 Agent，再解除绑定。主控会撤销令牌并移除当前快照，保留历史记录。不会删除或停止 Incus 实例。</p>
     ${commandBox("sudo iaudit uninstall-agent", "remove-command")}<small>重新绑定和卸载命令需要 Agent 0.3.0 及以上版本。旧版请先更新。</small></section>` : ""}`;
 }
@@ -1732,6 +1785,7 @@ function events() {
     <div class="toolbar risk-filters"><input id="event-search" aria-label="搜索事件" placeholder="搜索编号、实例或证据" value="${esc(eventQuery)}"><select id="event-node" aria-label="节点">${options(nodes,eventNode)}</select><select id="severity" aria-label="风险等级">${options({ "": "全部等级", 中风险: "中风险", 高风险: "高风险" }, severity)}</select><select id="event-kind" aria-label="风险事件">${options({"": "全部风险事件", ...alertKinds}, eventKind)}</select><select id="phase" aria-label="处理状态">${options({ "": "全部状态", active: "待处理", acked: "已确认", closed: "已恢复", identity_changed: "实例身份变化", disabled: "已停用" }, phase)}</select></div><div id="event-list">${eventRows(rows)}</div></section>`;
 }
 function inspectionReason(n, r, dashboard = state) {
+  if (!hasPermission("audit", dashboard)) return "需要 AI 审计与进程证据权限。";
   if (dashboard.demo) return "演示模式不执行进程取证。";
   if (!n.online || r.status !== "Running") return "仅在线节点的 Running 实例可采集进程快照。";
   if (r.inspect_capable !== true) return "Agent 版本过旧、未授权进程取证或实例不支持。";
@@ -1761,7 +1815,7 @@ function review(i) {
     <div class="audit-focus"><b id="preset-title"></b><small id="preset-description"></small><details><summary>查看本次预设提示词</summary><p id="preset-prompt"></p></details></div>
     <div id="review-capability" class="note" role="status"></div><p id="review-privacy"></p><small>报告及规则信号仅作参考，不等于违规，不自动处置。可能产生 API 费用。</small>
     <div class="inspection-progress" role="status" aria-live="polite" hidden></div>
-    ${state.services.ai ? '<button class="primary" type="submit">采集并生成报告</button>' : '<div class="note">请先在「系统设置 → OpenAI 兼容审计」启用并配置模型。</div>'}</form>`);
+    ${state.services.ai ? '<button class="primary" type="submit">采集并生成报告</button>' : '<div class="note">请先由全权管理员在「系统设置 → OpenAI 兼容审计」启用并配置模型。</div>'}</form>`);
   const f = $("#review");
   f.auditTargets = list;
   f.auditPresets = presets;
@@ -1974,7 +2028,7 @@ function paintEvidence(panel, e) {
 }
 async function loadReportEvidence(button, id) {
   const panel = button.closest(".report-evidence"), out = panel.querySelector(".evidence-body");
-  if (button.disabled || panel.dataset.loaded) return;
+  if (!hasPermission("audit") || button.disabled || panel.dataset.loaded) return;
   button.disabled = true;
   button.textContent = "读取证据中…";
   try {
@@ -2030,7 +2084,7 @@ const normalizedBase = value => (value || "").trim().replace(/\/+$/, "");
 const presetFor = base => Object.entries(aiPresets).find(([id, p]) => id !== "custom" && p.base === normalizedBase(base))?.[0] || "custom";
 async function loadAIIntegration() {
   const panel = $("#ai-config");
-  if (!panel) return;
+  if (!panel || !hasPermission(SUPERUSER)) return;
   panel.innerHTML = '<p role="status">正在读取 AI 配置…</p>';
   try {
     const reply = await api("integrations");
@@ -2211,7 +2265,7 @@ function policyPanel(c) {
     <form id="policies"><div class="fields">${Object.entries(alertKinds).map(([kind, label]) =>
       `<label>${label}${["memory_pct", "src_count", "dst_count", "rate_limit"].includes(kind) ? "（默认关闭）" : kind === "subnet_scan" ? "（默认仅站内）" : ""}<select name="alert_${kind}">${options(modes, String(c["alert_"+kind]))}</select></label>`
     ).join("")}</div>
-    <div class="row line"><small>${state.services.tg ? "Telegram 同时推送告警与恢复消息。" : "Telegram 尚未配置。可先保存策略，再到下方外部服务配置机器人。"}</small><div class="spacer"></div><button class="primary">保存通知策略</button></div></form></section>`;
+    <div class="row line"><small>${state.services.tg ? "Telegram 同时推送告警与恢复消息。" : "Telegram 尚未配置。可先保存策略，再由全权管理员配置机器人。"}</small><div class="spacer"></div><button class="primary">保存通知策略</button></div></form></section>`;
 }
 function restoreGuide() {
   showDetail("恢复备份", "在主控终端执行 · 会替换当前数据库", `
@@ -2251,6 +2305,7 @@ function manageStorage() {
     result.textContent = "正在统计…";
     $("#modal .error").hidden = true;
     try {
+      if (!hasPermission("data")) throw permissionDenied();
       const data = await api("storage",scope);
       if (id !== sequence || !result.isConnected) return;
       scope.end = data.end;
@@ -2269,28 +2324,123 @@ function manageStorage() {
   };
   form.requestSubmit();
 }
+function systemSettings(c) {
+  return policyPanel(c) + `<section class="card">${head("告警阈值与保留策略")}<form id="config"><div class="fields">${Object.entries(fields)
+    .map(([k, v]) => `<label>${v}<input type="number" required name="${k}" value="${c[k]}" min="${k === "backup_hours" ? 0 : 1}" ${k === "subnet_scan" ? 'max="256"' : ""}></label>`).join("")}
+    </div><div class="row line"><p>套餐占用取可识别的 CPU、单网卡上下行配额占用中的最大值。</p><div class="spacer"></div><button class="primary">保存设置</button></div></form></section>`;
+}
+function integrationSettings(c) {
+  return `<section class="card ai-card"><div class="ai-card-header row"><h2>OpenAI 兼容审计</h2><div class="spacer"></div><span class="ai-card-status badge gray">读取中</span>${icon("audit", 21)}</div><div id="ai-config"></div></section>
+    <section class="card">${head("外部服务")}<div class="list">${Object.entries(integrations).map(([id, info]) =>
+      `<div class="line row service-row"><div><b>${info.title}</b><small>${info.summary}</small>${id === "tg" ? `<small>待发送 ${unit(state.tg_queue?.pending)} · 累计过期未送达 ${unit(c.tg_expired_count || 0)}${state.tg_queue?.oldest ? " · 最早 " + date(state.tg_queue.oldest) : ""}</small>` : ""}</div><div class="spacer"></div>${tag(state.services[id] ? "已配置" : "未配置", state.services[id] ? "" : "gray")}${btn(state.services[id] ? "编辑" : "配置", "integration", id)}</div>`
+    ).join("")}</div></section>`;
+}
+function dataSettings(c) {
+  const canBackup = hasPermission("backup"), canManageData = hasPermission("data");
+  if (!canBackup && !canManageData) return "";
+  return `<section class="card">${head("数据管理")}
+    ${canBackup ? `<div class="row line"><div><b>上传一致性快照</b><small>上次成功：${c.backup_ts ? date(c.backup_ts) : "暂无记录"}</small>${state.services.dav ? "" : '<small>尚未配置 WebDAV，需由全权管理员配置。</small>'}</div><div class="spacer"></div>${state.services.dav ? btn("立即备份", "backup") : btn("配置 WebDAV", "integration", "dav")}</div>
+      <div class="row line"><div><b>恢复数据库</b><small>本地备份与 WebDAV 归档的恢复步骤、换机与回退。</small></div><div class="spacer"></div>${btn("恢复指引", "restoreGuide")}</div>` : ""}
+    ${canManageData ? `<div class="row line"><div><b>历史数据管理</b><small>查看占用与记录数，按节点和时间范围预览后清理。</small></div><div class="spacer"></div>${btn("查看与清理", "purge")}</div>` : ""}</section>`;
+}
 function settings() {
-  const c = state.settings;
-  return (
-    title("管理告警、通知、数据保留和外部服务。") +
-    `<section class="card preferences"><label class="row"><b>深色模式</b><input type="checkbox" role="switch" id="night" ${document.documentElement.dataset.theme === "dark" ? "checked" : ""}></label><label class="row"><div><b>自动刷新</b><small>每 5 秒更新页面，不改变节点采样周期</small></div><input type="checkbox" role="switch" id="auto" ${localStorage.pause === "yes" ? "" : "checked"}></label></section>${policyPanel(c)}<section class="card">${head("告警阈值与保留策略")}<form id="config"><div class="fields">${Object.entries(
-      fields,
-    )
-      .map(
-        ([k, v]) =>
-          `<label>${v}<input type="number" required name="${k}" value="${c[k]}" min="${k === "backup_hours" ? 0 : 1}" ${k === "subnet_scan" ? 'max="256"' : ""}></label>`,
-      )
-      .join(
-        "",
-      )}</div><div class="row line"><p>套餐占用取可识别的 CPU、单网卡上下行配额占用中的最大值。</p><div class="spacer"></div><button class="primary">保存设置</button></div></form></section>
-  <section class="card ai-card"><div class="ai-card-header row"><h2>OpenAI 兼容审计</h2><div class="spacer"></div><span class="ai-card-status badge gray">读取中</span>${icon("audit", 21)}</div><div id="ai-config"></div></section>
-  <section class="card">${head("外部服务")}<div class="list">${Object.entries(integrations).map(([id, info]) =>
-    `<div class="line row service-row"><div><b>${info.title}</b><small>${info.summary}</small>${id === "tg" ? `<small>待发送 ${unit(state.tg_queue?.pending)} · 累计过期未送达 ${unit(c.tg_expired_count || 0)}${state.tg_queue?.oldest ? " · 最早 " + date(state.tg_queue.oldest) : ""}</small>` : ""}</div><div class="spacer"></div>${tag(state.services[id] ? "已配置" : "未配置", state.services[id] ? "" : "gray")}${btn(state.services[id] ? "编辑" : "配置", "integration", id)}</div>`
-  ).join("")}</div></section>
-  <section class="card">${head("数据管理")}<div class="row line"><div><b>上传一致性快照</b><small>上次成功：${c.backup_ts ? date(c.backup_ts) : "暂无记录"}</small></div><div class="spacer"></div>${state.services.dav ? btn("立即备份", "backup") : btn("配置 WebDAV", "integration", "dav")}</div><div class="row line"><div><b>恢复数据库</b><small>本地备份与 WebDAV 归档的恢复步骤、换机与回退。</small></div><div class="spacer"></div>${btn("恢复指引", "restoreGuide")}</div>
-  <div class="row line"><div><b>历史数据管理</b><small>查看占用与记录数，按节点和时间范围预览后清理。</small></div><div class="spacer"></div>${btn("查看与清理", "purge")}</div></section>
-  <section class="card">${head("最近操作")}${state.logs.map((r) => `<div class="line row"><small>${date(r.ts)}</small>${esc(r.action)}</div>`).join("") || empty("暂无操作记录")}</section>`
-  );
+  const c = state.settings, full = hasPermission(SUPERUSER);
+  return title("调整显示偏好；系统、数据和外部服务操作按账号权限开放。") +
+    `<section class="card preferences"><label class="row"><b>深色模式</b><input type="checkbox" role="switch" id="night" ${document.documentElement.dataset.theme === "dark" ? "checked" : ""}></label><label class="row"><div><b>自动刷新</b><small>每 5 秒更新页面，不改变节点采样周期</small></div><input type="checkbox" role="switch" id="auto" ${localStorage.pause === "yes" ? "" : "checked"}></label></section>` +
+    (full ? `<section class="card row administrator-toolbar"><div><h2>管理员账号</h2><small>添加、删除管理员，或编辑权限和重置密码。</small></div><div class="spacer"></div>${btn("管理账号", "administrators", "", "primary")}</section>` : "") +
+    (hasPermission("settings") ? systemSettings(c) : "") +
+    (full ? integrationSettings(c) : "") + dataSettings(c) +
+    `<section class="card">${head("最近操作")}${state.logs.map((r) => `<div class="line row"><small>${date(r.ts)}</small>${esc(r.action)}</div>`).join("") || empty("暂无操作记录")}</section>`;
+}
+
+const lastSuperuser = (listing, account) => account?.superuser === true &&
+  !listing.administrators.some(a => a.superuser === true && a.username !== account.username);
+function paintAdministrators(listing, notice = "") {
+  const labels = new Map(listing.permissions.map(({id, label}) => [id, label]));
+  show(`<div id="administrator-list"><div class="row administrator-toolbar"><h2>管理员账号</h2><div class="spacer"></div>${btn("添加管理员", "createAdministrator", "", "primary")}</div>
+    <p>所有账号均可查看监控。全权管理员可使用全部功能并管理其他账号。</p>
+    ${notice ? `<p class="note" role="status">${esc(notice)}</p>` : ""}
+    <div class="list">${listing.administrators.map(a => `<div class="line row administrator-row">
+      <div class="administrator-name"><b>${esc(a.username)}</b>${a.username === state.administrator.username ? tag("当前账号", "gray") : ""}
+      <small>${a.superuser ? "全权管理员" : a.permissions.length ? esc(a.permissions.map(id => labels.get(id) || id).join("、")) : "监控只读"}</small></div>
+      <div class="row administrator-actions">${btn("编辑", "editAdministrator", a.username)}${lastSuperuser(listing, a) ?
+        '<button type="button" class="danger" disabled title="必须保留至少一个全权管理员">删除</button>' : btn("删除", "deleteAdministrator", a.username, "danger")}</div>
+    </div>`).join("") || empty("暂无管理员")}</div>
+    <small>必须保留至少一个全权管理员。修改权限、重置密码或删除账号会使受影响账号的已有会话失效。</small></div>`);
+  $("#administrator-list").listing = listing;
+}
+async function loadAdministrators() {
+  show('<div id="administrator-loading"><h2>管理员账号</h2><p role="status">正在读取账号列表…</p></div>');
+  const panel = $("#administrator-loading");
+  try {
+    const listing = await api("administrators");
+    if (modal.open && panel.isConnected && hasPermission(SUPERUSER)) paintAdministrators(listing);
+  } catch (err) {
+    if (modal.open && panel.isConnected) {
+      panel.innerHTML = `<h2>管理员账号</h2>${btn("重试", "administrators")}`;
+      failure(err);
+    }
+  }
+}
+function editAdministrator(action, username) {
+  const listing = $("#administrator-list")?.listing;
+  if (!listing) return;
+  const account = listing.administrators.find(a => a.username === username), create = action === "create";
+  if (!account && !create) return;
+  const current = account?.username === state.administrator.username;
+  const onlyFull = lastSuperuser(listing, account);
+  if (action === "delete") {
+    if (onlyFull) return;
+    show(`<h2>删除管理员</h2><p>确定删除 <b>${esc(account.username)}</b>？此操作无法撤销，其已有会话将立即失效。</p>
+      ${current ? '<p class="note">这是当前登录的账号。删除后，你将需要使用其他账号登录。</p>' : ""}
+      <form id="administrator-form"><div class="row administrator-actions">${btn("返回列表", "administrators")}<button type="submit" class="danger">确认删除</button></div></form>`);
+  } else {
+    const granted = new Set(account?.permissions || []);
+    show(`<h2>${create ? "添加管理员" : "编辑管理员"}</h2><form id="administrator-form">
+      ${create ? '<label>用户名<input name="username" autocomplete="off" autocapitalize="none" spellcheck="false" required pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]{0,31}" maxlength="32" placeholder="例如：operator"></label><small>1–32 个字母、数字、点、连字符或下划线，以字母或数字开头。不区分大小写。</small>' : `<p>账号：<b>${esc(account.username)}</b></p>`}
+      <label class="row administrator-checkbox"><input name="superuser" type="checkbox" ${account?.superuser ? "checked" : ""} ${onlyFull ? "disabled" : ""}>全权管理员</label>
+      ${onlyFull ? '<small>这是唯一的全权管理员，不能取消全权权限。</small>' : ""}
+      <fieldset class="administrator-permissions" ${account?.superuser ? "disabled" : ""}><legend>指定权限（全权管理员自动获得全部权限）</legend>
+      ${listing.permissions.map(({id, label}) => `<label class="row administrator-checkbox"><input name="permission" type="checkbox" value="${esc(id)}" ${granted.has(id) ? "checked" : ""}>${esc(label)}</label>`).join("")}</fieldset>
+      <label>${create ? "初始密码" : "新密码（可选）"}<input name="password" type="password" autocomplete="new-password" minlength="16" maxlength="1024" ${create ? "required" : 'placeholder="留空保留原密码"'}></label>
+      <small>密码至少 16 个字符。${current ? "修改当前账号的权限或密码后需要重新登录。" : "修改权限或密码会使该账号的已有会话失效。"}</small>
+      <div class="row administrator-actions">${btn("返回列表", "administrators")}<button type="submit" class="primary">${create ? "添加管理员" : "保存修改"}</button></div></form>`);
+    const f = $("#administrator-form");
+    f.elements.superuser.onchange = () => { f.querySelector("fieldset").disabled = f.elements.superuser.checked; };
+  }
+  const f = $("#administrator-form");
+  f.changeAction = action;
+  f.accountName = account?.username;
+}
+async function submitAdministrator(f) {
+  if (f.busy) return;
+  const submit = f.querySelector('button[type="submit"]'), back = f.querySelector('[data-action="administrators"]');
+  const action = f.changeAction, username = f.accountName ?? f.elements.username.value.trim();
+  const self = username === state.administrator.username;
+  const payload = {action, username};
+  if (action !== "delete") {
+    payload.superuser = f.elements.superuser.checked;
+    payload.permissions = new FormData(f).getAll("permission");
+    if (action === "create" || f.elements.password.value !== "") payload.password = f.elements.password.value;
+  }
+  f.busy = submit.disabled = back.disabled = true;
+  $("#modal .error").hidden = true;
+  try {
+    const listing = await api("administrators", payload);
+    const notice = {create: "管理员已添加。", update: "管理员已更新。", delete: "管理员已删除。"}[action];
+    if (self && state) {
+      modal.close();
+      await refresh();
+      if (!state) $("#error").textContent = `${notice}当前会话已失效，请重新登录。`;
+      else toast(notice);
+    } else if (modal.open && f.isConnected && hasPermission(SUPERUSER)) {
+      paintAdministrators(listing, notice);
+    } else if (state) toast(notice);
+  } catch (err) {
+    if (state) failure(err);
+  } finally {
+    f.busy = submit.disabled = back.disabled = false;
+  }
 }
 function form(name, title, body, submit) {
   show(
@@ -2340,10 +2490,19 @@ document.addEventListener("click", async (e) => {
   if (!state) return;
   const n = state.nodes.find((n) => n.id === +id);
   try {
+    if (!hasPermission(actionPermissions[action])) throw permissionDenied();
     switch (action) {
       case "logout":
         await api("logout", {});
         location.reload();
+        return;
+      case "administrators":
+        await loadAdministrators();
+        return;
+      case "createAdministrator":
+      case "editAdministrator":
+      case "deleteAdministrator":
+        editAdministrator({createAdministrator: "create", editAdministrator: "update", deleteAdministrator: "delete"}[action], id);
         return;
       case "policyPage":
         go("settings");
@@ -2527,6 +2686,9 @@ document.addEventListener("click", async (e) => {
 document.addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target, formId = f.getAttribute("id");
+  if (formId !== "sign" && !state) return;
+  if (!hasPermission(formPermissions[formId])) return failure(permissionDenied());
+  if (formId === "administrator-form") return submitAdministrator(f);
   if (formId === "remote-backup-form") return submitRemoteBackup(f);
   if (formId === "maintenance-form" || formId === "instance-meta-form") return submitAnnotation(f, e.submitter);
   const d = Object.fromEntries(new FormData(f)),
@@ -2542,8 +2704,8 @@ document.addEventListener("submit", async (e) => {
   try {
     switch (formId) {
       case "sign":
-        await api("login", d);
-        f.reset();
+        await api("login", {username: d.username.trim(), password: d.password});
+        f.elements.password.value = "";
         $("#error").textContent = "";
         break;
       case "rename":

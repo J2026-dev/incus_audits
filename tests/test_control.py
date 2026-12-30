@@ -293,7 +293,7 @@ class API(unittest.TestCase):
                 report = dict(instances=[instance], version='test', arch='test', sampled=s.now())
                 cmd = dict(id=1, target='p/ct', uuid=uid, action='ban', confirm='p/ct')
                 request('control', 401, cmd, admin=True)
-                request('login', 200, {'password': 'test'}, admin=True)
+                request('login', 200, {'username': 'incus', 'password': 'test'}, admin=True)
                 tokens = [request('enroll', 200, {}, token=request('pair', 200, {'name': name}, admin=True)['code'])['token']
                           for name in ('one', 'two')]
                 old = dict(report, instances=[dict(project='p', name='ct', status='Running')])

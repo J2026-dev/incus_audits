@@ -497,7 +497,7 @@ class API(unittest.TestCase):
                     conn.close()
 
             try:
-                post('login', 200, dict(password='test'))
+                post('login', 200, dict(username='incus', password='test'))
                 post('report', 200, payload, agent=True)
                 create = dict(id=1, target='p/ct', uuid=uid)
                 post('inspection', 400, create)
@@ -550,7 +550,7 @@ class API(unittest.TestCase):
                 uid = str(uuid4())
                 create = dict(id=1, target='p/ct', uuid=uid)
                 request('inspection', 401, create, admin=True)
-                request('login', 200, {'password': 'test'}, admin=True)
+                request('login', 200, {'username': 'incus', 'password': 'test'}, admin=True)
                 tokens = [request('enroll', 200, {}, token=request('pair', 200, {'name': name}, admin=True)['code'])['token']
                           for name in ('one', 'two')]
                 payload = dict(instances=[dict(project='p', name='ct', status='Running', uuid=uid,

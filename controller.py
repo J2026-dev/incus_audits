@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sys
 import tempfile
 import threading
 from urllib.parse import urlsplit
@@ -19,7 +20,7 @@ from audit import store as s
 from audit.services import Services
 from audit.geoip import GeoDB
 from audit.presets import public_presets
-from audit import VERSION, auth, control, inspection, integrations, storage, abuse, host_history, pool_history, maintenance, instance_meta
+from audit import VERSION, administrators, auth, control, inspection, integrations, storage, abuse, host_history, pool_history, maintenance, instance_meta
 
 
 # The shipped Compose deployment exposes only Caddy; its private web network is
@@ -31,6 +32,33 @@ from audit import VERSION, auth, control, inspection, integrations, storage, abu
 DEFAULT_PROXY_CIDRS = '127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7'
 AGENT_ROUTES = frozenset(('/api/v1/enroll', '/api/v1/report', '/api/v1/control/result', '/api/v1/inspection/result',
                           '/api/v1/backup/claim', '/api/v1/backup/result'))
+
+# Every browser POST other than login/logout has an explicit policy. None
+# means read-only monitoring. The Agent bearer protocol is separate.
+WEB_PERMISSIONS = {
+    'administrators': 'superuser', 'integrations': 'superuser',
+    'pair': 'nodes', 'rebind': 'nodes', 'pair/cancel': 'nodes', 'node': 'nodes',
+    'maintenance': 'nodes', 'instance-meta': 'nodes',
+    'ack': 'alerts', 'settings': 'settings', 'control': 'control', 'abuse/policy': 'control',
+    'inspection': 'audit', 'inspection/status': 'audit', 'audit/evidence': 'audit', 'audit': 'audit',
+    'backup': 'backup', 'backup/request': 'backup', 'storage': 'data', 'purge': 'data',
+    'abuse/coverage': None, 'host-history': None, 'pool-history': None, 'network': None,
+}
+
+
+def init_admins(path, config, password):
+    s.init(path)
+    with s.connect(path, True) as db:
+        administrators.bootstrap(db, config, password)
+
+
+def reset_admin_password(path, username, replacement):
+    # The root exec in Compose has no DAC override. It uses the existing DB
+    # credentials and does not need to read config.json (owned by the API user).
+    encoded = administrators.password_hash(replacement)
+    with s.connect(path, True) as db:
+        administrators.reset(db, username, encoded)
+        s.log(db, '主机 root 重置管理员密码 · ' + administrators.username(username))
 
 
 def authority(value, scheme):
@@ -54,27 +82,25 @@ def unique_fields(pairs):
 
 class Controller(ThreadingHTTPServer):
     def __init__(self, path, password, port, env=None, demo=False, bind='127.0.0.1'):
-        self.password = (env or {}).get('ADMIN_PASSWORD_HASH') or auth.encode(password)
+        env = env or {}
         self.trusted_proxies = tuple(ipaddress.ip_network(cidr.strip()) for cidr in
                                      (env or {}).get('TRUSTED_PROXY_CIDRS', DEFAULT_PROXY_CIDRS).split(',')
                                      if cidr.strip())
         self.proxy_token = (env or {}).get('IA_PROXY_TOKEN')
         if self.proxy_token is not None and (not isinstance(self.proxy_token, str) or not re.fullmatch(r'[0-9a-f]{64}', self.proxy_token)):
             raise ValueError('Invalid internal proxy credential')
-        if not auth.valid(self.password):
-            raise ValueError('Invalid administrator password hash')
         self.path = path
         self.demo = demo
         self.lock = threading.Lock()
         self.login_lock = threading.Lock()
         self.failures = deque(maxlen=20)
         self.sessions = {}
-        s.init(path)
+        init_admins(path, env, password)
         self.geo = GeoDB((env or {}).get('GEOIP_DIR'))
         self.services = Services(path, {} if demo else env, geo=self.geo)
         super().__init__((bind, port), Handler)
 
-    def login(self, password):
+    def login(self, username, password):
         # Serialize costly password verification without holding the session lock
         # or accumulating a queue of unauthenticated PBKDF2 work.
         if not self.login_lock.acquire(blocking=False):
@@ -84,20 +110,29 @@ class Controller(ThreadingHTTPServer):
             if len(self.failures) == 20 and self.failures[0] > ts - 60:
                 raise s.Denied
             try:
-                valid = auth.verify(self.password, password)
+                name = administrators.username(username)
+            except ValueError:
+                name = None
+            with s.connect(self.path) as db:
+                row = administrators.account(db, name) if name else None
+            try:
+                valid = auth.verify(row['password_hash'] if row else administrators.DUMMY_HASH, password)
             except UnicodeError:
                 valid = False
-            if not valid:
+            if not row or not valid:
                 self.failures.append(ts)
                 raise s.Denied
             self.failures.clear()
             with self.lock:
                 ts = s.now()
-                self.sessions = {k: t for k, t in self.sessions.items() if t > ts}
-                if len(self.sessions) >= 32:
+                self.sessions = {k: entry for k, entry in self.sessions.items() if entry[0] > ts}
+                own = [k for k, entry in self.sessions.items() if entry[1] == row['id']]
+                if len(own) >= 16:
+                    del self.sessions[own[0]]
+                if len(self.sessions) >= 512:
                     del self.sessions[next(iter(self.sessions))]
                 sid = secrets.token_urlsafe(32)
-                self.sessions[sid] = ts + 43200
+                self.sessions[sid] = (ts + 43200, row['id'], row['revision'])
                 return sid
         finally:
             self.login_lock.release()
@@ -188,13 +223,22 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def session(self):
+    def session_id(self):
         c = SimpleCookie(self.single_header('Cookie', ''))
         sid = c['ia'].value if 'ia' in c else ''
         with self.server.lock:
-            if self.server.sessions.get(sid, 0) <= s.now():
-                raise s.Denied
-        return sid
+            entry = self.server.sessions.get(sid)
+        if not entry or entry[0] <= s.now():
+            raise s.Denied
+        return sid, entry
+
+    def session(self, db, needed=None):
+        _, (_, ident, revision) = self.session_id()
+        row = administrators.current(db, ident, revision)
+        if not row:
+            raise s.Denied
+        administrators.authorize(row, needed)
+        return row
 
     def dispatch(self):
         app = self.server
@@ -208,15 +252,26 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send({'ok': True})
             if path == '/api/v1/integrations':
                 self.same_origin()
-                self.session()
+                with s.connect(app.path) as db:
+                    self.session(db, 'superuser')
                 return self.send(integrations.public(app.services.env))
+            if path == '/api/v1/administrators':
+                self.same_origin()
+                with s.connect(app.path) as db:
+                    self.session(db, 'superuser')
+                    result = administrators.listing(db)
+                return self.send(result)
             if path == '/api/v1/dashboard':
                 self.same_origin()
-                self.session()
                 with s.connect(app.path) as db:
+                    account = administrators.public(self.session(db), effective=True)
                     state = s.dashboard(db)
+                if 'audit' not in account['permissions']:
+                    state['reports'] = []
+                if 'nodes' not in account['permissions']:
+                    state['pending'] = []
                 return self.send(dict(state, services=app.services.enabled, version=VERSION, demo=app.demo,
-                                      audit_presets=public_presets()))
+                                      audit_presets=public_presets(), administrator=account))
             return self.send({}, 404)
         limits = {'/api/v1/report': 8 * 1024 * 1024, '/api/v1/integrations': 32768,
                   '/api/v1/inspection/result': inspection.MAX_RESULT_BYTES,
@@ -239,7 +294,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise s.Denied
             self.same_origin()
             if path != '/api/v1/login':
-                self.session()
+                if raw is None:
+                    with s.connect(app.path) as db:
+                        self.session(db, WEB_PERMISSIONS.get(path.removeprefix('/api/v1/')))
+                else:
+                    self.session_id()
         if raw is None:
             raw = self.rfile.read(size)
         s.require(len(raw) == size)
@@ -264,13 +323,28 @@ class Handler(BaseHTTPRequestHandler):
                     result = inspection.result(db, bearer[7:], data)
             return self.send(result)
         if path == '/api/v1/login':
-            return self.send({}, cookie=app.login(data['password']))
-        # The session may have expired or been revoked while reading the body.
-        sid = self.session()
+            return self.send({}, cookie=app.login(data.get('username'), data.get('password')))
         if path == '/api/v1/logout':
+            sid, _ = self.session_id()
             with app.lock:
                 app.sessions.pop(sid, None)
             return self.send({}, cookie='')
+        route = path.removeprefix('/api/v1/')
+        if path != '/api/v1/' + route or route not in WEB_PERMISSIONS:
+            return self.send({}, 404)
+        permission = WEB_PERMISSIONS[route]
+        # Check the live account after reading the request. For local writes,
+        # re-check in the write transaction to serialize against role changes.
+        with s.connect(app.path) as db:
+            self.session(db, permission)
+        if path == '/api/v1/administrators':
+            prepared = administrators.prepare_change(data)
+            with s.connect(app.path, True) as db:
+                actor = self.session(db, permission)
+                action, name = administrators.change(db, prepared)
+                s.log(db, f"{action} · {name} · 操作账号 {actor['username']}")
+                result = administrators.listing(db)
+            return self.send(result)
         if path == '/api/v1/integrations':
             s.require(not app.demo, '演示模式不保存凭据，也不会连接外部服务')
             return self.send(app.services.configure(data))
@@ -309,6 +383,7 @@ class Handler(BaseHTTPRequestHandler):
             result['name'] = app.services.backup()
         else:
             with s.connect(app.path, True) as db:
+                self.session(db, permission)
                 if path == '/api/v1/pair':
                     result['code'] = s.issue(db, data['name'])
                 elif path == '/api/v1/rebind':
@@ -351,6 +426,8 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         try:
             self.dispatch()
+        except administrators.Forbidden:
+            self.send({'error': '当前管理员没有执行此操作的权限'}, 403)
         except s.Denied:
             self.send({'error': '认证失败或登录过期，请稍后重试'}, 401)
         except (KeyError, TypeError, ValueError, CookieError, IndexError, RecursionError) as exc:
@@ -370,8 +447,11 @@ def main():
     parser.add_argument('--bind', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=9786)
     parser.add_argument('--demo', action='store_true')
+    parser.add_argument('--reset-admin-password', metavar='USERNAME')
     args = parser.parse_args()
     os.umask(0o077)
+    if args.reset_admin_password is not None and (args.demo or getattr(os, 'geteuid', lambda: -1)() != 0):
+        parser.error('Password reset requires root on the controller host')
     if args.demo:
         temp = tempfile.TemporaryDirectory()
         database = Path(temp.name) / 'preview.sqlite3'
@@ -381,12 +461,20 @@ def main():
         database = None
         if not os.getenv('PGDATABASE'):
             parser.error('PostgreSQL configuration is required')
+        if args.reset_admin_password is not None:
+            try:
+                replacement = sys.stdin.buffer.readline(4098).decode('utf8').removesuffix('\n')
+                reset_admin_password(database, args.reset_admin_password, replacement)
+            except ValueError as exc:
+                parser.exit(1, f'密码重置失败：{exc}\n')
+            print('管理员密码已重置，该账号的旧会话已失效。')
+            return
         config = dict(os.environ)
         if config.get('CONFIG_FILE'):
             config.update(json.loads(Path(config['CONFIG_FILE']).read_text(encoding='utf8')))
         password = config.get('ADMIN_PASSWORD', '')
-        if not auth.valid(config.get('ADMIN_PASSWORD_HASH')) and len(password) < 16:
-            parser.error('Set ADMIN_PASSWORD (16+ characters) before starting')
+        if len(password) < 16:
+            password = ''
     with Controller(database, password, args.port, {} if args.demo else config, args.demo, args.bind) as app:
         if args.demo:
             from audit.demo import seed

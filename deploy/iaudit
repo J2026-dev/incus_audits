@@ -324,9 +324,9 @@ PY
         [[ $mode == controller ]] || { echo '该命令仅限主控'; exit 1; }
         case $cmd in
             passwd)
-                python3 -B -m deploy.wizard "$conf" passwd
-                "${dc[@]}" up -d --force-recreate --wait --no-deps api
-                echo '管理员密码已更新，所有旧登录会话已失效。';;
+                [[ $# -le 2 ]] || { echo '用法：sudo iaudit passwd [用户名]' >&2; exit 1; }
+                python3 -B -m deploy.wizard "$conf" passwd "${@:2}"
+                echo '管理员密码已更新。';;
             config)
                 python3 -B -m deploy.wizard "$conf"
                 "${dc[@]}" up -d --force-recreate --wait --no-deps api frontend;;
@@ -335,7 +335,8 @@ PY
                 install -m 700 -d "$dest"
                 path=$(mktemp "$dest/ia-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX.dump")
                 "${dc[@]}" exec -T postgres pg_dump -U postgres -d incusaudits -Fc --no-owner --no-acl --exclude-table-data=public.pairing --exclude-table-data=public.outbox --exclude-table-data=public.commands --exclude-table-data=public.inspection_jobs --exclude-table-data=public.abuse_observations --exclude-table-data=public.backup_latest --exclude-table-data=public.maintenance_holds \
-                    --exclude-table-data=public.remote_backup_workers --exclude-table-data=public.remote_backup_jobs > "$path"
+                    --exclude-table-data=public.remote_backup_workers --exclude-table-data=public.remote_backup_jobs \
+                    --exclude-table=public.administrators > "$path"
                 "${dc[@]}" exec -T postgres pg_restore --list < "$path" >/dev/null
                 echo "备份已验证：$path";;
             dav)
@@ -371,6 +372,6 @@ PY
         echo '仅被控手动发布: sudo iaudit container-backup-publish-status | container-backup-unpublish-status'
         echo '仅被控: sudo iaudit remote-backup-enable | remote-backup-disable（默认关闭，启用需本机确认）'
         echo 'Docker 被控: iaudit storage-meta-enable | storage-meta-disable'
-        echo '仅主控: iaudit config | passwd | backup | dav | restore [/绝对路径.dump]'
+        echo '仅主控: iaudit config | iaudit passwd [用户名] | iaudit backup | iaudit dav | iaudit restore [/绝对路径.dump]'
         exit 1;;
 esac

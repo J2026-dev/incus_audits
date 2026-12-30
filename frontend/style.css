@@ -1379,3 +1379,15 @@ dialog:has(.detail-scroll) {
   color: var(--ink);
 }
 .remote-backup-consent input { width: 20px; height: 20px; margin: 0; padding: 0; accent-color: var(--blue); }
+
+/* Session identity and administrator management. */
+#workspace header > div:first-child { min-width: 0; }
+#session-account { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.administrator-toolbar, .administrator-row, .administrator-actions { flex-wrap: wrap; }
+.administrator-name { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.administrator-name .badge { margin-inline-start: 8px; }
+.administrator-permissions { display: grid; gap: 8px; min-width: 0; margin: 0; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.administrator-permissions:disabled { opacity: .65; }
+.administrator-permissions legend { padding: 0 4px; color: var(--dim); }
+#modal .administrator-checkbox { display: flex; align-items: center; gap: 8px; }
+#modal .administrator-checkbox input { flex: none; width: auto; margin: 0; }

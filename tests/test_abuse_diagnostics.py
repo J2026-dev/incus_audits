@@ -281,7 +281,7 @@ class AbuseDiagnostics(unittest.TestCase):
                 csrf = {'X-Audit': '1'}
                 post(route, self.request, 401, **csrf)
                 post(route, self.request, 401, Authorization='Bearer ' + self.token, **csrf)
-                _, cookie = post('/api/v1/login', {'password': 'local-test-password'}, 200, **csrf)
+                _, cookie = post('/api/v1/login', {'username': 'incus', 'password': 'local-test-password'}, 200, **csrf)
                 self.assertIsNotNone(cookie)
                 admin = {'Cookie': cookie.split(';')[0]}
                 post(route, self.request, 401, **admin)

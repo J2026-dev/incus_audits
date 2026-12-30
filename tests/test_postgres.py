@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from audit import abuse, control, inspection, storage, host_history, pool_history, maintenance, instance_meta, remote_backup, store as s
+from audit import administrators, abuse, control, inspection, storage, host_history, pool_history, maintenance, instance_meta, remote_backup, store as s
 from audit.database import dump_postgres
 from audit.services import evidence, telegram_command
 from test_pool_history import pool, storage as pool_storage
@@ -28,7 +28,7 @@ from test_backup_projection import public_receipt
 EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations',
              'backup_latest', 'maintenance_holds', 'remote_backup_workers', 'remote_backup_jobs')
 TABLES = ('pairing', 'nodes', 'host_snapshot', 'host_samples', 'pool_samples', 'pool_series', 'samples', 'hourly', 'events',
-          'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases', 'remote_backup_workers', 'remote_backup_jobs')
+          'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases', 'remote_backup_workers', 'remote_backup_jobs', 'administrators')
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy' / 'iaudit'
 
 
@@ -66,6 +66,7 @@ class PostgreSQLBackupUnit(unittest.TestCase):
             self.assertIn(f'--exclude-table-data=public.{table}', args)
             self.assertNotIn(f'--exclude-table=public.{table}', args)
         self.assertIn('--format=custom', args)
+        self.assertIn('--exclude-table=public.administrators', args)
         self.assertTrue(dump.kwargs['check'])
         self.assertEqual(verify.args[0], ['pg_restore', '--list', 'test.dump'])
         self.assertTrue(verify.kwargs['check'])
@@ -80,6 +81,7 @@ class PostgreSQLBackupUnit(unittest.TestCase):
 
     def test_deploy_backup_restore_arguments(self):
         args = deploy_args('pg_dump', '-Fc')
+        self.assertIn('--exclude-table=public.administrators', args)
         for table in EPHEMERAL:
             self.assertIn(f'--exclude-table-data=public.{table}', args)
             self.assertNotIn(f'--exclude-table=public.{table}', args)
@@ -514,6 +516,42 @@ class PostgreSQL(unittest.TestCase):
             remote_backup.result(db,self.token,dict(id=job['id'],status='failed',error='preflight'))
         with s.connect(None) as db:
             self.assertEqual(db.execute('SELECT status FROM remote_backup_jobs WHERE id=?',(job['id'],)).fetchone()[0], 'failed')
+
+    def test_admin_writes_and_restore_preserve_local_accounts(self):
+        encoded = administrators.password_hash('postgres-qa-password')
+        with s.connect(None, True) as db:
+            administrators.bootstrap(db, {'ADMIN_PASSWORD_HASH': encoded}, '')
+            administrators.change(db, ('create', 'secondary', True, [], encoded))
+        concurrent = Barrier(2)
+
+        def remove(name):
+            concurrent.wait(timeout=10)
+            try:
+                with s.connect(None, True) as db:
+                    administrators.change(db, ('delete', name, None, None, None))
+            except ValueError:
+                return False
+            return True
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            self.assertCountEqual(workers.map(remove, ('incus', 'secondary')), [True, False])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'audit.dump'
+            dump_postgres(path)
+            listing = subprocess.check_output(['pg_restore', '--list', str(path)], text=True)
+            self.assertNotIn('administrators', listing)
+            # The target controller has its own credentials. A clean data restore
+            # must neither replace their hash/revision, nor import source accounts.
+            with patch.dict(os.environ, {'PGDATABASE': 'ia_restore'}):
+                s.init(None)
+                with s.connect(None, True) as db:
+                    administrators.bootstrap(db, {'ADMIN_USERNAME': 'recovery', 'ADMIN_PASSWORD_HASH': encoded}, '')
+                    before = dict(administrators.account(db, 'recovery'))
+            args = disposable_db_args(deploy_args('pg_restore', '--clean'), 'ia_restore')
+            subprocess.run(['pg_restore', *args, str(path)], check=True, timeout=45)
+            with patch.dict(os.environ, {'PGDATABASE': 'ia_restore'}), s.connect(None) as db:
+                self.assertEqual(dict(administrators.account(db, 'recovery')), before)
+                self.assertEqual(len(administrators.listing(db)['administrators']), 1)
 
     def test_backup_and_restore_never_replay_commands(self):
         self.seed_control()

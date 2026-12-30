@@ -1,6 +1,6 @@
 # HTTP 协议 v1
 
-所有业务接口以 `/api/v1` 开头，使用 UTF-8 JSON；时间戳为 Unix 秒，容量和流量为字节，速率为 B/s。成功为 200，空结果为 `{}`。400 参数错误、401 认证失败或过期、404 路径不存在、502 外部服务或存储错误。常规错误返回 `{"error":"说明"}`。心跳检查为 `GET /healthz`，不带业务前缀，仅内部访问。后端不提供 HTML。
+所有业务接口以 `/api/v1` 开头，使用 UTF-8 JSON；时间戳为 Unix 秒，容量和流量为字节，速率为 B/s。成功为 200，空结果为 `{}`。400 参数错误、401 认证失败或过期、403 已登录但缺少权限、404 路径不存在、502 外部服务或存储错误。常规错误返回 `{"error":"说明"}`。心跳检查为 `GET /healthz`，不带业务前缀，仅内部访问。后端不提供 HTML。
 
 ## Web 客户端
 
@@ -8,8 +8,10 @@
 
 | 方法和路径 | 请求 / 结果 |
 |---|---|
-| POST `/login` | `{"password":"..."}` → 设置 Cookie；每分钟全局至多 20 次失败 |
+| POST `/login` | `{"username":"incus","password":"..."}` → 设置 Cookie；每分钟全局至多 20 次失败 |
 | POST `/logout` | `{}` → 立即注销 |
+| GET `/administrators` | 仅全权账号。返回 `{administrators:[{username,superuser,permissions}],permissions:[{id,label}]}`，不返回密码哈希或会话信息。 |
+| POST `/administrators` | 仅全权账号。`{action:"create",username,password,superuser,permissions}` 新增；`update` 可省略 `password` 保持原密码；`delete` 只传 `action,username`。返回同 GET。禁止删除或降权最后一个全权账号；账号删除、密码或权限变更后，对应已有 Cookie 失效。 |
 | GET `/dashboard` | 只读一致性快照，结构见下文 |
 | POST `/network` | `{"id":1,"target":"default/ct-01","hours":1}` 查询单实例，窗口 1/24/168/336 小时，返回 `rows,step,retention,peers,limited`。按时间倒序聚合，`step` 单位秒，`retention` 单位小时，`traffic` 为有效样本双向增量之和，`speed` 为同次双向合计峰值，`deltas` 表示完整流量样本数。`peers` 是各对端并发峰值或 null；`current`、`counts`、`limited_by_side`、`peer_stats` 按 `src/dst` 区分当前明细、当前不同地址数、历史是否截断、历史观察信息（地址 → `observations,first,last`）。`locations` 为已记录地址的本地查询结果（`code,country,region,city,asn,org` 或 `special:true`）；`instance_ips` 为当前上报的网卡地址；Geo `locations` 同时覆盖这些地址。`locations[ip].ip2region` 可为独立 `{code,country,region,city,isp}` 参考；CDN 匹配可含 `cdn,cdn_source,cdn_confidence`（`cloudflare/fastly/cloudfront`、`official_prefix`、`confirmed`；或 `akamai`、`asn`、`possible`）。`databases` 含 `city/asn` 的 `edition,checked`，`ip2region.ipv4/ipv6` 的 `ready,checked,updated`，以及 `cdn:{checked,providers}`（各提供商 `checked,prefixes`）。每桶可含 `subnet_scan,subnet_scan_samples`，为最强真实分组及有效采样数，而非窗口求和。使用数据的页面须标注 [IP Geolocation by DB-IP](https://db-ip.com/)（CC BY 4.0）。 |
 | POST `/host-history` | `{"node":1,"hours":24}`：整机有效样本平均及逐字段覆盖，见节点历史章节。 |
@@ -31,6 +33,21 @@
 | POST `/backup` | `{}` → `{"name":"incus-audits-....dump"}`，同步上传 |
 | POST `/storage` | `{"node":1,"start":0,"end":null}` → 只读预览。节点 0 为全部，时间为 `[start,end)`，null 结束时间由服务端填充。返回数据库总字节 `size`、实际 `end`、首尾时间 `first,last` 和 `counts:{samples,hourly,events,reports,abuse_cases}`。只选完整小时、结束时间匹配的事件；无编号的旧报告仅参与全部节点清理。 |
 | POST `/purge` | 传入预览的 `node,start,end`（均为整数）、`counts` 和 `confirm:"清除历史"`。事务内删除记录并核对各类数量，不匹配则回滚。保留当前快照、活动告警、操作日志、配置和备份；重置自动观察窗口、取消未下发自动任务，不删除 Incus 快照。 |
+
+账号权限在服务端校验。所有已登录账号可查看监控、网络、节点和存储池趋势，以及封禁窗口覆盖诊断。不具备 `audit` 的账号不会收到审计报告或进程证据；不具备 `nodes` 的账号不返回待配对记录。可授予权限：
+
+| ID | 可操作接口（除特别标注均为 POST） |
+|---|---|
+| `nodes` | `/pair`、`/rebind`、`/pair/cancel`、`/node`、`/maintenance`、`/instance-meta` |
+| `alerts` | `/ack` |
+| `audit` | `/audit`、`/inspection`、`/inspection/status`、`/audit/evidence` |
+| `control` | `/control`、`/abuse/policy` |
+| `backup` | `/backup`、`/backup/request` |
+| `data` | `/storage`、`/purge` |
+| `settings` | `/settings`（含保留期、告警规则、数据库备份调度） |
+| 仅全权账号 | GET/POST `/administrators`、GET/POST `/integrations` |
+
+`dashboard.administrator` 为 `{username,superuser,permissions}`，其中 `permissions` 是有效权限 ID；全权管理员包含表中所有可授予权限及专属能力。登录名不区分 ASCII 大小写。Agent 接口继续使用独立的配对/令牌认证。
 
 `dashboard` 顶层键：
 

@@ -413,7 +413,11 @@ class Store(unittest.TestCase):
         self.assertNotIn('akamai', str(payload))
 
     def test_dav_recovery(self):
+        from audit import administrators
         self.push()
+        with s.connect(self.path, True) as db:
+            administrators.bootstrap(db, {}, 'local-test-only-password')
+            encoded = administrators.account(db, 'incus')['password_hash']
         service = Services(self.path, dict(DAV_URL='https://example.invalid/folder',DAV_USER='mock',DAV_PASSWORD='mock'))
         copy = self.path.with_name('snapshot.db')
         def receive(url, stream, headers, size):
@@ -422,7 +426,9 @@ class Store(unittest.TestCase):
             self.assertIn('Basic ',headers['Authorization'])
         with patch('audit.services.request',side_effect=receive):
             service.backup()
+        self.assertNotIn(encoded.encode('ascii'), copy.read_bytes())
         with s.connect(copy) as db:
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='administrators'").fetchone())
             self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0],'ok')
             self.assertEqual(db.execute('SELECT hash FROM nodes').fetchone()[0],s.digest(self.token))
             self.assertEqual(s.dashboard(db)['nodes'][0]['instances'][0]['tcp'],None)
@@ -465,13 +471,13 @@ class Contract(unittest.TestCase):
             try:
                 req('/',404)
                 req('/api/v1/dashboard',401)
-                req('/api/v1/login',401,{'password':'test'})
+                req('/api/v1/login',401,{'username': 'incus', 'password':'test'})
                 headers['X-Audit']='1'
-                req('/api/v1/login',401,{'password':'incorrect'})
+                req('/api/v1/login',401,{'username': 'incus', 'password':'incorrect'})
                 req('/api/v1/integrations',401)
                 for route in ('storage', 'purge', 'network', 'host-history', 'pool-history', 'maintenance', 'instance-meta', 'backup', 'settings', 'pair', 'integrations', 'rebind', 'pair/cancel'):
                     req('/api/v1/' + route, 401, {})
-                req('/api/v1/login',200,{'password':'test'})
+                req('/api/v1/login',200,{'username': 'incus', 'password':'test'})
                 api.services.file = Path(tmp)/'settings.json'
                 req('/api/v1/integrations',200,dict(service='tg',action='save',fields=dict(TG_USER_ID='123',TG_TOKEN='123:fake-token')))
                 self.assertEqual(req('/api/v1/integrations',200)['tg'], {'TG_USER_ID':'123', 'has_secret':True, 'TG_TONE':'cat'})

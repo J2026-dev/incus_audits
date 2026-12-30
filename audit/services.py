@@ -658,6 +658,8 @@ class Services:
                         src.backup(dest, pages=512)
                         dest.execute('PRAGMA journal_mode=DELETE')
                         dest.execute('PRAGMA secure_delete=ON')
+                        # The offline fixture/preview export must not include password hashes either.
+                        dest.execute('DROP TABLE IF EXISTS administrators')
                         dest.execute('DELETE FROM pairing')
                         dest.execute('DELETE FROM outbox')
                         # A restored snapshot must never replay queued container operations.

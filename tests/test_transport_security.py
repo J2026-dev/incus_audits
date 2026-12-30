@@ -54,7 +54,7 @@ class Transport(unittest.TestCase):
             with_connection.close()
 
     def login(self, extra=None):
-        _, cookie = self.request('login', 200, {'password': PASSWORD}, ADMIN | (extra or {}))
+        _, cookie = self.request('login', 200, {'username': 'incus', 'password': PASSWORD}, ADMIN | (extra or {}))
         return cookie
 
     def raw(self, route, headers, body, expected):
@@ -132,7 +132,7 @@ class Transport(unittest.TestCase):
         self.assertIn('Max-Age=0', cleared)
         nonstandard = proxy | {'Host': 'audit.example.invalid:8443', 'Origin': 'https://audit.example.invalid:8443'}
         self.assertIn('; Secure', self.login(nonstandard))
-        self.request('login', 401, {'password': PASSWORD}, ADMIN | nonstandard | {'Origin': 'https://audit.example.invalid'})
+        self.request('login', 401, {'username': 'incus', 'password': PASSWORD}, ADMIN | nonstandard | {'Origin': 'https://audit.example.invalid'})
 
     def test_public_host_http_and_cross_origin_are_denied(self):
         for headers in (
@@ -144,7 +144,7 @@ class Transport(unittest.TestCase):
                 {'Origin': f'http://{self.host}/'}, {'Sec-Fetch-Site': 'cross-site'},
                 {'Sec-Fetch-Site': 'same-site'}):
             with self.subTest(headers=headers):
-                _, cookie = self.request('login', 401, {'password': PASSWORD}, ADMIN | headers)
+                _, cookie = self.request('login', 401, {'username': 'incus', 'password': PASSWORD}, ADMIN | headers)
                 self.assertIsNone(cookie)
         self.assertEqual(self.api.sessions, {})
         cookie = self.login({'X-Forwarded-Proto': 'http', 'X-Forwarded-For': '127.0.0.1'})
@@ -170,7 +170,7 @@ class Transport(unittest.TestCase):
                     self.raw(route, [('Content-Type', 'application/json'), ('Content-Length', str(size))], b'', status)
 
     def test_ambiguous_framing_and_authentication_headers_fail_closed(self):
-        body = json.dumps({'password': PASSWORD}).encode()
+        body = json.dumps({'username': 'incus', 'password': PASSWORD}).encode()
         base = [('Content-Type', 'application/json'), ('X-Audit', '1')]
         length = ('Content-Length', str(len(body)))
         for extra in ([length, length], [length, ('Content-Length', '0')],
@@ -213,16 +213,16 @@ class Transport(unittest.TestCase):
             self.assertTrue(self.api.lock.acquire(blocking=False))
             self.api.lock.release()
             with self.assertRaises(store.Denied):
-                self.api.login(PASSWORD)  # Additional concurrent work is rejected.
+                self.api.login('incus', PASSWORD)  # Additional concurrent work is rejected.
             return True
         with patch('controller.auth.verify', side_effect=verify):
             self.login()
         with patch('controller.auth.verify', return_value=False) as verify:
             for _ in range(20):
                 with self.assertRaises(store.Denied):
-                    self.api.login('incorrect')
+                    self.api.login('incus', 'incorrect')
             with self.assertRaises(store.Denied):
-                self.api.login(PASSWORD)
+                self.api.login('incus', PASSWORD)
             self.assertEqual(verify.call_count, 20)
 
 

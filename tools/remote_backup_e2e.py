@@ -340,7 +340,7 @@ def run(fixture, openssl, *, report_hook=None):
             root / 'controller.sqlite3', admin_password, 0, bind='127.0.0.1',
             env={'TRUSTED_PROXY_CIDRS': ''})))  # No production integration settings or background services.
         admin = Admin(controller.server_port)
-        admin.request('login', {'password': admin_password})
+        admin.request('login', {'username': 'incus', 'password': admin_password})
         code = admin.request('pair', {'name': 'native-backup-acceptance'})['code']
         token = agent.post(admin.url, '/api/v1/enroll', code, {})['token']
         pair_path = root / 'agent.json'
