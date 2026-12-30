@@ -37,6 +37,7 @@ def record(db, node, sampled, host, instances):
     db.execute('INSERT INTO host_samples(node,epoch,ts,metrics) VALUES(?,?,?,?)',
                (node['id'], epoch, sampled, json.dumps({k: v for k, v in metrics.items() if v is not None},
                                           separators=(',', ':'))))
+    return epoch
 
 
 def history(db, data):

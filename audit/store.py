@@ -1,6 +1,6 @@
 """Metric storage, enrollment, rollups and incident lifecycle."""
 from .database import connect, initialize
-from . import control, inspection, abuse, host_history
+from . import control, inspection, abuse, host_history, pool_history, maintenance, instance_meta, backup_projection
 import hashlib
 import ipaddress
 import json
@@ -13,7 +13,7 @@ SCHEMA = '''
 CREATE TABLE IF NOT EXISTS pairing(hash TEXT PRIMARY KEY, name TEXT UNIQUE, expires INTEGER);
 CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY, name TEXT UNIQUE, hash TEXT UNIQUE,
  created INTEGER, seen INTEGER, sampled INTEGER, interval INTEGER DEFAULT 15, version TEXT, arch TEXT,
- snapshot TEXT DEFAULT '[]', host_epoch TEXT);
+ snapshot TEXT DEFAULT '[]', host_epoch TEXT, pool_sampled INTEGER);
 CREATE TABLE IF NOT EXISTS host_snapshot(node INTEGER PRIMARY KEY, sampled INTEGER, metrics TEXT);
 CREATE TABLE IF NOT EXISTS samples(ts INTEGER, node INTEGER, target TEXT, metrics TEXT);
 CREATE INDEX IF NOT EXISTS samples_time ON samples(ts);
@@ -87,10 +87,11 @@ def now():
 
 
 def init(path):
-    initialize(path, SCHEMA + abuse.SCHEMA + host_history.SCHEMA)
+    initialize(path, SCHEMA + abuse.SCHEMA + host_history.SCHEMA + pool_history.SCHEMA
+               + maintenance.SCHEMA + instance_meta.SCHEMA + backup_projection.SCHEMA)
     with connect(path, True) as db:
         # Upgrade existing installations and restored pre-policy snapshots in place.
-        for table, column, dtype in [('nodes', 'host_epoch', 'TEXT'), ('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
+        for table, column, dtype in [('nodes', 'host_epoch', 'TEXT'), ('nodes', 'pool_sampled', 'BIGINT'), ('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
                                      ('reports', 'node', 'BIGINT'), ('reports', 'evidence', 'TEXT')]:
             columns = db.execute(f'SELECT * FROM {table} LIMIT 0').description
             if column not in {c[0] for c in columns}:
@@ -170,9 +171,13 @@ def enroll(db, code):
         abuse.clear_node(db, existing[0])
         control.clear_node(db, existing[0])
         inspection.clear_node(db, existing[0])
-        db.execute("UPDATE nodes SET hash=?,created=?,seen=NULL,sampled=NULL,snapshot='[]',arch=NULL,version=NULL,host_epoch=NULL WHERE id=?",
+        db.execute("UPDATE nodes SET hash=?,created=?,seen=NULL,sampled=NULL,snapshot='[]',arch=NULL,version=NULL,host_epoch=NULL,pool_sampled=NULL WHERE id=?",
                    (digest(token), now(), existing[0]))
         db.execute('DELETE FROM host_snapshot WHERE node=?', (existing[0],))
+        pool_history.clear_node(db, existing[0])
+        maintenance.clear_node(db, existing[0])
+        backup_projection.clear(db, existing[0])
+        instance_meta.maintain(db)
         # A new history epoch avoids joining a replacement host to previous data.
         log(db, '重新绑定，旧令牌已失效 · ' + row[0])
     else:
@@ -203,11 +208,15 @@ def update_node(db, data):
     else:
         require(data.get('confirm') == row[0], '请输入完整节点名称确认撤销')
         db.execute('DELETE FROM host_snapshot WHERE node=?', (ident,))
+        pool_history.clear_node(db, ident)
         db.execute('DELETE FROM pairing WHERE name=?', (row[0],))
         abuse.clear_node(db, ident, remove=True)
         control.clear_node(db, ident)
         inspection.clear_node(db, ident)
         db.execute('DELETE FROM nodes WHERE id=?', (ident,))
+        maintenance.clear_node(db, ident)
+        backup_projection.clear(db, ident)
+        instance_meta.maintain(db)
         db.execute('UPDATE events SET ended=? WHERE node=? AND ended IS NULL', (now(), ident))
         log(db, '撤销节点 · ' + row[0])
 
@@ -473,7 +482,8 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
     ident = node['id']
     sampled = number(data['sampled'])
     version, arch = text(data['version'], 32), text(data['arch'], 32)
-    host = clean_host(data.get('host', {}))
+    raw_host = data.get('host', {})
+    host = clean_host(raw_host)
     targets = {r['project'] + '/' + r['name'] for r in rows}
     require(len(targets) == len(rows))
     # The serialized write transaction makes the node's last accepted sample
@@ -507,7 +517,10 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
     db.execute('INSERT INTO host_snapshot(node,sampled,metrics) VALUES(?,?,?) '
                'ON CONFLICT(node) DO UPDATE SET sampled=excluded.sampled,metrics=excluded.metrics',
                (ident, sampled, json.dumps(host)))
-    host_history.record(db, node, sampled, host, rows)
+    epoch = host_history.record(db, node, sampled, host, rows)
+    pool_history.record(db, node, epoch, sampled, host.get('storage'))
+    backup_projection.capture(db, ident, sampled, raw_host, ts)
+    instance_meta.reconcile(db, ident, rows)
     cfg = settings(db)
     transition(db, node, '', 'offline', '节点重新上线', None, ts, cfg)
     for r in rows:
@@ -606,6 +619,9 @@ def maintain(db):
     expire_outbox(db, ts)
     db.execute('DELETE FROM samples WHERE ts<?', (ts - cfg['raw_hours'] * 3600,))
     db.execute('DELETE FROM host_samples WHERE ts<?', (ts - cfg['raw_hours'] * 3600,))
+    pool_history.maintain(db, ts - cfg['raw_hours'] * 3600)
+    maintenance.maintain(db, ts)
+    instance_meta.maintain(db)
     db.execute('DELETE FROM hourly WHERE hour<?', (ts - cfg['trend_days'] * 86400,))
     cutoff = ts - cfg['event_days'] * 86400
     db.execute('DELETE FROM events WHERE ended<?', (cutoff,))
@@ -628,6 +644,9 @@ def dashboard(db):
             instance.setdefault('inspect_capable', False)
     control.enrich(db, nodes, ts)
     abuse.enrich(db, nodes)
+    maintenance.enrich(db, nodes, ts)
+    instance_meta.enrich(db, nodes)
+    backup_projection.enrich(db, nodes)
     counts = db.execute('SELECT count(*) AS active, count(*)-count(ack) AS unacked FROM events WHERE ended IS NULL').fetchone()
     outbox = db.execute('SELECT count(*) AS pending,min(ts) AS oldest FROM outbox').fetchone()
     return dict(nodes=nodes, ts=ts, settings=settings(db), tg_queue=dict(pending=outbox['pending'], oldest=outbox['oldest']),

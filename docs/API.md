@@ -165,3 +165,12 @@ CPU 为整机百分比；内存和磁盘由单次有效用量/总量求百分比
 自动处置附加安全预算：`/dashboard.nodes[].abuse_cases[]` 可含 `status:"suppressed"`；无处置命令、无取证或 AI 动作。尚未交付即被安全门槛取消的旧预约为 `cancelled`。`safety` 可含 `causes`、`qualified_instances`、`outstanding`、`recent`、`daily`、固定预算参数和可选阶段；表示风险命中当时的安全抑制，并非容器当前状态或违规结论。保留原有 `reasons`。`shared_anomaly` 为同批多个不同实例命中，`auto_action_unresolved` 为未结自动请求，`node_action_spacing` 为 30 分钟最小间隔，`node_daily_budget` 为滚动 24 小时最多 3 个预约；包括未送达或结果失败的预约，历史删除/旧数据迁移后预算仅以仍存在的相关记录为准。保留既有已送达 ID 的回执关联。
 
 Telegram `/health [页码]` 是已授权私聊中的只读命令，分页输出节点心跳、容量时间与覆盖、各池独立容量记录、TG 队列；不发起额外采集、不暴露凭据、不执行容器操作。历史/缺测不表示实时状态或零用量。
+
+
+## 逐池容量、维护和实例注记（未发布）
+
+- `POST /pool-history` 需管理员会话，正文 `{node,pool,hours}`；`hours` 接受 1/6/24/72/168/336，受 `raw_hours` 截断。UTC 对齐的 `rows` 每桶只取最近测量（不是平均和峰值），`measured_at` 是观测时刻；`missing` 与 `unavailable` 分列、无效用量为 `null`。`samples` 是去重观测次数，`observed_buckets` 是有观测的桶数，`latest` 是查询窗口内最近原始观测；`series_started_at`、`interval` 标记代际起点和名义缓存周期。各池独立，换口径/确认移除会分代，不承诺识别未观测的同名重建。`pressure` 只反映在线节点新鲜且仍匹配最新心跳的池用量：`normal` / `warning`（≥80%） / `critical`（≥90%），否则 `unknown`；这不是告警，不触发处置或推送。`/storage` 与 `/purge` 的历史计数包含 `pool_samples`，不清理当前节点/池投影或防重放水位。
+- `POST /maintenance` 管理请求 `{node,target,uuid,minutes,reason}`。节点级 `target`/`uuid` 均为 `null`；实例级两者必填且必须指向最新接受清单的唯一身份。`minutes` 为 1–1440 时暂停，`0` 仅清除管理员暂停；原因最多 256 个可打印字符，新增必须非空。主控只暂停自动封禁、清空暂停范围的规则证据并停止尚未首次送达的自动预约；已送达结果仍接受且不再重发。普通告警、取证及手动操作不受暂停影响。一次成功的手动解封另设 30 分钟保护，重复回执不顺延；部署未新增 Agent 权限。`/dashboard` 节点与实例 `maintenance` 为 `null` 或 `{until,reason,source,admin_until,unban_until}`，`until` 显示该范围最晚保护结束；`admin_until` 只表示可单独移除的管理员暂停，`unban_until` 是解封保护的独立期限。普通日志与外部通知不含自由文本理由。
+- `POST /instance-meta` 管理请求 `{node,target,uuid,tags,note}`，最多 8 个非空标签（每个 32 字符）、备注最多 512 个可打印字符；空数组及空字符串清除。返回 `{meta:null}` 或 `{meta:{tags,note,updated}}`，相同字段也出现在对应 `/dashboard` 实例。配对代际、目标名、UUID 都必须匹配。重新绑定、过期身份不沿用；离线与消失不同。注记不进入 Agent、TG、AI、普通日志或实例取证输入；数据库备份可能包含注记，请不要填凭据。
+- Agent 心跳可带 `host.backup_status` v1，仅单份选定回执：`version,outcome,started_at,finished_at,published_at,phases,size_bytes,sha256,manual_reconcile`。不存在或无效时，下一次被接受的新心跳移除可见投影；重放不会覆盖。仅 `/dashboard` 对应节点可见；不进入历史、通用快照、数据库归档或外部通知。上传确认不代表已验证可恢复，离线期间撤回不会马上在主控生效。
+- TG `/digest [1|7]` 是已授权私聊的手动只读摘要，不是定时推送。窗口为 UTC 滚动半开区间；当前活动/待阅风险、节点在线、队列是即时快照。摘要仅返回计数，不发送目标、地址、自由文本、通知正文或回执内容。成功回执、失败、未下发取消/过期和结果不确定分开显示。

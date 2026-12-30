@@ -197,6 +197,66 @@ def evidence(db, node_id, target, level, geo=None):
     return node['name'], payload
 
 
+def telegram_digest(db, days, ts, tone):
+    """Read only aggregates; never select names, event details or queue bodies."""
+    start = ts - days * 86400
+    events = db.execute('''
+        SELECT count(CASE WHEN first>=? AND first<? THEN 1 END) AS started,
+               count(CASE WHEN ended>=? AND ended<? THEN 1 END) AS ended,
+               count(CASE WHEN ended IS NULL THEN 1 END) AS active,
+               count(CASE WHEN ended IS NULL AND ack IS NULL THEN 1 END) AS unacked
+        FROM events
+    ''', (start, ts, start, ts)).fetchone()
+
+    nodes = dict(online=0, offline=0, missing=0)
+    for node in db.execute('SELECT seen,interval FROM nodes'):
+        seen = node['seen']
+        state = 'missing' if not seen or seen > ts else 'online' if s.online(node, ts) else 'offline'
+        nodes[state] += 1
+
+    # Prefer the automatic case when retained (including after restore); fall
+    # back to the command record if the case is gone. Count each action once.
+    # Without a receipt only known non-dispatch can rule out execution. The
+    # cancellation codes below are the first-delivery gates in abuse.guard_queued.
+    rows = db.execute('''
+        WITH actions AS (
+            SELECT 'auto' AS source,a.status,a.error,
+                   CASE WHEN a.status='suppressed' THEN a.created ELSE a.finished END AS recorded,
+                   CASE WHEN c.id IS NOT NULL THEN c.delivered IS NOT NULL END AS dispatched
+            FROM abuse_cases a LEFT JOIN commands c ON c.id=a.id AND c.action='auto_ban'
+            UNION ALL
+            SELECT CASE WHEN c.action='auto_ban' THEN 'auto' ELSE 'manual' END,
+                   c.status,c.error,c.finished,c.delivered IS NOT NULL
+            FROM commands c WHERE c.action IN ('auto_ban','ban','unban')
+              AND (c.action<>'auto_ban' OR NOT EXISTS (SELECT 1 FROM abuse_cases a WHERE a.id=c.id))
+        ), outcomes AS (
+            SELECT source, CASE
+                WHEN status='suppressed' OR (source='auto' AND status='cancelled'
+                    AND dispatched IS NOT TRUE AND error IN ('shared_anomaly','auto_action_unresolved',
+                        'node_action_spacing','node_daily_budget','auto_case_unresolved')) THEN 'suppressed'
+                WHEN source='auto' AND status='cancelled' AND dispatched IS NOT TRUE
+                    AND error='maintenance_hold' THEN 'not_run'
+                WHEN status='succeeded' THEN 'succeeded'
+                WHEN status='failed' THEN 'failed'
+                WHEN error='result_missing' OR dispatched IS NOT FALSE THEN 'uncertain'
+                ELSE 'not_run' END AS outcome
+            FROM actions WHERE recorded>=? AND recorded<?
+              AND status IN ('suppressed','succeeded','failed','expired','cancelled')
+        )
+        SELECT source,outcome,count(*) AS total FROM outcomes GROUP BY source,outcome
+    ''', (start, ts))
+    actions = {'auto': {}, 'manual': {}}
+    for row in rows:
+        actions[row['source']][row['outcome']] = row['total']
+
+    queue = db.execute('SELECT count(*) FROM outbox').fetchone()[0]
+    settings = {row['key']: row['value'] for row in db.execute(
+        "SELECT key,value FROM kv WHERE key IN ('event_days','tg_expired_count')")}
+    retention = settings.get('event_days', s.RULES['event_days'][0])
+    return notify.digest(days, start, ts, events, nodes, actions, queue,
+                         settings.get('tg_expired_count'), retention, tone)
+
+
 def telegram_command(db, message, allowed, tone='cat'):
     if not isinstance(message, dict):
         return None
@@ -221,6 +281,10 @@ def telegram_command(db, message, allowed, tone='cat'):
 
     if cmd in ('/help', '/start'):
         return notify.help_text(tone)
+    if cmd == '/digest':
+        if len(parts) > 2 or (len(parts) == 2 and parts[1] not in ('1', '7')):
+            return usage('/digest [1|7]（天，默认 1）')
+        return telegram_digest(db, int(parts[1]) if len(parts) == 2 else 1, ts, tone)
     if cmd in ('/status', '/unmute') and len(parts) != 1:
         return usage(cmd)
     if cmd == '/status':

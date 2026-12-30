@@ -3,6 +3,7 @@
 !agent.py
 !agent_inspection.py
 !agent_storage.py
+!backup_status.py
 !audit/
 audit/**
 !audit/*.py

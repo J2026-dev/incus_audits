@@ -83,7 +83,7 @@ if [[ $src != "$base" ]]; then
     install -m 755 install.sh "$base/"
     install -m 755 deploy/{install.sh,prerequisites.sh,iaudit} "$base/deploy/"
     install -m 644 deploy/{wizard.py,Dockerfile,agent.Dockerfile} "$base/deploy/"
-    install -m 644 .dockerignore compose*.yaml "$base/"
+    install -m 644 .dockerignore backup_status.py compose*.yaml "$base/"
     if [[ $mode == controller ]]; then
         install -d -m 755 "$base/audit" "$base/frontend"
         install -m 644 controller.py "$base/"

@@ -4,6 +4,7 @@ onUnauthorized(() => {
   state = null;
   dashboardReady = false;
   resetHostHistory();
+  resetPoolHistory();
   modal.close();
   $("#shell").hidden = true;
   $("#login").hidden = false;
@@ -127,6 +128,7 @@ const node = () => state.nodes.find((n) => n.id === selected) || state.nodes[0];
 const modal = $("dialog");
 const hostHistoryWindows = {1:"1 小时", 6:"6 小时", 24:"24 小时", 72:"3 天", 168:"7 天", 336:"14 天"};
 let hostHistoryOpen = false, hostHistoryHours = 24, hostHistoryRequest = null;
+let poolHistorySelection = null, poolHistoryHours = 24, poolHistoryRequest = null;
 function resetHostHistory() {
   hostHistoryOpen = false;
   hostHistoryRequest = null;
@@ -178,9 +180,11 @@ async function refresh() {
   } catch (e) {
     if (state) {
       dashboardReady = false;
-      document.querySelectorAll("[data-action=containerControl], [data-action=abusePolicy]").forEach(b => { b.disabled = true; b.title = "主控连接中断"; });
+      document.querySelectorAll("[data-action=containerControl], [data-action=abusePolicy], [data-action=nodeMaintenance], [data-action=instanceMaintenance], [data-action=instanceMeta]").forEach(b => { b.disabled = true; b.title = "主控连接中断"; });
       if ($("[data-abuse-local]")) $("[data-abuse-local]").textContent = "数据过期，本机能力待核实";
       if ($("[data-abuse-health]")) $("[data-abuse-health]").textContent = "待核实";
+      const poolPanel = $("#pool-history-result");
+      if (poolPanel && poolHistoryRequest?.status === "ready") poolPanel.innerHTML = poolHistoryResult();
       $("#health").textContent = "主控连接中断";
       $("#stamp").textContent = "数据已过期";
     } else if ($("#login").hidden) {
@@ -213,11 +217,14 @@ function render() {
   // Dashboard polling recreates markup, not the selected history request.
   if (page !== "nodes" || !node()) resetHostHistory();
   else if (hostHistoryRequest && !hostHistoryCurrent(hostHistoryRequest)) hostHistoryRequest = null;
+  if (!selectedHistoryPool()) resetPoolHistory();
+  else if (poolHistoryRequest && !poolHistoryCurrent(poolHistoryRequest)) poolHistoryRequest = null;
   $("main").innerHTML = { overview, nodes, events, agents, audit, settings }[
     page
   ]();
   if (page === "settings") loadAIIntegration();
   if (page === "nodes" && hostHistoryOpen && !hostHistoryRequest) loadHostHistory();
+  if (poolHistorySelection && !poolHistoryRequest) loadPoolHistory();
 }
 function go(key) {
   if (!Object.hasOwn(pages, key)) return;
@@ -501,12 +508,129 @@ function storageRatio(used,total) {
   const pct = 100*used/total;
   return pct > 0 && pct < 0.01 ? "＜0.01%" : unit(pct,"%");
 }
+const storagePools = n => Array.isArray(n?.host?.storage?.pools) ? n.host.storage.pools : [];
+const storagePoolScopes = new Map([["local", "本地驱动"], ["shared", "共享后端"], ["unknown", "后端归属未确定"]]);
+function resetPoolHistory() {
+  poolHistorySelection = null;
+  poolHistoryRequest = null;
+}
+function selectedHistoryPool() {
+  const n = state && page === "agents" && node();
+  if (!n || poolHistorySelection?.node !== n.id) return null;
+  return storagePools(n).find(p => p.name === poolHistorySelection.pool) || null;
+}
+function poolHistoryCurrent(request) {
+  const pool = selectedHistoryPool();
+  return pool && poolHistoryRequest === request && node().id === request.node &&
+    pool.name === request.pool && pool.driver === request.driver && pool.scope === request.scope &&
+    (node().seen || 0) >= request.seen && poolHistoryHours === request.hours;
+}
+function poolHistoryControls(pools) {
+  const selectedPool = selectedHistoryPool()?.name || "";
+  const controlsDisabled = selectedPool ? "" : "disabled";
+  return `<section class="pool-history" aria-labelledby="pool-history-heading">
+    <div class="row capacity-heading"><div><b id="pool-history-heading">存储池容量历史</b><small>单池查询 · 只读，不触发采集</small></div></div>
+    ${pools.length ? `<div class="row pool-history-toolbar">
+      <select id="pool-history-pool" aria-label="查询存储池"><option value="">选择存储池</option>${pools.map(p => `<option value="${esc(p.name)}" ${p.name === selectedPool ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>
+      <select id="pool-history-range" aria-label="存储池历史时间范围" ${controlsDisabled}>${options(hostHistoryWindows, String(poolHistoryHours))}</select>
+      <button id="pool-history-refresh" data-action="refreshPoolHistory" ${controlsDisabled}>${icon("refresh", 15)} 刷新历史</button>
+    </div><div id="pool-history-result" aria-live="polite">${poolHistoryResult()}</div>` : '<small class="pool-history-message">当前节点没有可选的存储池。</small>'}
+  </section>`;
+}
+async function loadPoolHistory() {
+  const pool = selectedHistoryPool(), panel = $("#pool-history-result");
+  if (!pool || !panel) return;
+  const request = {node:node().id, pool:pool.name, driver:pool.driver, scope:pool.scope,
+    hours:poolHistoryHours, seen:node().seen || 0, status:"loading"};
+  poolHistoryRequest = request;
+  panel.innerHTML = poolHistoryResult();
+  try {
+    const data = await api("pool-history", {node:request.node, pool:request.pool, hours:request.hours});
+    if (!poolHistoryCurrent(request)) return;
+    if (data?.node !== request.node || data.pool !== request.pool || data.hours !== request.hours ||
+        !Number.isFinite(data.start) || !Number.isFinite(data.end) || data.end <= data.start ||
+        !Number.isFinite(data.step) || data.step <= 0 || !Array.isArray(data.rows))
+      throw Error("历史响应与当前选择不一致或格式无效，请重试。");
+    request.data = data;
+    request.status = "ready";
+  } catch (err) {
+    if (!poolHistoryCurrent(request)) return;
+    request.error = err.message || "无法查询存储池历史";
+    request.status = "error";
+  }
+  // The dashboard can replace this element while the query is in flight.
+  const currentPanel = $("#pool-history-result");
+  if (currentPanel && poolHistoryCurrent(request)) currentPanel.innerHTML = poolHistoryResult();
+}
+const poolHistoryTime = t => Number.isFinite(t) && t > 0 ? date(t) : "—";
+const poolHistoryDuration = seconds => !Number.isFinite(seconds) || seconds <= 0 ? "—" :
+  seconds % 3600 === 0 ? unit(seconds / 3600, " 小时") : seconds % 60 === 0 ? unit(seconds / 60, " 分钟") : unit(seconds, " 秒");
+const poolHistoryRatio = r => r?.status === "ok" && storageRatio(r.used, r.total) !== "—" ? 100 * (r.used / r.total) : null;
+function poolHistoryChart(data, rows) {
+  const w = 680, h = 100, top = 6, base = h - 6;
+  const x = t => 4 + (w - 8) * (t - data.start) / (data.end - data.start);
+  let gaps = "", line = "", points = "", previous = null, cursor = data.start;
+  const band = (from, to, css) => to > from ? `<rect x="${x(from)}" y="${top}" width="${x(to) - x(from)}" height="${base - top}" class="${css}"/>` : "";
+  for (const row of rows) {
+    const from = Math.max(data.start, row.ts), to = Math.min(data.end, row.ts + data.step);
+    const pct = poolHistoryRatio(row);
+    if (pct === null && row.status !== "unavailable") continue;
+    gaps += band(cursor, from, "host-history-gap");
+    cursor = Math.max(cursor, to);
+    if (pct === null) {
+      gaps += band(from, to, "pool-history-unavailable");
+      previous = null;
+      continue;
+    }
+    const xx = x((from + to) / 2), yy = base - (base - top) * pct / 100;
+    // Only consecutive buckets with a known matching driver and scope may join.
+    const join = previous && row.ts === previous.ts + data.step && row.driver && row.scope &&
+      row.driver === previous.driver && row.scope === previous.scope;
+    line += `${join ? "L" : "M"}${xx} ${yy} `;
+    points += `<circle cx="${xx}" cy="${yy}" r="2.8" class="host-history-point"><title>${poolHistoryTime(row.measured_at)} · ${storageRatio(row.used, row.total)} · ${bytes(row.used)} / ${bytes(row.total)} · ${esc(row.driver || "—")} · ${esc(storagePoolScopes.get(row.scope) || row.scope || "—")}</title></circle>`;
+    previous = row;
+  }
+  const axis = `<div class="pool-history-axis"><small>${poolHistoryTime(data.start)}</small><small>${poolHistoryTime(data.end)}（不含）</small></div>`;
+  if (!points) return `<small class="pool-history-message">所选时段没有可绘制的容量观测。</small>${axis}`;
+  gaps += band(cursor, data.end, "host-history-gap");
+  return `<div class="pool-history-plot"><div class="pool-history-scale" aria-hidden="true"><small>100%</small><small>50%</small><small>0%</small></div>
+    <svg class="pool-history-chart" role="img" aria-label="所选存储池已用比例。缺采样、容量不可用或采集口径变化时断线。" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+      ${gaps}${[top, (top + base) / 2, base].map(y => `<path class="host-history-gridline" d="M4 ${y}H${w - 4}"/>`).join("")}
+      <path class="host-history-line" d="${line}"/>${points}
+    </svg></div>
+    ${axis}
+    <div class="pool-history-legend"><small><i class="host-history-gap"></i>缺采样</small><small><i class="pool-history-unavailable"></i>容量不可用</small><small>断线不补零、不跨口径</small></div>`;
+}
+function poolHistoryResult() {
+  const request = poolHistoryRequest;
+  if (!poolHistorySelection) return '<small class="pool-history-message">选择一个存储池后加载历史。</small>';
+  if (!request || request.status === "loading") return '<p class="pool-history-message" role="status">正在读取存储池历史…</p>';
+  if (request.status === "error") return `<div class="pool-history-message" role="alert"><b>历史加载失败</b><small>${esc(request.error)} · 可刷新重试。</small></div>`;
+  const data = request.data, latest = data.latest;
+  const rows = hostHistoryRows(data).filter(r => !Number.isFinite(data.series_started_at) ||
+    (Number.isFinite(r.measured_at) ? r.measured_at >= data.series_started_at : r.ts + data.step > data.series_started_at));
+  const unavailable = rows.filter(r => r.status === "unavailable").length;
+  const latestRatio = poolHistoryRatio(latest);
+  const n = node(), currentPool = selectedHistoryPool();
+  const currentMeasurement = n.host?.storage?.measured_at;
+  const pressure = dashboardReady && n.online && currentPool?.status === "ok" && latestRatio !== null &&
+    (!Number.isFinite(currentMeasurement) || latest.measured_at >= currentMeasurement) ? data.pressure : "unknown";
+  const pressureBadge = pressure === "normal" ? tag("容量正常") : pressure === "warning" ? tag("容量偏高", "warn") :
+    pressure === "critical" ? tag("容量紧张", "red") : tag("容量压力未知", "gray");
+  return `<div class="pool-history-summary"><div class="row capacity-heading"><b>${esc(data.pool)} · 最新原始观测</b><div class="spacer"></div>${pressureBadge}</div>
+      <div class="pool-history-values"><strong>${latestRatio === null ? "—" : storageRatio(latest.used, latest.total)}</strong><small>已用 / 总量：${latestRatio === null ? "— / —" : `${bytes(latest.used)} / ${bytes(latest.total)}`}</small></div>
+      <small>${latest ? `${esc(latest.driver || "—")} · ${esc(storagePoolScopes.get(latest.scope) || latest.scope || "—")} · 采集于 ${poolHistoryTime(latest.measured_at)}${latest.status === "unavailable" ? " · 容量不可用" : ""}` : "暂无原始观测"}</small>
+      <small>容量压力仅作查询时的只读提示（≥80% 偏高，≥90% 紧张），不发送通知。</small></div>
+    <small class="pool-history-caption">去重观测 ${unit(historyNumber(data.samples))} 次 · 有观测 ${unit(historyNumber(data.observed_buckets))} 桶${unavailable ? ` · 容量不可用 ${unit(unavailable)} 桶` : ""} · 每桶 ${poolHistoryDuration(data.step)} 仅取最近观测</small>
+    ${poolHistoryChart(data, rows)}
+    <small class="pool-history-caption">名义采集间隔 ${poolHistoryDuration(data.interval)} · 保留 ${unit(historyNumber(data.retention), " 小时")} · 本序列始于 ${poolHistoryTime(data.series_started_at)}</small>
+    <small>仅显示当前序列，不汇总各池。已知驱动/归属变更或确认移除后另起序列；存储池无稳定 UUID，未观测到的同名重建可能无法识别。</small>`;
+}
 function incusStorage(n) {
   const s = n?.host?.storage;
   if (!s) return `<section class="card incus-capacity" id="incus-storage"><div class="row capacity-heading">${head("Incus 存储与占用")}<div class="spacer"></div>${tag("尚未上报", "gray")}</div><div class="note">旧版或尚未提供存储指标。请更新 Agent 后等待下一次上报；缺失不是零。</div></section>`;
-  const pools = Array.isArray(s.pools) ? s.pools : [];
+  const pools = storagePools(n);
   const coverageText = (n,total) => `${unit(n)} / ${unit(total)} 个本地容器`;
-  const poolScopes = {local:"本地驱动",shared:"共享后端",unknown:"后端归属未确定"};
   const logShare = storageRatio(s.logs_bytes,s.logs_fs_used);
   const limitations = Array.isArray(s.limitations) ? s.limitations.map(k=>storageLimit[k]).filter(Boolean) : [];
   const age = s.measured_at && Number.isFinite(state.ts) ? Math.max(0,state.ts-s.measured_at) : null;
@@ -519,7 +643,8 @@ function incusStorage(n) {
       <div><div class="row capacity-label"><small>实例日志已测分配</small>${storageBadge(s.logs_status)}</div><strong>${bytes(s.logs_bytes)}</strong><small>${coverageText(s.logs_measured,s.container_count)} · 仅日志元数据</small><small>${logShare === "—" ? "日志所在盘占比未取得" : `占日志所在文件系统已用 ${logShare}${s.logs_status === "partial" ? "（已测部分）" : ""}`}</small></div>
     </div>
     <div class="row capacity-heading"><b>各存储池</b><small>${pools.filter(p=>p.status === "ok").length} / ${pools.length} 个容量可用</small><div class="spacer"></div>${storageBadge(s.pools_status)}</div>
-    <div class="capacity-pools">${pools.map(p=>`<article class="capacity-pool"><div class="row capacity-heading"><div><b>${esc(p.name)}</b><small>${esc(p.driver)} · ${poolScopes[p.scope] || "后端归属未知"}</small></div><div class="spacer"></div>${storageBadge(p.status)}</div><div class="capacity-figures"><span><small>已用</small><b>${bytes(p.used)}</b></span><span><small>总量</small><b>${bytes(p.total)}</b></span><span><small>已用比例</small><b>${storageRatio(p.used,p.total)}</b></span></div>${usageBar(p.used,p.total)}</article>`).join("") || `<div class="note">${s.pools_status === "ok" ? "未发现存储池" : "存储池清单或容量不可用"}</div>`}</div>
+    <div class="capacity-pools">${pools.map(p=>`<article class="capacity-pool"><div class="row capacity-heading"><div><b>${esc(p.name)}</b><small>${esc(p.driver)} · ${storagePoolScopes.get(p.scope) || "后端归属未知"}</small></div><div class="spacer"></div>${storageBadge(p.status)}</div><div class="capacity-figures"><span><small>已用</small><b>${bytes(p.used)}</b></span><span><small>总量</small><b>${bytes(p.total)}</b></span><span><small>已用比例</small><b>${storageRatio(p.used,p.total)}</b></span></div>${usageBar(p.used,p.total)}</article>`).join("") || `<div class="note">${s.pools_status === "ok" ? "未发现存储池" : "存储池清单或容量不可用"}</div>`}</div>
+    ${poolHistoryControls(pools)}
     ${limitations.length ? `<div class="note capacity-note">${limitations.map(esc).join("；")}。</div>` : ""}
     <small>不同存储池可能共用同一物理后端，不汇总为整机容量。快照、共享卷、数据库及其他文件不按根盘/日志简单拆分；缺少同口径分母时不显示虚假占比。日志不会读取内容。Docker 模式只共享宿主定时任务生成的单次聚合结果，可在本机停用。</small>
   </section>`;
@@ -551,6 +676,153 @@ function instanceRisk(r, risk) {
   if (!summary?.total) return "";
   return `<div class="risk-badges">${tag(`${summary.high ? "高风险" : "风险"} ${summary.total}`, summary.high ? "red" : "warn")}${summary.pending ? tag(`待处理 ${summary.pending}`, "gray") : tag("已确认", "gray")}</div>`;
 }
+const maintenanceHold = item => {
+  const h = item?.maintenance;
+  return Number.isFinite(h?.until) && h.until > (state?.ts || 0) && ["admin", "unban"].includes(h.source) ? h : null;
+};
+const holdSource = source => source === "unban" ? "解封保护" : "管理员暂停";
+function maintenanceSources(h) {
+  if (!h) return [];
+  // The winning hold remains the compatibility view; individual deadlines may be absent on older controllers.
+  return ["admin", "unban"].flatMap(source => {
+    const until = h.source === source ? h.until : h[`${source}_until`];
+    return Number.isFinite(until) && until > (state?.ts || 0) ? [{source, until}] : [];
+  });
+}
+const metadataTags = r => Array.isArray(r.meta?.tags) ? r.meta.tags.filter(t => typeof t === "string") : [];
+const metadataNote = r => typeof r.meta?.note === "string" ? r.meta.note : "";
+function maintenanceSummary(h, scope) {
+  if (!h) return "";
+  const sources = maintenanceSources(h);
+  return `<div class="annotation-current"><div class="row annotation-heading">${tag(scope + "已暂停", "warn")}${sources.map(({source, until}) => `<small>${holdSource(source)} · 至 ${date(until)}</small>`).join("")}</div>${h.reason ? `<small class="annotation-text">${sources.length > 1 ? `${holdSource(h.source)}原因：` : ""}${esc(h.reason)}</small>` : ""}</div>`;
+}
+function uuidForAnnotation(value) {
+  return typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value) &&
+    value !== "00000000-0000-0000-0000-000000000000" ? value.toLowerCase() : null;
+}
+function instanceAnnotationIdentity(n, r) {
+  const uuid = uuidForAnnotation(r.uuid);
+  if (!uuid || ![r.project, r.name].every(v => typeof v === "string" && v && !v.includes("/"))) return null;
+  const key = target(r);
+  const byTarget = n.instances.filter(item => target(item) === key);
+  if (byTarget.length !== 1 || uuidForAnnotation(byTarget[0].uuid) !== uuid ||
+      n.instances.filter(item => uuidForAnnotation(item.uuid) === uuid).length !== 1) return null;
+  return {node:n.id, target:key, uuid};
+}
+function annotationReason(available, identity) {
+  if (!available) return "当前主控未提供此功能";
+  if (state.demo) return "演示模式不可修改";
+  if (!dashboardReady) return "主控连接中断，请刷新后重试";
+  if (!identity) return "实例身份缺失或不唯一";
+  return "";
+}
+function annotationButton(label, action, id, reason) {
+  return `<button type="button" data-action="${action}" data-id="${esc(id)}" ${reason ? `disabled title="${esc(reason)}"` : ""}>${label}</button>`;
+}
+const maintenanceHint = "仅暂停自动封禁，普通告警和手动处置不受影响。已下发的操作无法撤回。";
+function maintenancePanel(n, r = null, i = "") {
+  const item = r || n, scope = r ? "实例" : "节点";
+  const available = Object.hasOwn(item, "maintenance");
+  if (!available && !(r && maintenanceHold(n))) return "";
+  const reason = annotationReason(available, r ? instanceAnnotationIdentity(n, r) : n);
+  const hold = maintenanceHold(item);
+  return `<div class="annotation-panel"><div class="row annotation-heading"><div><b>${scope}维护暂停</b><small>${hold ? "此范围有活动暂停" : "此范围未暂停"}</small></div><div class="spacer"></div>${available ? annotationButton(hold ? "管理暂停" : "设置暂停", r ? "instanceMaintenance" : "nodeMaintenance", r ? i : n.id, reason) : ""}</div>
+    ${maintenanceSummary(hold, scope)}${r ? maintenanceSummary(maintenanceHold(n), "所属节点") : ""}<small>${maintenanceHint}</small>${reason && available ? `<small>${esc(reason)}</small>` : ""}</div>`;
+}
+function instanceMetaPanel(n, r, i) {
+  if (!Object.hasOwn(r, "meta")) return "";
+  const reason = annotationReason(true, instanceAnnotationIdentity(n, r));
+  const tags = metadataTags(r), note = metadataNote(r);
+  return `<div class="annotation-panel"><div class="row annotation-heading"><b>实例标签与备注</b><div class="spacer"></div>${annotationButton("编辑", "instanceMeta", i, reason)}</div>
+    ${tags.length ? `<div class="annotation-tags">${tags.map(t => tag(t, "annotation-tag")).join("")}</div>` : ""}
+    ${note ? `<p class="annotation-text">${esc(note)}</p>` : ""}${r.meta ? `<small>更新于 ${Number.isFinite(r.meta.updated) ? date(r.meta.updated) : "—"}</small>` : '<small>未设置标签或备注。</small>'}
+    <small>标签仅用于管理，不构成自动封禁豁免。${reason ? ` ${esc(reason)}。` : ""}</small></div>`;
+}
+function instanceAnnotationPreview(n, r) {
+  const tags = metadataTags(r), note = metadataNote(r), holds = maintenanceSources(maintenanceHold(r));
+  return `<div class="annotation-tags">${holds.map(({source}) => tag(holdSource(source), "warn")).join("")}${maintenanceHold(n) ? tag("节点维护暂停", "warn") : ""}${tags.slice(0,3).map(t => tag(t, "annotation-tag")).join("")}${tags.length > 3 ? tag(`+${tags.length - 3}`, "gray") : ""}</div>
+    ${note ? `<small class="instance-note-preview">${esc(note)}</small>` : ""}`;
+}
+function instanceSearchText(r) {
+  const h = maintenanceHold(r), updated = r.meta?.updated;
+  return [target(r), r.uuid, ...r.ips, ...metadataTags(r), metadataNote(r),
+    Number.isFinite(updated) ? `${updated} ${date(updated)}` : "", h?.reason,
+    ...maintenanceSources(h).map(({source, until}) => `${holdSource(source)} ${date(until)}`)].join(" ").toLowerCase();
+}
+function editMaintenance(n, r = null) {
+  const identity = r ? instanceAnnotationIdentity(n, r) : {node:n.id, target:null, uuid:null};
+  const reason = annotationReason(Object.hasOwn(r || n, "maintenance"), identity);
+  if (reason) throw Error(reason);
+  const h = maintenanceHold(r || n), admin = maintenanceSources(h).find(({source}) => source === "admin");
+  const adminUnknown = h?.source === "unban" && !Object.hasOwn(h, "admin_until");
+  const minutes = admin ? Math.min(1440, Math.max(1, Math.ceil((admin.until - state.ts) / 60))) : 60;
+  showDetail(r ? "实例维护暂停" : "节点维护暂停", r ? `${n.name} · ${identity.target}` : n.name, `
+    <p class="note">${maintenanceHint} ${r ? "清除实例暂停不影响节点级暂停。" : "此范围覆盖节点下的所有实例。"}</p>
+    ${maintenanceSummary(h, r ? "实例" : "节点")}
+    <form id="maintenance-form" class="annotation-form">
+      <label>从保存起暂停（1–1440 分钟）<input name="minutes" type="number" min="1" max="1440" step="1" required value="${minutes}"></label>
+      <label>维护原因（最多 256 字）<input name="reason" maxlength="512" autocomplete="off" required value="${h?.source === "admin" ? esc(h.reason) : ""}"></label>
+      <div class="row annotation-heading"><button type="submit" class="primary">保存暂停</button><button type="submit" value="clear" formnovalidate ${admin || adminUnknown ? "" : 'disabled title="此范围没有活动的管理员暂停"'}>清除管理员暂停</button></div>
+      <small>清除只移除此范围的管理员暂停，不移除解封保护。${adminUnknown ? "当前主控未单列管理员暂停；如有重叠，仍可单独清除。" : ""}</small>
+    </form>`);
+  $("#maintenance-form").annotationIdentity = identity;
+}
+function editInstanceMeta(n, r) {
+  const identity = instanceAnnotationIdentity(n, r), reason = annotationReason(Object.hasOwn(r, "meta"), identity);
+  if (reason) throw Error(reason);
+  const tags = metadataTags(r);
+  showDetail("编辑实例标签与备注", `${n.name} · ${identity.target}`, `<form id="instance-meta-form" class="annotation-form">
+    <div><b>标签</b><small>最多 8 个，每个 32 字；每格一个，留空跳过。</small></div>
+    <div class="annotation-tag-fields">${Array.from({length:8}, (_, i) => `<input name="tag" aria-label="标签 ${i + 1}" placeholder="标签 ${i + 1}" maxlength="64" autocomplete="off" value="${esc(tags[i])}">`).join("")}</div>
+    <label>备注（单行，最多 512 字）<textarea name="note" rows="3" maxlength="1024">${esc(metadataNote(r))}</textarea></label>
+    <small>仅保存在主控，不发送给 Agent、AI 或通知服务。标签不是处置豁免。全部留空并保存即可清除。</small>
+    <div class="row"><button type="submit" class="primary">保存标签与备注</button></div>
+  </form>`);
+  $("#instance-meta-form").annotationIdentity = identity;
+}
+// Match the backend's printable-text rule, with Unicode code points as the length unit.
+const validAnnotationText = (text, max) => [...text].length <= max && !/[\p{C}\p{Z}]/u.test(text.replaceAll(" ", ""));
+async function submitAnnotation(f, submitter) {
+  const identity = f.annotationIdentity;
+  if (!identity || f.dataset.saving) return;
+  const maintenance = f.id === "maintenance-form", clear = maintenance && submitter?.value === "clear";
+  const formData = new FormData(f);
+  let payload;
+  if (maintenance) {
+    const minutes = clear ? 0 : Number(formData.get("minutes")), reason = clear ? "" : formData.get("reason").trim();
+    if (!clear && (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440 || !reason || !validAnnotationText(reason, 256)))
+      return failure(Error("请输入 1–1440 分钟及不超过 256 字的有效维护原因。"));
+    payload = {...identity, minutes, reason};
+  } else {
+    const tags = formData.getAll("tag").map(t => t.trim()).filter(Boolean), note = formData.get("note");
+    if (tags.length > 8 || tags.some(t => !validAnnotationText(t, 32)) || !validAnnotationText(note, 512))
+      return failure(Error("标签每个最多 32 字，备注最多 512 字；请勿输入换行或控制字符。"));
+    payload = {...identity, tags, note};
+  }
+  const buttons = [...f.querySelectorAll("button")].filter(b => !b.disabled);
+  f.dataset.saving = "true";
+  buttons.forEach(b => b.disabled = true);
+  $("#modal .error").hidden = true;
+  try {
+    const fresh = await api("dashboard");
+    if (!state || !modal.open || !f.isConnected) return;
+    const n = fresh.nodes.find(n => n.id === identity.node);
+    if (!n || fresh.demo) throw Error("节点不存在或当前模式不允许修改。");
+    const r = identity.target === null ? null : n.instances.find(r => target(r) === identity.target && uuidForAnnotation(r.uuid) === identity.uuid);
+    if (identity.target !== null && (!r || !instanceAnnotationIdentity(n, r))) throw Error("实例已不存在、身份已变更或不唯一，请重新选择。");
+    if (!Object.hasOwn(r || n, maintenance ? "maintenance" : "meta")) throw Error("当前主控未提供此功能。");
+    await api(maintenance ? "maintenance" : "instance-meta", payload);
+    if (!state || !f.isConnected) return;
+    modal.close();
+    await refresh();
+    toast(maintenance ? clear ? "已请求清除管理员暂停；解封保护不受影响。" : "维护暂停已保存" : "实例标签与备注已保存");
+  } catch (err) {
+    if (modal.open && f.isConnected) failure(err);
+  } finally {
+    delete f.dataset.saving;
+    buttons.forEach(b => b.disabled = false);
+  }
+}
 function nodes() {
   const n = node();
   if (!n)
@@ -563,10 +835,10 @@ function nodes() {
     ) +
     `<div class="split"><div class="card nodes">${state.nodes.map((a) => btn(`<span class="node-icon">${icon("nodes")}</span><div>${esc(a.name)}<small class="dot ${a.online ? "" : "off"}">#${a.id} · ${a.instances.length} 实例</small>${nodeRisks(a.id).pending ? `<small class="warn">待处理 ${nodeRisks(a.id).pending}</small>` : ""}</div>`, "select", a.id, n.id === a.id ? "active" : "")).join("")}</div>
   <section class="card"><div class="row">${head(esc(n.name))}<div class="spacer"></div>${status(n)}</div><p>${n.online ? "最近上报" : "以下为历史快照"} · ${date(n.seen)}</p>
-  ${hostPanel(n)}<section id="host-history" class="host-history">${hostHistoryControls()}</section><div class="row host-title"><b>Incus 存储与占用</b><div class="spacer"></div>${btn("查看存储池", "page", "agents", "link")}</div><div class="host-grid"><div><small>容器根盘已测</small><b>${bytes(n.host?.storage?.containers_bytes)}</b><small>${unit(n.host?.storage?.containers_measured)} / ${unit(n.host?.storage?.container_count)} 个本地容器</small></div><div><small>实例日志已测</small><b>${bytes(n.host?.storage?.logs_bytes)}</b><small>${storageCoverage[n.host?.storage?.logs_status] || "未取得"}</small></div><div><small>存储池容量可用</small><b>${Array.isArray(n.host?.storage?.pools) ? n.host.storage.pools.filter(p=>p.status === "ok").length + " / " + n.host.storage.pools.length : "—"}</b><small>各池单独显示，避免重复累计</small></div></div><div class="host-title"><b>容器实例 · ${n.instances.length}</b></div>
+  ${maintenancePanel(n)}${hostPanel(n)}<section id="host-history" class="host-history">${hostHistoryControls()}</section><div class="row host-title"><b>Incus 存储与占用</b><div class="spacer"></div>${btn("查看存储池", "page", "agents", "link")}</div><div class="host-grid"><div><small>容器根盘已测</small><b>${bytes(n.host?.storage?.containers_bytes)}</b><small>${unit(n.host?.storage?.containers_measured)} / ${unit(n.host?.storage?.container_count)} 个本地容器</small></div><div><small>实例日志已测</small><b>${bytes(n.host?.storage?.logs_bytes)}</b><small>${storageCoverage[n.host?.storage?.logs_status] || "未取得"}</small></div><div><small>存储池容量可用</small><b>${Array.isArray(n.host?.storage?.pools) ? n.host.storage.pools.filter(p=>p.status === "ok").length + " / " + n.host.storage.pools.length : "—"}</b><small>各池单独显示，避免重复累计</small></div></div><div class="host-title"><b>容器实例 · ${n.instances.length}</b></div>
   <div class="instance-kpis"><div><small>运行中 / 全部</small><strong>${running.length} / ${n.instances.length}</strong></div><div><small>可见未恢复 / 待处理</small><strong>${risks.total} / ${risks.pending}</strong></div><div><small>同网段采样覆盖</small><strong>${scanReady} / ${running.length}</strong></div></div>
   <small>风险仅关联最近 500 条事件中的项目/名称；未显示风险不代表已确认安全。缺少新字段可能为旧 Agent 或采样受限。</small>
-  <div class="toolbar"><input id="search" aria-label="搜索实例" placeholder="搜索实例、项目或 IP" value="${esc(query)}"><select aria-label="运行状态" id="filter">${options({ "": "全部状态", Running: "运行中", Stopped: "已停止" }, filter)}</select><select aria-label="风险与覆盖" id="risk-filter">${options({"":"全部风险与覆盖",active:"可见未恢复风险",pending:"可见待处理风险",high:"可见高风险",missing:"运行中 · 同网段采样缺失",banned:"已受管封禁"},riskFilter)}</select></div>
+  <div class="toolbar"><input id="search" aria-label="搜索实例" placeholder="搜索实例、IP、标签或备注" value="${esc(query)}"><select aria-label="运行状态" id="filter">${options({ "": "全部状态", Running: "运行中", Stopped: "已停止" }, filter)}</select><select aria-label="风险与覆盖" id="risk-filter">${options({"":"全部风险与覆盖",active:"可见未恢复风险",pending:"可见待处理风险",high:"可见高风险",missing:"运行中 · 同网段采样缺失",banned:"已受管封禁"},riskFilter)}</select></div>
   <div id="sort-bar" role="group" aria-label="实例排序">${sortButtons()}</div><div class="scroll" id="instances">${instances()}</div></section></div>`
   );
 }
@@ -680,9 +952,7 @@ function instances() {
       (r) =>
         (!filter || r.status === filter) &&
         (!riskFilter || riskFilter === "active" && r.risk_count > 0 || riskFilter === "pending" && risk.perTarget.get(target(r))?.pending > 0 || riskFilter === "high" && risk.perTarget.get(target(r))?.high > 0 || riskFilter === "missing" && r.status === "Running" && r.subnet_scan == null || riskFilter === "banned" && r.ban === true) &&
-        (target(r) + " " + r.ips.join(" "))
-          .toLowerCase()
-          .includes(query.toLowerCase()),
+        instanceSearchText(r).includes(query.toLowerCase()),
     )
     .sort((a, b) => {
       const x = a[sort], y = b[sort];
@@ -690,7 +960,7 @@ function instances() {
       return descending ? y - x : x - y;
     });
   return rows.length
-    ? `<table><thead><tr><th>容器 / 项目</th><th>CPU / 内存</th><th>系统盘</th><th>实时速率</th><th>连接</th><th>来源 / 去向 IP</th><th>累计收发</th><th>手动处置</th></tr></thead><tbody>${rows.map((r) => `<tr data-action="detail" data-id="${r.i}"><td>${btn(esc(r.name), "detail", r.i, "link")}<small class="dot ${r.status === "Running" ? "" : "off"}">${esc(r.project)} · ${esc(r.ips[0] || r.status)}</small>${instanceRisk(r,risk)}</td><td>${unit(r.cpu, "%")}<small>${bytes(r.memory)}</small></td><td>${bytes(r.disk)}<small>/ ${bytes(r.disk_total)}</small></td><td>${r.speed == null ? "—" : bytes(r.speed)+"/s"}<small>↓ ${bytes(r.rx_rate)}/s<br>↑ ${bytes(r.tx_rate)}/s</small></td><td>${unit(r.connections)}<small>TCP ${unit(r.tcp)} · UDP ${unit(r.udp)}<br>新增 TCP ${unit(r.new_tcp)}</small>${r.subnet_scan?.destinations ? `<small>同网段 · ${unit(r.subnet_scan.destinations)} IP / ${unit(r.subnet_scan.port)} 端口</small>` : ""}</td><td>${unit(r.src_count)} / ${unit(r.dst_count)}<small>${r.src || r.dst ? "查看已采集地址" : "仅数量或未采集"}</small></td><td>↓ ${bytes(r.rx)}<small>↑ ${bytes(r.tx)}</small></td><td class="control-cell">${controlPanel(n, r)}</td></tr>`).join("")}</tbody></table>`
+    ? `<table><thead><tr><th>容器 / 项目</th><th>CPU / 内存</th><th>系统盘</th><th>实时速率</th><th>连接</th><th>来源 / 去向 IP</th><th>累计收发</th><th>手动处置</th></tr></thead><tbody>${rows.map((r) => `<tr data-action="detail" data-id="${r.i}"><td>${btn(esc(r.name), "detail", r.i, "link")}<small class="dot ${r.status === "Running" ? "" : "off"}">${esc(r.project)} · ${esc(r.ips[0] || r.status)}</small>${instanceRisk(r,risk)}${instanceAnnotationPreview(n,r)}</td><td>${unit(r.cpu, "%")}<small>${bytes(r.memory)}</small></td><td>${bytes(r.disk)}<small>/ ${bytes(r.disk_total)}</small></td><td>${r.speed == null ? "—" : bytes(r.speed)+"/s"}<small>↓ ${bytes(r.rx_rate)}/s<br>↑ ${bytes(r.tx_rate)}/s</small></td><td>${unit(r.connections)}<small>TCP ${unit(r.tcp)} · UDP ${unit(r.udp)}<br>新增 TCP ${unit(r.new_tcp)}</small>${r.subnet_scan?.destinations ? `<small>同网段 · ${unit(r.subnet_scan.destinations)} IP / ${unit(r.subnet_scan.port)} 端口</small>` : ""}</td><td>${unit(r.src_count)} / ${unit(r.dst_count)}<small>${r.src || r.dst ? "查看已采集地址" : "仅数量或未采集"}</small></td><td>↓ ${bytes(r.rx)}<small>↑ ${bytes(r.tx)}</small></td><td class="control-cell">${controlPanel(n, r)}</td></tr>`).join("")}</tbody></table>`
     : empty("没有匹配的容器");
 }
 function historyTable(result) {
@@ -899,7 +1169,7 @@ function detail(i) {
   };
   showDetail(r.name,
     `${r.project} · ${n.name} · ${r.status} · 上报于 ${date(n.seen)}${n.online ? "" : " · 离线快照"}`,
-    `${controlPanel(n, r, true)}<div id="net-metrics"></div>${scanPanel(r.subnet_scan)}${historySection()}${localBackupPanel(n,r)}<details><summary>实例配置与套餐</summary><div class="details">${Object.entries(values)
+    `${controlPanel(n, r, true)}${maintenancePanel(n, r, i)}${instanceMetaPanel(n, r, i)}<div id="net-metrics"></div>${scanPanel(r.subnet_scan)}${historySection()}${localBackupPanel(n,r)}<details><summary>实例配置与套餐</summary><div class="details">${Object.entries(values)
         .map(([k, v]) => `<span>${k}</span><b>${esc(v || "—")}</b>`)
         .join(
           "",
@@ -962,13 +1232,15 @@ function abuseCase(c) {
   const numericId = /^[1-9]\d*$/.test(String(reportId ?? "")) && Number.isSafeInteger(Number(reportId));
   const reportBody = report?.body || (typeof c.ai_report === "object" ? c.ai_report?.body : !numericId && typeof c.ai_report === "string" ? c.ai_report : "");
   const suppressed = c.status === "suppressed" || (c.status === "cancelled" && Array.isArray(c.safety?.causes) && c.safety.causes.length > 0);
-  const caseLabel = suppressed ? "未执行 · 安全门槛" : knownStatus(abuseCaseLabels, c.status);
+  const held = c.status === "cancelled" && c.error === "maintenance_hold";
+  const notRun = suppressed || held;
+  const caseLabel = held ? "未下发 · 维护暂停" : suppressed ? "未执行 · 安全门槛" : knownStatus(abuseCaseLabels, c.status);
   const snapshot = c.snapshot || "—";
-  const failed = !suppressed && ["failed", "expired", "snapshot_failed", "stop_failed", "cancelled"].includes(c.status);
+  const failed = !notRun && ["failed", "expired", "snapshot_failed", "stop_failed", "cancelled"].includes(c.status);
   const succeeded = ["succeeded", "banned"].includes(c.status);
-  return `<details class="abuse-case"><summary><span><b>${esc(c.target || "未知实例")}</b><small>${esc(abuseTime(c.created))} · #${esc(c.id)}</small></span><span class="abuse-badges">${tag(caseLabel, failed ? "warn" : succeeded ? "" : "gray")}${suppressed ? tag("未请求 AI", "gray") : tag(knownStatus(abuseAILabels, c.ai_status), ["failed", "inspection_failed", "unavailable"].includes(c.ai_status) ? "warn" : "gray")}</span></summary>
-    <div class="abuse-case-body">${evidenceDetail({"记录 ID": c.id, "目标": c.target, "创建时间": abuseTime(c.created), "完成时间": abuseTime(c.finished), "处置状态": caseLabel, ...(suppressed ? {"自动任务":"未下发", "AI 状态":"未请求 AI"} : {"处置错误": c.error, "封禁前快照": snapshot, "AI 状态": knownStatus(abuseAILabels, c.ai_status), "取证错误": c.inspection_error, ...(numericId ? {"AI 报告 ID": reportId} : {})})})}
-    ${suppressed ? abuseSafety(c) : c.error ? `<p class="note abuse-error">处置错误：${esc(c.error)}</p>` : ""}
+  return `<details class="abuse-case"><summary><span><b>${esc(c.target || "未知实例")}</b><small>${esc(abuseTime(c.created))} · #${esc(c.id)}</small></span><span class="abuse-badges">${tag(caseLabel, failed ? "warn" : succeeded ? "" : "gray")}${notRun ? tag("未请求 AI", "gray") : tag(knownStatus(abuseAILabels, c.ai_status), ["failed", "inspection_failed", "unavailable"].includes(c.ai_status) ? "warn" : "gray")}</span></summary>
+    <div class="abuse-case-body">${evidenceDetail({"记录 ID": c.id, "目标": c.target, "创建时间": abuseTime(c.created), "完成时间": abuseTime(c.finished), "处置状态": caseLabel, ...(notRun ? {"自动任务":"未下发", "AI 状态":"未请求 AI"} : {"处置错误": c.error, "封禁前快照": snapshot, "AI 状态": knownStatus(abuseAILabels, c.ai_status), "取证错误": c.inspection_error, ...(numericId ? {"AI 报告 ID": reportId} : {})})})}
+    ${held ? '<p class="note">维护期间取消了尚未下发的自动封禁；不代表风险已解除。</p>' : suppressed ? abuseSafety(c) : c.error ? `<p class="note abuse-error">处置错误：${esc(c.error)}</p>` : ""}
     ${!suppressed && c.inspection_error ? `<p class="note abuse-error">取证未完成：${esc(c.inspection_error)}</p>` : ""}
     ${!suppressed && ["failed", "inspection_failed"].includes(c.ai_status) ? '<p class="note abuse-error">AI 或取证未完成。规则命中记录仍可核查；如已保存进程证据，可继续读取，不代表 AI 已成功或无风险。</p>' : ""}
     <div><b>触发原因 · ${Array.isArray(c.reasons) ? c.reasons.length : 0}</b><div class="abuse-reasons">${Array.isArray(c.reasons) && c.reasons.length ? c.reasons.map(abuseReason).join("") : "<p>未记录触发详情。</p>"}</div></div>
@@ -981,7 +1253,7 @@ function abusePanel(n) {
   const ruleCount = Object.keys(abuseRules).filter(k => policy?.rules?.[k]?.enabled === true).length;
   const health = !dashboardReady || !n.online ? "待核实" : policy?.enabled !== true ? "策略未启用" : !ruleCount ? "无启用规则" : h.capable ? "部分或全部实例具备能力" : "本机能力不足或未知";
   return `<section class="card abuse-panel"><div class="row agent-heading"><div><h2>自动滥用处置 · ${esc(n.name)}</h2><small>按节点独立配置，默认关闭；仅在策略和 Agent 本机许可均满足时才可自动封禁。</small></div><div class="spacer"></div><button type="button" data-action="abusePolicy" data-id="${esc(n.id)}" ${!policy || state.demo || !dashboardReady ? "disabled" : ""}>编辑策略</button></div>
-    <div class="abuse-health"><div><small>主控策略</small>${tag(!policy ? "未提供" : policy.enabled === true ? "已启用" : "已关闭", policy?.enabled === true ? "warn" : "gray")}<small>${ruleCount} / 5 条规则启用</small></div><div><small>本机自动封禁能力</small><b data-abuse-local>${esc(h.local)}</b><small>${h.unknown ? `${h.unknown} 个运行实例能力未知 · ` : ""}须在宿主机显式许可</small></div><div><small>健康状态</small><b data-abuse-health>${esc(health)}</b><small>${n.online ? "节点在线" : "节点离线或未上报"} · 上报于 ${esc(date(n.seen))}</small></div><div><small>后续分析与通知</small><b>${!policy ? "—" : `AI ${policy.auto_ai ? state.services.ai ? "开" : "未配置服务" : "关"} · Telegram ${policy.telegram ? state.services.tg ? "开" : "未配置服务" : "关"}`}</b><small>${policy?.telegram && policy.telegram_details ? "发送详细信息" : "不发送详细信息"}</small></div></div>
+    ${maintenancePanel(n)}<div class="abuse-health"><div><small>主控策略</small>${tag(!policy ? "未提供" : policy.enabled === true ? "已启用" : "已关闭", policy?.enabled === true ? "warn" : "gray")}<small>${ruleCount} / 5 条规则启用</small></div><div><small>本机自动封禁能力</small><b data-abuse-local>${esc(h.local)}</b><small>${h.unknown ? `${h.unknown} 个运行实例能力未知 · ` : ""}须在宿主机显式许可</small></div><div><small>健康状态</small><b data-abuse-health>${esc(health)}</b><small>${n.online ? "节点在线" : "节点离线或未上报"} · 上报于 ${esc(date(n.seen))}</small></div><div><small>后续分析与通知</small><b>${!policy ? "—" : `AI ${policy.auto_ai ? state.services.ai ? "开" : "未配置服务" : "关"} · Telegram ${policy.telegram ? state.services.tg ? "开" : "未配置服务" : "关"}`}</b><small>${policy?.telegram && policy.telegram_details ? "发送详细信息" : "不发送详细信息"}</small></div></div>
     <p class="note">网页不能开启本机许可。需在此节点宿主机显式执行 <code class="abuse-inline-code">sudo iaudit auto-ban-enable</code>。自动封禁先创建快照，再停止实例；快照创建失败则不得自动封禁。</p>
     ${!policy ? '<p>当前主控未提供自动处置策略，无法编辑。</p>' : state.demo ? '<p>演示模式仅供查看，不可保存。</p>' : ""}
     <div class="abuse-history"><div class="row"><h2>最近 10 条处置记录</h2><div class="spacer"></div>${tag(Array.isArray(cases) ? `${Math.min(cases.length, 10)} 条` : "未提供", "gray")}</div>
@@ -1056,6 +1328,32 @@ async function submitAbusePolicy(f) {
     b.textContent = old;
   }
 }
+const receiptOutcomes = new Map([
+  ["confirmed", ["回执确认", ""]], ["partial", ["部分完成", "warn"]],
+  ["failed", ["运行失败", "red"]], ["uncertain", ["结果待核对", "warn"]],
+]);
+const receiptPhases = new Map([["stop", "停机"], ["snapshot", "快照"], ["export", "导出"], ["upload", "上传"], ["recovery", "实例运行状态恢复"]]);
+const receiptPhaseStates = new Map([
+  ["not_attempted", ["未尝试", "gray"]], ["not_needed", ["无需执行", "gray"]], ["confirmed", ["已确认", ""]],
+  ["uncertain", ["待核对", "warn"]], ["failed", ["失败", "red"]], ["manual_required", ["需人工处理", "warn"]],
+]);
+const receiptBadge = (dictionary, value) => tag(...(dictionary.get(value) || ["未记录", "gray"]));
+const receiptTime = t => Number.isFinite(t) ? new Date(t * 1000).toLocaleString("zh-CN", {hour12:false}) : "—";
+function backupReceipt(n) {
+  const r = n.host?.backup_status;
+  const published = r?.version === 1 && Number.isFinite(r.published_at);
+  return `<section class="backup-receipt" aria-labelledby="backup-receipt-heading"><div class="row annotation-heading"><div><b id="backup-receipt-heading">最近公开的备份回执</b><small>由被控管理员手动发布，主控只读</small></div><div class="spacer"></div>${published ? receiptBadge(receiptOutcomes, r.outcome) : tag("暂无公开回执", "gray")}${!n.online || !dashboardReady ? tag("非实时快照", "gray") : ""}</div>
+    ${published ? `<div class="backup-receipt-body">
+      <div class="backup-receipt-grid"><div><small>手动发布时间</small><b>${receiptTime(r.published_at)}</b></div><div><small>开始时间</small><b>${receiptTime(r.started_at)}</b></div><div><small>结束时间</small><b>${receiptTime(r.finished_at)}</b></div></div>
+      ${r.phases ? `<div class="backup-receipt-phases">${Array.from(receiptPhases, ([key, label]) => `<span>${label} ${receiptBadge(receiptPhaseStates, r.phases[key])}</span>`).join("")}</div>` : '<small>回执尚未记录阶段结果。</small>'}
+      <small>归档大小：${bytes(historyNumber(r.size_bytes))}</small>
+      ${typeof r.sha256 === "string" && /^[0-9a-f]{64}$/.test(r.sha256) ? `<small>SHA-256</small><code>${esc(r.sha256)}</code>` : ""}
+      ${r.manual_reconcile === true ? `<p class="note">需要在被控终端人工核对，不要仅凭此回执假定备份或实例状态。</p>` : "<small>未标记为需要人工核对。</small>"}
+    </div>` : '<small>未收到可显示的回执：可能未发布、已撤回，或 Agent 版本不支持。不能据此判断备份是否配置或完成。</small>'}
+    <small>已确认上传 ≠ 已验证可恢复。运行状态恢复指原实例恢复运行，不是从归档还原。此处仅显示最近心跳快照，离线时不保证实时。</small>
+    <div class="backup-receipt-grid backup-receipt-commands"><div><small>在被控手动发布</small>${commandBox("sudo iaudit container-backup-publish-status", "backup-receipt-publish")}</div><div><small>在被控撤回发布（随心跳更新）</small>${commandBox("sudo iaudit container-backup-unpublish-status", "backup-receipt-unpublish")}</div></div>
+  </section>`;
+}
 function agents() {
   const n = node(), total = state.nodes.length, online = state.nodes.filter(x => x.online).length;
   const running = n?.instances.filter(r => r.status === "Running") || [];
@@ -1082,7 +1380,7 @@ function agents() {
       <section class="card"><small class="step">02 · 检查与维护</small><h2>本机维护命令</h2><p>在对应被控终端运行。诊断会核对本地实例和连接可见性，不会修改 Incus。</p>
       <small>检查采集环境</small>${commandBox("sudo iaudit probe", "probe-command")}<small>更新 Agent 并保留配对</small>${commandBox("sudo iaudit update", "update-command")}</section>
     </div>
-    ${n ? `<section class="card"><div class="row capacity-heading">${head("容器业务备份 · 独立 WebDAV")}<div class="spacer"></div>${tag("本机手动","gray")}</div><p>在被控宿主机配置专用目录和凭据，不复用主控审计数据库备份。当前不通过主控远程触发，适用于指定维护窗口、获得授权的容器。</p><div class="agent-steps"><div><small>初次独立配置（均需 Agent 更新）</small>${commandBox("sudo iaudit container-backup-config", "backup-config-command")}</div><div><small>查询本机独立配置与最近一次运行回执（不显示凭据）</small>${commandBox("sudo iaudit container-backup-status", "backup-status-command")}</div></div><small>在「节点与实例 → 实例详情」复制身份绑定的备份命令。最近一次本机运行回执包含各阶段、结果、时间戳及可用时的归档大小与 SHA-256；并非主控任务状态，也不代表上传后已验证可恢复。安全停机、快照、导出和恢复操作由本机确认；网页任务、计划和恢复演练为后续功能。</small></section>` : ""}
+    ${n ? `<section class="card"><div class="row capacity-heading">${head("容器业务备份 · 独立 WebDAV")}<div class="spacer"></div>${tag("本机手动","gray")}</div><p>在被控宿主机配置专用目录和凭据，不复用主控审计数据库备份。当前不通过主控远程触发，适用于指定维护窗口、获得授权的容器。</p><div class="agent-steps"><div><small>初次独立配置（均需 Agent 更新）</small>${commandBox("sudo iaudit container-backup-config", "backup-config-command")}</div><div><small>查询本机独立配置与最近一次运行回执（不显示凭据）</small>${commandBox("sudo iaudit container-backup-status", "backup-status-command")}</div></div><small>在「节点与实例 → 实例详情」复制身份绑定的备份命令。最近一次本机运行回执包含各阶段、结果、时间戳及可用时的归档大小与 SHA-256；并非主控任务状态，也不代表上传后已验证可恢复。安全停机、快照、导出和恢复操作由本机确认；管理台不远程停机、上传或启动备份。</small>${backupReceipt(n)}</section>` : ""}
     ${pending.length ? `<section class="card">${head("待使用的配对码")}${pending.map((p,i)=>`<div class="line row"><b>${esc(p.name)}</b><small>有效至 ${date(p.expires)}</small><div class="spacer"></div>${btn("取消配对码", "cancelPair", i, "danger")}</div>`).join("")}</section>` : ""}
     ${n ? `<section class="card"><div class="row agent-heading"><h2>卸载与解绑 · ${esc(n.name)}</h2><div class="spacer"></div>${btn("解除绑定", "revoke", n.id, "danger")}</div>
     <p>先在被控终端卸载 Agent，再解除绑定。主控会撤销令牌并移除当前快照，保留历史记录。不会删除或停止 Incus 实例。</p>
@@ -1636,7 +1934,7 @@ function manageStorage() {
       $("#storage-size").innerHTML = `<b>数据库总占用 · ${bytes(data.size)}</b><small>包含索引和可复用空间，逻辑删除后文件不一定立即缩小。</small>`;
       result.innerHTML = `<b>${esc(form.elements.node.selectedOptions[0].text)} · 匹配 ${unit(total)} 条</b>
         <small>${scope.start ? date(scope.start) : "最早"} 至 ${date(scope.end)}（不含）</small>
-        <div class="host-grid">${Object.entries({samples:"实例采样明细",host_samples:"宿主机资源采样",hourly:"小时趋势",events:"已结束事件",reports:"审计报告",abuse_cases:"已结束处置与抑制记录"}).map(([k,label]) => `<div><small>${label}</small><b>${unit(counts[k])}</b></div>`).join("")}</div>
+        <div class="host-grid">${Object.entries({samples:"实例采样明细",host_samples:"宿主机资源采样",pool_samples:"存储池容量采样",hourly:"小时趋势",events:"已结束事件",reports:"审计报告",abuse_cases:"已结束处置与抑制记录"}).map(([k,label]) => `<div><small>${label}</small><b>${unit(counts[k])}</b></div>`).join("")}</div>
         ${total ? `<p>匹配记录：${date(data.first)} 至 ${date(data.last)}。保留节点、最新快照、活动告警、操作日志和系统配置。删除不可撤销，建议先备份。</p>
         <form id="purge"><label>输入「清除历史」确认<input required name="confirm" autocomplete="off" pattern="清除历史"></label><button class="danger">永久清除 ${unit(total)} 条</button></form>` : "<small>此范围没有可清理的历史记录。</small>"}`;
       if (total) $("#purge").preview = {...scope, counts};
@@ -1743,6 +2041,9 @@ document.addEventListener("click", async (e) => {
       case "refreshHostHistory":
         await loadHostHistory();
         return;
+      case "refreshPoolHistory":
+        await loadPoolHistory();
+        return;
       case "period":
         period = +id;
         render();
@@ -1764,6 +2065,17 @@ document.addEventListener("click", async (e) => {
       case "abusePolicy":
         if (n) editAbusePolicy(n);
         return;
+      case "nodeMaintenance":
+        if (n) editMaintenance(n);
+        return;
+      case "instanceMaintenance":
+      case "instanceMeta": {
+        const current = node(), r = current?.instances[+id];
+        if (!r) return;
+        if (action === "instanceMaintenance") editMaintenance(current, r);
+        else editInstanceMeta(current, r);
+        return;
+      }
       case "history":
         eventHistory(+id);
         return;
@@ -1878,9 +2190,9 @@ document.addEventListener("click", async (e) => {
 });
 document.addEventListener("submit", async (e) => {
   e.preventDefault();
-  const f = e.target,
-    formId = f.getAttribute("id"),
-    d = Object.fromEntries(new FormData(f)),
+  const f = e.target, formId = f.getAttribute("id");
+  if (formId === "maintenance-form" || formId === "instance-meta-form") return submitAnnotation(f, e.submitter);
+  const d = Object.fromEntries(new FormData(f)),
     b = f.querySelector("button"),
     old = b?.textContent;
   if (formId === "integration") return updateIntegration(f, e.submitter || b, d);
@@ -1963,6 +2275,23 @@ document.addEventListener("change", (e) => {
     if (!Object.hasOwn(hostHistoryWindows, value)) return;
     hostHistoryHours = +value;
     loadHostHistory();
+    return;
+  }
+  if (id === "pool-history-pool" && state && page === "agents" && node()) {
+    const n = node(), pool = storagePools(n).find(p => p.name === value);
+    resetPoolHistory();
+    if (pool) poolHistorySelection = {node:n.id, pool:pool.name};
+    $("#pool-history-range").disabled = !pool;
+    $("#pool-history-refresh").disabled = !pool;
+    if (pool) loadPoolHistory();
+    else $("#pool-history-result").innerHTML = poolHistoryResult();
+    return;
+  }
+  if (id === "pool-history-range") {
+    if (Object.hasOwn(hostHistoryWindows, value) && selectedHistoryPool()) {
+      poolHistoryHours = +value;
+      loadPoolHistory();
+    }
     return;
   }
   if (id === "agent-select") selected = +value;

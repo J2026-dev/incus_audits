@@ -68,6 +68,7 @@ def dump_postgres(path):
     subprocess.run(['pg_dump', '--no-password', '--format=custom', '--no-owner', '--no-acl',
                     '--exclude-table-data=public.pairing', '--exclude-table-data=public.outbox',
                     '--exclude-table-data=public.commands', '--exclude-table-data=public.inspection_jobs',
-                    '--exclude-table-data=public.abuse_observations',
+                    '--exclude-table-data=public.abuse_observations', '--exclude-table-data=public.backup_latest',
+                    '--exclude-table-data=public.maintenance_holds',
                     '--file', str(path)], timeout=1800, check=True)
     subprocess.run(['pg_restore', '--list', str(path)], stdout=subprocess.DEVNULL, check=True, timeout=60)

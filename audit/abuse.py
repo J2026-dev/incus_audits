@@ -8,7 +8,7 @@ import json
 from collections import Counter
 from uuid import uuid4
 
-from . import control, inspection, store as s
+from . import control, inspection, maintenance, store as s
 
 MAX_WINDOW = 1440  # minutes
 COOLDOWN = 1800  # after a decision, prevents repeated snapshots during an incident
@@ -294,7 +294,7 @@ def safety_causes(safety, qualified_instances):
     return causes
 
 
-def guard_queued(db, node, ts, qualified_instances):
+def guard_queued(db, node, ts, qualified_instances, *, held_potential=0):
     """Cancel blocked reservations lacking a delivery marker before dispatch.
 
     A queued task admitted before the current limits must not bypass them at
@@ -309,7 +309,7 @@ def guard_queued(db, node, ts, qualified_instances):
                         "AND c.status='pending' AND c.delivered IS NULL", (ident,)).fetchall()
     for task in queued:
         safety = safety_budget(db, ident, ts, exclude_id=task['id'])
-        causes = safety_causes(safety, qualified_instances)
+        causes = safety_causes(safety, qualified_instances + held_potential)
         # A missing or inconsistent case is not authorization for first delivery.
         if task['case_status'] != 'pending':
             causes.append('auto_case_unresolved')
@@ -317,6 +317,8 @@ def guard_queued(db, node, ts, qualified_instances):
             continue
         error = causes[0]
         safety.update(causes=causes, qualified_instances=qualified_instances, phase='first_delivery')
+        if held_potential:
+            safety['held_potential'] = held_potential
         db.execute("UPDATE commands SET status='cancelled',error=?,finished=? WHERE id=? "
                    "AND status='pending' AND delivered IS NULL", (error, ts, task['id']))
         if task['context'] is not None:
@@ -344,8 +346,21 @@ def record_suppression(db, node, row, ts, policy, context, safety):
     s.log(db, f"自动封禁已抑制 · {node['name']} · {target} · {error}")
 
 
+def could_trigger(policy, row, values):
+    if values[1] is not None and policy['rules']['traffic']['enabled']:
+        return True
+    for key, metric in METRIC_KEYS.items():
+        rule, value = policy['rules'][key], row.get(metric)
+        if rule['enabled'] and value is not None and (value >= rule['threshold'] if key == 'new_tcp' else value > rule['threshold']):
+            return True
+    return False
+
+
 def on_report(db, node, rows, sampled, ts, *, deliver):
     """Capture policy-scoped observations only for currently authorized instances."""
+    held = maintenance.enforce(db, node['id'], ts)
+    if maintenance.NODE_SCOPE in held:
+        return False
     policy, since = get_policy(db, node['id'])
     if not policy['enabled'] or not fresh(node, sampled, ts) or sampled < since:
         return False
@@ -370,10 +385,18 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
     reconcile(db, ts, ident)
     busy = bool(db.execute("SELECT 1 FROM commands WHERE node=? AND status='pending' LIMIT 1", (ident,)).fetchone())
     qualified = []
+    held_potential = 0
     for row in candidates:
         uuid, target = row['uuid'], control.target_of(row)
         values = observation(row, previous, sampled, since)
         if all(v is None for v in values[1:]):
+            continue
+        if maintenance.is_held(held, target, uuid):
+            # No evidence or decisions for this instance. Conservatively count
+            # a possible qualifying peer so a hold cannot bypass the shared-
+            # anomaly guard for another instance in this same report.
+            if deliver and could_trigger(policy, row, values):
+                held_potential += 1
             continue
         db.execute('INSERT INTO abuse_observations(node,uuid,target,sampled,span,rx,tx,new_tcp,tcp,src,dst) '
                    'VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(node,uuid,target,sampled) DO NOTHING',
@@ -381,12 +404,7 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
         if not deliver:
             continue
         # Skip expensive scans when none of the current values could trigger.
-        potential = values[1] is not None and policy['rules']['traffic']['enabled']
-        for key, metric in METRIC_KEYS.items():
-            rule, value = policy['rules'][key], row.get(metric)
-            if rule['enabled'] and value is not None and (value >= rule['threshold'] if key == 'new_tcp' else value > rule['threshold']):
-                potential = True
-        if not potential:
+        if not could_trigger(policy, row, values):
             continue
         history = db.execute('SELECT sampled,span,rx,tx,new_tcp,tcp,src,dst FROM abuse_observations '
                              'WHERE node=? AND uuid=? AND target=? AND sampled>? ORDER BY sampled',
@@ -402,7 +420,7 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
     # Also check existing reservations, even if nothing qualifies right now.
     # This runs before control.dispatch and never alters a delivered command.
     if busy:
-        guard_queued(db, node, ts, len(qualified))
+        guard_queued(db, node, ts, len(qualified), held_potential=held_potential)
     if not qualified:
         return True
     # Decide only after seeing every candidate in this report. Multiple distinct
@@ -410,8 +428,10 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
     # to pick the first container to stop. Include targets still in cooldown in
     # this check, since a previous disposition does not rule out a shared cause.
     safety = safety_budget(db, ident, ts)
-    causes = safety_causes(safety, len(qualified))
+    causes = safety_causes(safety, len(qualified) + held_potential)
     safety.update(causes=causes, qualified_instances=len(qualified), phase='admission')
+    if held_potential:
+        safety['held_potential'] = held_potential
     for row, context in qualified:
         uuid, target = row['uuid'], control.target_of(row)
         # Suppressions are not admissions and must not extend action cooldown.

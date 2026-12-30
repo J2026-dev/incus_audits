@@ -256,7 +256,7 @@ class Store(unittest.TestCase):
                 db.execute('INSERT INTO events(node,ended) VALUES(?,NULL)', (node,))
             db.execute('INSERT INTO reports(ts) VALUES(4000)')
             counts = storage.preview(db, scope)['counts']
-            self.assertEqual(counts, dict(samples=2,host_samples=0,hourly=1,events=1,reports=1,abuse_cases=0))
+            self.assertEqual(counts, dict(samples=2,host_samples=0,pool_samples=0,hourly=1,events=1,reports=1,abuse_cases=0))
             self.assertEqual(storage.preview(db, dict(scope, start=3601))['counts']['hourly'], 0)
             for invalid in [dict(node=9),dict(start=7200),dict(node=False),dict(end=s.now()+7200)]:
                 with self.assertRaises(ValueError):
@@ -469,7 +469,7 @@ class Contract(unittest.TestCase):
                 headers['X-Audit']='1'
                 req('/api/v1/login',401,{'password':'incorrect'})
                 req('/api/v1/integrations',401)
-                for route in ('storage', 'purge', 'network', 'host-history', 'backup', 'settings', 'pair', 'integrations', 'rebind', 'pair/cancel'):
+                for route in ('storage', 'purge', 'network', 'host-history', 'pool-history', 'maintenance', 'instance-meta', 'backup', 'settings', 'pair', 'integrations', 'rebind', 'pair/cancel'):
                     req('/api/v1/' + route, 401, {})
                 req('/api/v1/login',200,{'password':'test'})
                 api.services.file = Path(tmp)/'settings.json'
@@ -479,7 +479,9 @@ class Contract(unittest.TestCase):
                 code=req('/api/v1/pair',200,{'name':'one'})['code']
                 origin='http://127.0.0.1:'+str(api.server_port)
                 token=agent.post(origin,'/api/v1/enroll',code,{})['token']
-                report=dict(instances=[],sampled=s.now(),version=agent.VERSION,arch='test')
+                ident = str(uuid4())
+                instance = dict(name='ct', project='default', uuid=ident, status='Stopped')
+                report=dict(instances=[instance],sampled=s.now(),version=agent.VERSION,arch='test')
                 self.assertEqual(agent.post(origin,'/api/v1/report',token,report),{'interval':15})
                 state=req('/api/v1/dashboard',200)
                 self.assertTrue({'nodes','trend','events','reports','settings','services','logs'}<=state.keys())
@@ -488,6 +490,17 @@ class Contract(unittest.TestCase):
                 trends = req('/api/v1/host-history',200,dict(node=1,hours=1))
                 self.assertEqual(trends['samples'], 1)
                 req('/api/v1/host-history',400,dict(node=9,hours=1))
+                meta = dict(node=1,target='default/ct',uuid=ident,tags=['test'],note='test admin note')
+                req('/api/v1/instance-meta',400,dict(meta,uuid=str(uuid4())))
+                req('/api/v1/instance-meta',200,meta)
+                hold = dict(node=1,target=None,uuid=None,minutes=20,reason='test hold')
+                req('/api/v1/maintenance',200,hold)
+                node = req('/api/v1/dashboard',200)['nodes'][0]
+                self.assertEqual(node['maintenance']['reason'],hold['reason'])
+                self.assertEqual(node['instances'][0]['meta']['tags'],['test'])
+                req('/api/v1/maintenance',200,dict(hold,minutes=0,reason=''))
+                self.assertIsNone(req('/api/v1/dashboard',200)['nodes'][0]['maintenance'])
+                self.assertEqual(req('/api/v1/pool-history',200,dict(node=1,pool='p1',hours=1))['pressure'], 'unknown')
                 req('/api/v1/purge',400,{'confirm':'wrong'})
                 history = dict(node=1, start=0, end=s.now())
                 preview = req('/api/v1/storage',200,history)

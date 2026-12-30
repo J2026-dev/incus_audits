@@ -18,14 +18,17 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from audit import abuse, control, inspection, storage, host_history, store as s
+from audit import abuse, control, inspection, storage, host_history, pool_history, maintenance, instance_meta, store as s
 from audit.database import dump_postgres
 from audit.services import evidence, telegram_command
+from test_pool_history import pool, storage as pool_storage
+from test_backup_projection import public_receipt
 
 
-EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations')
-TABLES = ('pairing', 'nodes', 'host_snapshot', 'host_samples', 'samples', 'hourly', 'events',
-          'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases')
+EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations',
+             'backup_latest', 'maintenance_holds')
+TABLES = ('pairing', 'nodes', 'host_snapshot', 'host_samples', 'pool_samples', 'pool_series', 'samples', 'hourly', 'events',
+          'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases')
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy' / 'iaudit'
 
 
@@ -84,7 +87,8 @@ class PostgreSQLBackupUnit(unittest.TestCase):
             self.assertIn(flag, args)
         cleanup = deploy_args('psql', 'public.commands')
         self.assertIn('ON_ERROR_STOP=1', cleanup)
-        self.assertIn('public.abuse_observations', cleanup[cleanup.index('-c') + 1])
+        for table in ('abuse_observations', 'backup_latest', 'maintenance_holds'):
+            self.assertIn(f'public.{table}', cleanup[cleanup.index('-c') + 1])
         self.assertIn('UPDATE public.abuse_policies SET enabled=0', cleanup[cleanup.index('-c') + 1])
 
 
@@ -180,17 +184,28 @@ class PostgreSQL(unittest.TestCase):
             token = s.enroll(db,s.issue(db,'test'))
             s.issue(db,'pending')
             s.configure(db,{'disk':70})
+            observed = self.ts + 1
+            ident = str(uuid4())
+            receipt = public_receipt(self.ts)
             for i in range(2):
                 self.ts += 1
-                s.report(db,token,dict(arch='x86_64',version='test',sampled=s.now(),host=dict(cpu=42),instances=[dict(
-                    name='demo',project='default',status='Running',disk=8,disk_total=10,tcp=25+i,rx_bytes=9,tx_bytes=3)]))
+                host = dict(cpu=42,storage=pool_storage(observed,[pool(used=82)]),backup_status=receipt)
+                s.report(db,token,dict(arch='x86_64',version='test',sampled=s.now(),host=host,instances=[dict(
+                    name='demo',project='default',status='Running',uuid=ident,disk=8,disk_total=10,tcp=25+i,rx_bytes=9,tx_bytes=3)]))
+            instance_meta.configure(db,dict(node=1,target='default/demo',uuid=ident,tags=['qa'],note='local'))
+            maintenance.configure(db,dict(node=1,target=None,uuid=None,minutes=1,reason='maintenance test'))
             s.maintain(db)
             data = s.dashboard(db)
             self.assertEqual(data['nodes'][0]['host']['cpu'],42)
+            self.assertEqual(data['nodes'][0]['host']['backup_status'],receipt)
+            self.assertEqual(data['nodes'][0]['maintenance']['reason'],'maintenance test')
+            self.assertEqual(data['nodes'][0]['instances'][0]['meta']['tags'],['qa'])
             self.assertEqual(data['events'][0]['hits'],2)
             self.assertEqual(sum(x['rx'] for x in data['trend']),18)
             self.assertIn('series',evidence(db,1,'default/demo','hour')[1])
-            self.assertIn('demo',telegram_command(db,{'chat':{'type':'private','id':3},'from':{'id':3},'text':'/alerts'},3))
+            chat = {'chat': {'type': 'private', 'id': 3}, 'from': {'id': 3}}
+            self.assertIn('demo',telegram_command(db,dict(chat,text='/alerts'),3))
+            self.assertIn('当前风险事件：活动 1',telegram_command(db,dict(chat,text='/digest'),3))
             self.assertEqual(data['unacked'], 1)
             s.acknowledge(db,1)
             self.assertEqual(s.dashboard(db)['unacked'], 0)
@@ -205,11 +220,17 @@ class PostgreSQL(unittest.TestCase):
             history = host_history.history(db, dict(node=1,hours=1))
             self.assertEqual(history['samples'], 2)
             self.assertEqual(next(b['cpu'] for b in history['rows'] if b['samples']), 42)
+            pool_query = dict(node=1,pool='pool-a',hours=1)
+            pools = pool_history.history(db,pool_query)
+            self.assertEqual((pools['samples'],pools['pressure'],pools['latest']['used']),(1,'warning',82))
+            self.assertEqual(preview['counts']['pool_samples'], 1)
             self.assertEqual(preview['counts']['host_samples'], 2)
             self.assertEqual(preview['counts']['samples'], 2)
             storage.purge(db, dict(scope, counts=preview['counts'], confirm='清除历史'))
             self.assertEqual(storage.preview(db, scope)['counts']['samples'], 0)
             self.assertEqual(host_history.history(db, dict(node=1,hours=1))['samples'], 0)
+            self.assertEqual(pool_history.history(db,pool_query)['samples'], 0)
+            self.assertEqual(s.dashboard(db)['nodes'][0]['host']['backup_status'], receipt)
             self.assertEqual(len(s.dashboard(db)['nodes'][0]['instances']), 1)
 
     def seed_control(self):
@@ -482,8 +503,11 @@ class PostgreSQL(unittest.TestCase):
             pending_inspection = inspection.enqueue(db, inspection_request)
             policy = abuse.default_policy() | {'enabled': True}
             abuse.configure(db,dict(id=1,policy=policy,confirm='node'))
+            maintenance.configure(db,dict(node=1,target=None,uuid=None,minutes=10,reason='temporary'))
+            # Seed legacy/inconsistent rows after the hold purges matching evidence.
             db.execute('INSERT INTO abuse_observations(node,uuid,target,sampled,tcp) VALUES(?,?,?,?,?)',
                        (1,self.instance['uuid'],'p/ct',self.ts,900))
+            db.execute('INSERT INTO backup_latest VALUES(?,?,?)', (1,self.ts,json.dumps(public_receipt(self.ts))))
             for table in EPHEMERAL:
                 self.assertGreater(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 0)
         source = self.tasks()
@@ -513,6 +537,8 @@ class PostgreSQL(unittest.TestCase):
                 db.execute('DROP TABLE abuse_observations')
                 db.execute('DROP TABLE abuse_policies')
                 db.execute('DROP TABLE abuse_cases')
+                db.execute('DROP TABLE maintenance_holds')
+                db.execute('DROP TABLE backup_latest')
             subprocess.run([*raw_dump, '-f', str(archives['legacy'])], check=True, timeout=60)
 
             restore_args = disposable_db_args(deploy_args('pg_restore', '--clean'), 'ia_restore')
@@ -548,8 +574,8 @@ class PostgreSQL(unittest.TestCase):
                         s.init(None)  # exactly what a restarted controller does
                         self.assertEqual(self.tasks(), [])
                         with s.connect(None) as db:
-                            self.assertEqual(db.execute('SELECT count(*) FROM inspection_jobs').fetchone()[0],0)
-                            self.assertEqual(db.execute('SELECT count(*) FROM abuse_observations').fetchone()[0],0)
+                            for table in ('inspection_jobs', 'abuse_observations', 'backup_latest', 'maintenance_holds'):
+                                self.assertEqual(db.execute('SELECT count(*) FROM ' + table).fetchone()[0],0)
                             self.assertFalse(abuse.get_policy(db,1)[0]['enabled'])
                             for job in old_inspections | ({previous_inspection} if previous_inspection else set()):
                                 with self.assertRaises(ValueError):

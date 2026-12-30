@@ -36,4 +36,11 @@
 
 ## 开发进度：本机最小作业回执
 
-`sudo iaudit container-backup-status` 返回独立配置状态和 `last_run`，取自受控宿主的 `/etc/incus-audits/container-backup-last-run.json`（单份、最大 4 KiB、0600、原子替换）。运行备份前先记录不确定标记；不能写入则不启动操作，异常中断不会把上次成功误认为本次结果。完成后保存固定阶段与结果、UTC 时间、导出确认后的大小和 SHA-256；结果写入失败不会重试备份，管理员须保存命令输出并核验。`missing` 无记录、`unavailable` 不能安全读取、`confirmed` 操作成功回执、`partial` 部分操作确认、`failed` 未确认任何阶段、`uncertain` 状态须人工核对。该文件不含目标实例标识、对象名、凭据、URL、原始错误或业务内容；仅本机状态命令读，不经 Agent、TG 或 AI 上传。远程任务队列、单独授权和可选状态投影仍待实施。
+`sudo iaudit container-backup-status` 返回独立配置状态和 `last_run`，取自受控宿主的 `/etc/incus-audits/container-backup-last-run.json`（单份、最大 4 KiB、0600、原子替换）。运行备份前先记录不确定标记；不能写入则不启动操作，异常中断不会把上次成功误认为本次结果。完成后保存固定阶段与结果、UTC 时间、导出确认后的大小和 SHA-256；结果写入失败不会重试备份，管理员须保存命令输出并核验。`missing` 无记录、`unavailable` 不能安全读取、`confirmed` 操作成功回执、`partial` 部分操作确认、`failed` 未确认任何阶段、`uncertain` 状态须人工核对。该文件不含目标实例标识、对象名、凭据、URL、原始错误或业务内容；原始文件仍在本机且默认不上传。远程任务队列和独立远程任务授权仍待实施。
+
+
+## 只读回执发布（未发布）
+
+在被控宿主机运行 `sudo iaudit container-backup-publish-status`，输入 `PUBLISH` 同意。一次同意只向当前绑定的主控发布这一份结果，后续新备份不自动替换；需要重新发布才能更新。`sudo iaudit container-backup-unpublish-status` 撤回本机发布，主控页面在下次成功心跳读不到回执后更新；节点离线时不保证立刻清除已显示的副本。
+
+只发送结果、阶段、时间、人工核对标记和可用时的归档大小与 SHA-256，不发送实际对象、路径、目标实例或 WebDAV 配置。沿用原有 sampler 只读目录桥，不新增备份权限或挂载。主控仅保留最新接受心跳的只读投影；该表数据不在本地数据库备份和 WebDAV 数据库备份内，恢复后不会复用这些临时投影。看见“上传确认”不代表已经恢复验证，也不表示容器当前仍为同一状态。

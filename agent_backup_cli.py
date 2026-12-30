@@ -16,30 +16,20 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 
+from agent import (BACKUP_PUBLICATION_LIMIT, BACKUP_PUBLICATION_NAME, PAIR_CONFIG_LIMIT,
+                   pairing_fingerprint, read_private_sampler_json, unique_json_object)
 from agent_backup import (BackupConfig, BackupError, BackupTarget, GIB,
                           WebDAVConfig, load_config, run_backup, validate_config)
+from backup_status import PHASES, RECEIPT_FIELDS, validate_backup_status, validate_receipt_state
 
 CONF = Path('/etc/incus-audits')
 CONFIG = CONF / 'container-backup.json'
 RECEIPT = CONF / 'container-backup-last-run.json'
 RECEIPT_LIMIT = 4096
-PHASES = {
-    **{phase: ('not_attempted', 'confirmed', 'uncertain', 'failed')
-       for phase in ('stop', 'snapshot', 'export', 'upload')},
-    'recovery': ('not_needed', 'confirmed', 'manual_required'),
-}
 PAIR = CONF / 'sampler' / 'agent.json'
 STAGE = Path('/var/backups/incus-audits-containers')
-
-
-def _unique(pairs):
-    data = {}
-    for key, value in pairs:
-        if key in data:
-            raise ValueError()
-        data[key] = value
-    return data
 
 
 def control_disabled(path=PAIR):
@@ -57,7 +47,7 @@ def control_disabled(path=PAIR):
             raw = f.read(32769)
             if len(raw) > 32768:
                 return False
-        settings = json.loads(raw, object_pairs_hook=_unique)
+        settings = json.loads(raw, object_pairs_hook=unique_json_object)
         return (isinstance(settings, dict) and settings.get('allow_control', False) is False and
                 settings.get('allow_auto_ban', False) is False)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError):
@@ -138,11 +128,7 @@ def _finished_receipt(pending, result):
 
 def _validate_receipt(data):
     """Reject malformed, inconsistent or additional fields, including on read."""
-    if (not isinstance(data, dict) or set(data) != {
-            'version', 'outcome', 'started_at', 'finished_at', 'phases',
-            'size_bytes', 'sha256', 'manual_reconcile'} or
-            type(data['version']) is not int or data['version'] != 1 or
-            type(data['manual_reconcile']) is not bool):
+    if type(data) is not dict or data.keys() != RECEIPT_FIELDS:
         raise ValueError()
     for key in ('started_at', 'finished_at'):
         stamp = data[key]
@@ -152,33 +138,7 @@ def _validate_receipt(data):
                 not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+00:00', stamp)):
             raise ValueError()
         datetime.fromisoformat(stamp)
-    outcome, phases = data['outcome'], data['phases']
-    size, digest, reconcile = data['size_bytes'], data['sha256'], data['manual_reconcile']
-    if data['finished_at'] is None:
-        if outcome != 'uncertain' or phases is not None or size is not None or digest is not None or not reconcile:
-            raise ValueError()
-        return
-    if (not isinstance(phases, dict) or set(phases) != set(PHASES) or
-            any(phases[key] not in allowed for key, allowed in PHASES.items())):
-        raise ValueError()
-    if phases['export'] == 'confirmed':
-        if (type(size) is not int or not 2 < size <= 1024 * GIB or
-                not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)):
-            raise ValueError()
-    elif size is not None or digest is not None:
-        raise ValueError()
-    if ('uncertain' in phases.values() or phases['recovery'] == 'manual_required') and not reconcile:
-        raise ValueError()
-    if reconcile:
-        if outcome != 'uncertain':
-            raise ValueError()
-    elif outcome == 'confirmed':
-        if (phases['snapshot'] != 'confirmed' or phases['export'] != 'confirmed' or
-                phases['upload'] != 'confirmed' or (phases['stop'], phases['recovery']) not in
-                (('not_attempted', 'not_needed'), ('confirmed', 'confirmed'))):
-            raise ValueError()
-    elif outcome != ('partial' if 'confirmed' in phases.values() else 'failed'):
-        raise ValueError()
+    validate_receipt_state(data)
 
 
 def _private_receipt_file(info):
@@ -204,17 +164,25 @@ def _sync_receipt_directory(path):
         os.close(fd)
 
 
+def _receipt_temp(path):
+    return path.with_name('.' + path.name + '.tmp')
+
+
 def _save_receipt(path, data):
     """Called only under iaudit's existing maintenance lock; no history/rotation."""
     _validate_receipt(data)
+    _save_private_receipt_data(path, data, RECEIPT_LIMIT)
+
+
+def _save_private_receipt_data(path, data, limit):
     raw = (json.dumps(data, ensure_ascii=True, separators=(',', ':')) + '\n').encode('ascii')
-    if len(raw) > RECEIPT_LIMIT:
+    if len(raw) > limit:
         raise ValueError()
     private_dir(path.parent)
     _receipt_slot(path)
     # One fixed, private temporary slot also bounds residue after process death.
     # Remove only a safe, abandoned receipt temp under the maintenance lock.
-    tmp = path.with_name('.' + path.name + '.tmp')
+    tmp = _receipt_temp(path)
     if _receipt_slot(tmp):
         tmp.unlink()
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -243,11 +211,67 @@ def _read_receipt(path):
             raw = stream.read(RECEIPT_LIMIT + 1)
         if len(raw) > RECEIPT_LIMIT:
             raise ValueError()
-        data = json.loads(raw, object_pairs_hook=_unique)
+        data = json.loads(raw, object_pairs_hook=unique_json_object)
         _validate_receipt(data)
         return data
     except (BackupError, OSError, ValueError, TypeError, RuntimeError):
         return dict(outcome='unavailable')
+
+
+def _public_status(receipt, now):
+    status = dict(receipt, published_at=now)
+    try:
+        for key in ('started_at', 'finished_at'):
+            if status[key] is not None:
+                status[key] = int(datetime.fromisoformat(status[key]).timestamp())
+        return validate_backup_status(status, now=now)
+    except (ValueError, OverflowError, OSError):
+        raise BackupError('backup_receipt_unavailable') from None
+
+
+def _current_pairing_fingerprint():
+    try:
+        return pairing_fingerprint(read_private_sampler_json(PAIR, PAIR_CONFIG_LIMIT))
+    except (OSError, ValueError, RuntimeError):
+        raise BackupError('backup_status_pairing_unavailable') from None
+
+
+def publish_status():
+    receipt = _read_receipt(RECEIPT)
+    if receipt['outcome'] == 'missing':
+        raise BackupError('backup_receipt_missing')
+    if receipt['outcome'] == 'unavailable':
+        raise BackupError('backup_receipt_unavailable')
+    fingerprint = _current_pairing_fingerprint()
+    _public_status(receipt, int(time.time()))  # Validate before asking for consent.
+    print(f"最近一次本机回执：{receipt['started_at']}，状态 {receipt['outcome']}。")
+    print('只向当前绑定的主控公开这一份回执（时间、阶段、结果、人工核对标记；如有则包含大小及 SHA-256）。')
+    print('后续心跳仅重复此回执；以后执行的备份不会自动发布。不发送备份内容、对象名称、路径或凭据。')
+    print('上传确认不等于已验证可恢复。撤回不会保证删除主控已保存的副本。')
+    if input('输入 PUBLISH 同意发布这份回执：').strip() != 'PUBLISH':
+        print('未发布；现有发布状态保持不变。')
+        return 1
+    if _current_pairing_fingerprint() != fingerprint or _read_receipt(RECEIPT) != receipt:
+        raise BackupError('backup_status_pairing_or_receipt_changed')
+    status = _public_status(receipt, int(time.time()))
+    _save_private_receipt_data(PAIR.with_name(BACKUP_PUBLICATION_NAME),
+                               dict(pairing_fingerprint=fingerprint, status=status), BACKUP_PUBLICATION_LIMIT)
+    print('本机发布已保存；等待 Agent 的成功心跳。')
+    return 0
+
+
+def unpublish_status():
+    path = PAIR.with_name(BACKUP_PUBLICATION_NAME)
+    private_dir(path.parent)
+    if _receipt_slot(path):
+        path.unlink()
+        _sync_receipt_directory(path.parent)
+    tmp = _receipt_temp(path)
+    if _receipt_slot(tmp):
+        tmp.unlink()
+        _sync_receipt_directory(path.parent)
+    print('本机发布已撤回；下一次成功心跳将省略回执。无法保证主控已保存的副本被删除。')
+    return 0
 
 
 def _status():
@@ -359,7 +383,7 @@ def run(project, name, identity):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Incus Audits 本机容器业务备份（不用于数据库）')
-    parser.add_argument('action', choices=('configure', 'status', 'disable', 'run'))
+    parser.add_argument('action', choices=('configure', 'status', 'disable', 'run', 'publish-status', 'unpublish-status'))
     parser.add_argument('project', nargs='?')
     parser.add_argument('name', nargs='?')
     parser.add_argument('uuid', nargs='?')
@@ -367,12 +391,16 @@ def main(argv=None):
     if not hasattr(os, 'geteuid') or os.geteuid() != 0:
         parser.error('请在被控 Linux 宿主机以 root 运行 iaudit')
     try:
-        if args.action in ('run','configure','disable') and not sys.stdin.isatty():
+        if args.action in ('run', 'configure', 'disable', 'publish-status') and not sys.stdin.isatty():
             raise BackupError('interactive_terminal_required')
         if args.action == 'run':
             return run(args.project, args.name, args.uuid)
-        if any((args.project, args.name, args.uuid)):
+        if any(arg is not None for arg in (args.project, args.name, args.uuid)):
             raise BackupError('unexpected_arguments')
+        if args.action == 'publish-status':
+            return publish_status()
+        if args.action == 'unpublish-status':
+            return unpublish_status()
         if args.action == 'configure':
             return configure()
         if args.action == 'disable':
@@ -383,7 +411,7 @@ def main(argv=None):
             print('已移除独立配置。')
             return 0
         return _status()
-    except (BackupError, OSError, ValueError, EOFError, KeyboardInterrupt) as exc:
+    except (BackupError, OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt) as exc:
         # Only worker fixed labels can be printed. Never leak config/URL/error bodies.
         code = str(exc) if isinstance(exc, BackupError) else 'local_backup_config_or_io_failed'
         print('未完成：'+code, file=sys.stderr)

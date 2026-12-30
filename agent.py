@@ -14,12 +14,14 @@ from pathlib import Path
 import platform
 import re
 import socket
+import stat
 import time
 import tempfile
 from urllib.parse import urlencode, urlsplit
 
 from agent_inspection import InspectionError, collect as collect_inspection
 from agent_storage import StorageSampler, STANDARD_SOCKETS, with_host_capacity
+from backup_status import validate_backup_status
 
 VERSION = '0.10.0'
 TCP_ID_LIMIT = 10000
@@ -1107,6 +1109,76 @@ def post(url, path, token, data):
         conn.close()
 
 
+BACKUP_PUBLICATION_NAME = 'container-backup-publication.json'
+BACKUP_PUBLICATION_LIMIT = 4096
+PAIR_CONFIG_LIMIT = 32768
+
+
+def unique_json_object(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError('Duplicate JSON field')
+        data[key] = value
+    return data
+
+
+def _is_private_sampler_file(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and
+            stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
+
+
+def _is_private_sampler_directory(path):
+    info = path.lstat()
+    return (stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and
+            stat.S_IMODE(info.st_mode) == 0o700 and path.resolve(strict=True) == path)
+
+
+def read_private_sampler_json(path, limit):
+    """Read a bounded, root-only regular file from the existing sampler directory."""
+    if not _is_private_sampler_directory(path.parent):
+        raise ValueError('Unsafe sampler directory')
+    if not _is_private_sampler_file(path.lstat()):
+        raise ValueError('Unsafe sampler file')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        if not _is_private_sampler_file(os.fstat(stream.fileno())):
+            raise ValueError('Unsafe sampler file')
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError('Sampler file exceeds size limit')
+    return json.loads(raw.decode('utf-8'), object_pairs_hook=unique_json_object)
+
+
+def pairing_fingerprint(config):
+    if (type(config) is not dict or
+            not all(type(config.get(k)) is str and config[k].strip() for k in ('url', 'token'))):
+        raise ValueError('Invalid paired agent config')
+    pairing = json.dumps([config['url'], config['token']], ensure_ascii=True, separators=(',', ':'))
+    return hashlib.sha256(b'incus-audits/backup-publication/v1\0' + pairing.encode('ascii')).hexdigest()
+
+
+def read_backup_publication(config_path, running_config):
+    """Fail closed for this optional field, without affecting the heartbeat."""
+    if config_path is None:
+        return None
+    try:
+        envelope = read_private_sampler_json(config_path.with_name(BACKUP_PUBLICATION_NAME),
+                                             BACKUP_PUBLICATION_LIMIT)
+        if type(envelope) is not dict or envelope.keys() != {'pairing_fingerprint', 'status'}:
+            return None
+        expected = pairing_fingerprint(running_config)
+        if envelope['pairing_fingerprint'] != expected:
+            return None
+        # Re-check the local pairing as well as the running one: after an on-disk
+        # rebind, an old process may still be able to send to the old controller.
+        if pairing_fingerprint(read_private_sampler_json(config_path, PAIR_CONFIG_LIMIT)) != expected:
+            return None
+        return validate_backup_status(envelope['status'], now=int(time.time()))
+    except (OSError, ValueError, RuntimeError, AttributeError):
+        return None
+
+
 def set_local_authorization(path, key, enabled):
     """Host-only maintenance of an existing paired config, via atomic rename."""
     config = json.loads(path.read_text(encoding='utf-8'))
@@ -1215,7 +1287,7 @@ def main():
         return
     config = json.loads(args.config.read_text())
     sampler.record_peers = config.get('record_peers') is True
-    run(sampler, host, config, args.once)
+    run(sampler, host, config, args.once, config_path=args.config.absolute())
 
 
 def cached_control_result(cache, sampler, command, rows):
@@ -1249,7 +1321,7 @@ def host_metrics(sampler, host):
     return metrics
 
 
-def run(sampler, host, config, once=False):
+def run(sampler, host, config, once=False, *, config_path=None):
     sampler.allow_control = config.get('allow_control') is True
     sampler.allow_inspection = config.get('allow_inspection') is True
     sampler.allow_auto_ban = config.get('allow_auto_ban') is True and sampler.allow_control
@@ -1267,9 +1339,13 @@ def run(sampler, host, config, once=False):
             sampled = getattr(sampler, 'sampled', None)
             if type(sampled) is not int:
                 sampled = fallback_sampled
+            metrics = dict(host_metrics(sampler, host), mode=os.getenv('IA_AGENT_MODE', 'native'),
+                           record_peers=sampler.record_peers)
+            publication = read_backup_publication(config_path, config)
+            if publication is not None:
+                metrics['backup_status'] = publication
             result = post(config['url'], '/api/v1/report', config['token'], dict(
-                instances=rows, sampled=sampled, version=VERSION, arch=platform.machine(),
-                host=dict(host_metrics(sampler, host), mode=os.getenv('IA_AGENT_MODE', 'native'), record_peers=sampler.record_peers)))
+                instances=rows, sampled=sampled, version=VERSION, arch=platform.machine(), host=metrics))
             # Only the authenticated, successfully returned report can supply a
             # command. Disabled agents acknowledge denial without touching Incus.
             if not isinstance(result, dict):

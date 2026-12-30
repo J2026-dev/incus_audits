@@ -1,0 +1,63 @@
+"""Pure validation for the opt-in host.backup_status heartbeat field."""
+import re
+
+
+RECEIPT_FIELDS = frozenset(('version', 'outcome', 'started_at', 'finished_at', 'phases',
+                            'size_bytes', 'sha256', 'manual_reconcile'))
+PHASES = {
+    **{phase: ('not_attempted', 'confirmed', 'uncertain', 'failed')
+       for phase in ('stop', 'snapshot', 'export', 'upload')},
+    'recovery': ('not_needed', 'confirmed', 'manual_required'),
+}
+
+
+def validate_receipt_state(data):
+    """Internal state rules shared with the legacy local receipt format."""
+    outcome, phases = data['outcome'], data['phases']
+    size, digest, reconcile = data['size_bytes'], data['sha256'], data['manual_reconcile']
+    if (type(data['version']) is not int or data['version'] != 1 or
+            type(reconcile) is not bool or type(outcome) is not str):
+        raise ValueError('Invalid backup receipt state')
+    if data['finished_at'] is None:
+        if outcome != 'uncertain' or phases is not None or size is not None or digest is not None or not reconcile:
+            raise ValueError('Invalid unfinished backup receipt')
+        return
+    if (type(phases) is not dict or phases.keys() != PHASES.keys() or
+            any(type(phases[key]) is not str or phases[key] not in allowed for key, allowed in PHASES.items())):
+        raise ValueError('Invalid backup receipt phases')
+    if phases['export'] == 'confirmed':
+        if (type(size) is not int or not 2 < size <= 2**40 or
+                type(digest) is not str or not re.fullmatch(r'[0-9a-f]{64}', digest)):
+            raise ValueError('Invalid backup receipt export metadata')
+    elif size is not None or digest is not None:
+        raise ValueError('Unexpected backup receipt export metadata')
+    if ('uncertain' in phases.values() or phases['recovery'] == 'manual_required') and not reconcile:
+        raise ValueError('Invalid backup receipt reconciliation state')
+    if reconcile:
+        if outcome != 'uncertain':
+            raise ValueError('Invalid backup receipt outcome')
+    elif outcome == 'confirmed':
+        if (phases['snapshot'] != 'confirmed' or phases['export'] != 'confirmed' or
+                phases['upload'] != 'confirmed' or (phases['stop'], phases['recovery']) not in
+                (('not_attempted', 'not_needed'), ('confirmed', 'confirmed'))):
+            raise ValueError('Invalid confirmed backup receipt')
+    elif outcome != ('partial' if 'confirmed' in phases.values() else 'failed'):
+        raise ValueError('Invalid backup receipt outcome')
+
+
+def validate_backup_status(raw, *, now):
+    """Return a detached v1 public receipt or raise ValueError; never coerce.
+
+    Call only for a present host.backup_status field. `now` is the receiver's
+    current Unix second. Missing/unavailable are represented by field omission,
+    not by a public receipt or null. Confirmed is not proof of recoverability.
+    """
+    if type(raw) is not dict or raw.keys() != (RECEIPT_FIELDS | {'published_at'}):
+        raise ValueError('Invalid backup status fields')
+    published, started, finished = raw['published_at'], raw['started_at'], raw['finished_at']
+    if (type(now) is not int or type(published) is not int or type(started) is not int or
+            not 0 <= started <= published <= now or
+            (finished is not None and (type(finished) is not int or not started <= finished <= published))):
+        raise ValueError('Invalid backup status timestamps')
+    validate_receipt_state(raw)
+    return dict(raw, phases=None if raw['phases'] is None else dict(raw['phases']))

@@ -18,7 +18,7 @@ from audit import store as s
 from audit.services import Services
 from audit.geoip import GeoDB
 from audit.presets import public_presets
-from audit import VERSION, auth, control, inspection, integrations, storage, abuse, host_history
+from audit import VERSION, auth, control, inspection, integrations, storage, abuse, host_history, pool_history, maintenance, instance_meta
 
 
 # The shipped Compose deployment exposes only Caddy; its private web network is
@@ -281,6 +281,10 @@ class Handler(BaseHTTPRequestHandler):
             with s.connect(app.path) as db:
                 result = host_history.history(db, data)
             return self.send(result)
+        if path == '/api/v1/pool-history':
+            with s.connect(app.path) as db:
+                result = pool_history.history(db, data)
+            return self.send(result)
         if path == '/api/v1/network':
             with s.connect(app.path) as db:
                 history = s.network(db, data)
@@ -315,6 +319,12 @@ class Handler(BaseHTTPRequestHandler):
                     result = inspection.enqueue(db, data)
                 elif path == '/api/v1/control':
                     result = control.enqueue(db, data)
+                elif path == '/api/v1/maintenance':
+                    s.require(not app.demo, '演示模式不修改维护暂停')
+                    result = maintenance.configure(db, data)
+                elif path == '/api/v1/instance-meta':
+                    s.require(not app.demo, '演示模式不修改标签或备注')
+                    result = instance_meta.configure(db, data)
                 elif path == '/api/v1/abuse/policy':
                     s.require(not app.demo, '演示模式不启用自动封禁')
                     result = abuse.configure(db, data)

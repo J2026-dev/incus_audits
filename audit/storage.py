@@ -4,7 +4,7 @@ from . import abuse
 from .store import log, now, number, require
 
 # The timestamp defines membership. A trend covers an entire hour, not one instant.
-HISTORY = {'samples': 'ts', 'host_samples': 'ts', 'hourly': 'hour', 'events': 'ended', 'reports': 'ts', 'abuse_cases': 'finished'}
+HISTORY = {'samples': 'ts', 'host_samples': 'ts', 'pool_samples': 'ts', 'hourly': 'hour', 'events': 'ended', 'reports': 'ts', 'abuse_cases': 'finished'}
 
 
 def scope(db, data):

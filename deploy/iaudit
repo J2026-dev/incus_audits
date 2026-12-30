@@ -33,6 +33,15 @@ maintenance_lock() {
     exec 9>"$conf/backup-maintenance.lock"
     flock -n 9 || { echo '已有容器备份或授权维护任务，请等待完成。' >&2; exit 1; }
 }
+# Publication is an explicit host-only command, never a Compose/remote action.
+case $cmd in
+    container-backup-publish-status|container-backup-unpublish-status)
+        [[ $mode == docker || $mode == native ]] || { echo '该命令仅限被控宿主机'; exit 1; }
+        [[ $# -eq 1 ]] || { echo "用法：sudo iaudit $cmd" >&2; exit 1; }
+        maintenance_lock
+        python3 -B agent_backup_cli.py "${cmd#container-backup-}"
+        exit;;
+esac
 case $mode in
     controller) dc=(docker compose --env-file "$conf/compose.env" -f compose.yaml) ;;
     docker) agent_compose;;
@@ -247,7 +256,7 @@ PY
                 dest=/var/backups/incus-audits
                 install -m 700 -d "$dest"
                 path=$(mktemp "$dest/ia-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX.dump")
-                "${dc[@]}" exec -T postgres pg_dump -U postgres -d incusaudits -Fc --no-owner --no-acl --exclude-table-data=public.pairing --exclude-table-data=public.outbox --exclude-table-data=public.commands --exclude-table-data=public.inspection_jobs --exclude-table-data=public.abuse_observations > "$path"
+                "${dc[@]}" exec -T postgres pg_dump -U postgres -d incusaudits -Fc --no-owner --no-acl --exclude-table-data=public.pairing --exclude-table-data=public.outbox --exclude-table-data=public.commands --exclude-table-data=public.inspection_jobs --exclude-table-data=public.abuse_observations --exclude-table-data=public.backup_latest --exclude-table-data=public.maintenance_holds > "$path"
                 "${dc[@]}" exec -T postgres pg_restore --list < "$path" >/dev/null
                 echo "备份已验证：$path";;
             dav)
@@ -270,7 +279,7 @@ PY
                 "${dc[@]}" exec -T postgres pg_restore -U postgres --role=auditor --no-owner --no-acl --clean --if-exists --single-transaction --exit-on-error -d incusaudits < "$file"
                 # Reset live state and disarm policies in one statement, even if the dump predates them.
                 # Keep case history; the API recreates the dropped tables on startup.
-                "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d incusaudits -c 'DO $$ BEGIN DROP TABLE IF EXISTS public.commands, public.inspection_jobs, public.abuse_observations; IF to_regclass($rel$public.abuse_policies$rel$) IS NOT NULL THEN UPDATE public.abuse_policies SET enabled=0; END IF; END; $$;' >/dev/null
+                "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d incusaudits -c 'DO $$ BEGIN DROP TABLE IF EXISTS public.commands, public.inspection_jobs, public.abuse_observations, public.backup_latest, public.maintenance_holds; IF to_regclass($rel$public.abuse_policies$rel$) IS NOT NULL THEN UPDATE public.abuse_policies SET enabled=0; END IF; END; $$;' >/dev/null
                 "${dc[@]}" start api
                 trap - EXIT
                 echo '恢复完成。自动封禁策略已停用，请核对后按需重新启用。';;
@@ -280,6 +289,7 @@ PY
         echo '仅被控: iaudit rebind | uninstall-agent | control-enable | control-disable | auto-ban-enable | auto-ban-disable | inspection-enable | inspection-disable'
         echo '启用授权需本机输入 ENABLE 确认；自动封禁需先授权手动封禁。撤销授权不会自动解封。'
         echo '仅被控: iaudit container-backup-config | container-backup-status | container-backup [项目 容器 UUID] | container-backup-disable'
+        echo '仅被控手动发布: sudo iaudit container-backup-publish-status | container-backup-unpublish-status'
         echo 'Docker 被控: iaudit storage-meta-enable | storage-meta-disable'
         echo '仅主控: iaudit config | passwd | backup | dav | restore [/绝对路径.dump]'
         exit 1;;

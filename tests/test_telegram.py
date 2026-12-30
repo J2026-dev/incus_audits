@@ -86,6 +86,147 @@ class TelegramTests(unittest.TestCase):
             svc.poll()
             self.assertNotIn('主人', bot.call_args.kwargs['text'])
 
+    def test_digest_access_arguments_help_and_empty_read_only(self):
+        db = Mock()
+        for msg in (self.message('/digest', chat={'type': 'group', 'id': 7}),
+                    self.message('/digest', chat={'type': 'private', 'id': 8}),
+                    self.message('/digest', **{'from': {'id': 8}}),
+                    self.message('/digest', **{'from': None})):
+            self.assertIsNone(telegram_command(db, msg, 7))
+        for text in ('/digest 0', '/digest 2', '/digest 8', '/digest -1', '/digest +1',
+                     '/digest 07', '/digest 1.0', '/digest 1 7', '/digest ' + '9'*5000):
+            self.assertIn('用法：/digest [1|7]', telegram_command(db, self.message(text), 7))
+        db.execute.assert_not_called()
+        for tone in ('cat', 'plain'):
+            self.assertIn('/digest [1|7]', self.command('/help', tone))
+
+        with patch('audit.services.s.now', return_value=self.ts), s.connect(self.path) as read_db:
+            read_db.execute('PRAGMA query_only = ON')
+            text = telegram_command(read_db, self.message('/digest'), 7)
+            self.assertEqual(text, telegram_command(read_db, self.message('/digest@bot 1'), 7))
+            self.assertTrue(text.startswith('主人，'))
+            plain = telegram_command(read_db, self.message('/digest 1'), 7, 'plain')
+            self.assertEqual(plain, text.removeprefix('主人，'))
+        self.assertIn('开始 0 · 结束 0', text)
+        self.assertIn('活动 0 · 待确认已阅 0', text)
+        self.assertIn('登记 0 · 在线 0 · 离线 0 · 心跳缺失/异常 0', text)
+        self.assertIn('安全抑制 0（未执行） · 确认成功 0 · 失败回执 0 · 结果未确认 0', text)
+        self.assertIn('待发送 0 · 累计过期未送达 未记录', text)
+        self.assertIn('不是通知送达量', text)
+        self.assertIn('非违规结论', text)
+        self.assertLessEqual(notify.units(text), notify.LIMIT)
+        with s.connect(self.path, True) as write_db:
+            s.put(write_db, 'event_days', 2)
+            s.put(write_db, 'tg_expired_count', 0)
+        week = self.command('/digest 7')
+        self.assertIn('历史配置仅保留 2 天，窗口覆盖可能不完整', week)
+        self.assertIn('累计过期未送达 0', week)
+
+    def test_digest_event_windows_and_current_heartbeat(self):
+        self.ts = 1736380800  # 2025-01-09 00:00:00 UTC
+        day, week = self.ts - 86400, self.ts - 7*86400
+        dates = [(week-1, None, week), (week, week, None), (day-1, day, None),
+                 (day, self.ts-1, None), (self.ts-1, None, None), (self.ts, None, None),
+                 (week-1, self.ts, None), (week-1, week-1, None), (day-2*86400, day-86400, None)]
+        with s.connect(self.path, True) as db:
+            for ident, (first, ended, ack) in enumerate(dates, 1):
+                db.execute('INSERT INTO events(node,host,target,kind,severity,detail,first,last,hits,ended,ack,end_reason) '
+                           'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                           (ident, 'private-node', 'private-instance', 'tcp', '高风险', '203.0.113.42',
+                            first, first, 500, ended, ack, 'disabled' if ended == day else None))
+            for ident, seen in enumerate((self.ts-60, self.ts-61, None, self.ts+1), 1):
+                db.execute('INSERT INTO nodes(id,name,seen,interval) VALUES(?,?,?,?)',
+                           (ident, f'private-node-{ident}', seen, 15))
+        with patch('audit.services.s.now', return_value=self.ts):
+            recent = self.command('/digest')
+            extended = self.command('/digest 7')
+        self.assertIn('[2025-01-08 00:00:00 UTC，2025-01-09 00:00:00 UTC)', recent)
+        self.assertIn('[2025-01-02 00:00:00 UTC，2025-01-09 00:00:00 UTC)', extended)
+        self.assertIn('开始 2 · 结束 2（结束不等于恢复）', recent)
+        self.assertIn('开始 5 · 结束 4', extended)
+        for text in (recent, extended):
+            self.assertIn('活动 3 · 待确认已阅 2', text)
+            self.assertIn('登记 4 · 在线 1 · 离线 1 · 心跳缺失/异常 2', text)
+            for private in ('private-node', 'private-instance', '203.0.113.42', 'disabled'):
+                self.assertNotIn(private, text)
+
+    def test_digest_action_outcomes_privacy_and_mocked_transport(self):
+        day = self.ts - 86400
+        context = json.dumps({'note': 'private-admin-note', 'process': 'private-process'})
+        target, uuid = 'private-instance', 'private-instance-uuid'
+        with s.connect(self.path, True) as db:
+            def case(ident, status, created=day-5, finished=day+1, error=None):
+                db.execute('INSERT INTO abuse_cases(id,node,target,uuid,status,created,finished,error,policy,context,ai_status) '
+                           'VALUES(?,1,?,?,?,?,?,?,?,?,?)',
+                           (ident, target, uuid, status, created, finished, error, '{}', context, 'disabled'))
+
+            def command(ident, status, *, action='auto_ban', dispatched=True, finished=day+1, error=None):
+                db.execute('INSERT INTO commands(id,node,target,uuid,action,status,created,expires,delivered,finished,error) '
+                           'VALUES(?,1,?,?,?,?,?,?,?,?,?)',
+                           (ident, target, uuid, action, status, day-5, day+1, day-4 if dispatched else None,
+                            finished, error))
+
+            case('suppressed-at-start', 'suppressed', created=day, finished=day)
+            case('suppressed-at-end', 'suppressed', created=self.ts, finished=self.ts)
+            case('guarded', 'cancelled', error='shared_anomaly')
+            command('guarded', 'cancelled', dispatched=False, error='shared_anomaly')
+            case('confirmed', 'succeeded', finished=day)
+            command('confirmed', 'succeeded', finished=day)
+            case('confirmed-case-only', 'succeeded', created=day-7, finished=day-1)
+            command('confirmed-command-only', 'succeeded')
+            command('outside-window', 'succeeded', finished=self.ts)
+            case('failed', 'failed', error='private-failure-reason')
+            command('failed', 'failed', error='private-failure-reason')
+            case('dispatched', 'expired')
+            command('dispatched', 'expired')
+            case('no-dispatch-data', 'expired')
+            case('missing-receipt', 'cancelled', error='result_missing')
+            case('not-dispatched', 'expired')
+            command('not-dispatched', 'expired', dispatched=False)
+            case('maintenance-cancelled', 'cancelled', error='maintenance_hold')
+            command('maintenance-cancelled', 'cancelled', dispatched=False, error='maintenance_hold')
+            case('restored-maintenance-cancelled', 'cancelled', error='maintenance_hold')
+            case('still-pending', 'pending', finished=None)
+            command('still-pending', 'pending', finished=None, dispatched=False)
+            command('manual-success', 'succeeded', action='unban')
+            command('manual-failed', 'failed', action='ban', finished=day-1)
+            command('manual-no-receipt', 'cancelled', action='ban', error='private-maintenance-reason')
+            command('manual-unsent', 'expired', action='ban', dispatched=False)
+            s.put(db, 'mute', self.ts+120)
+            s.put(db, 'tg_expired_count', 4)
+            db.execute('INSERT INTO logs(ts,action) VALUES(?,?)', (self.ts, 'private-log-note'))
+        self.enqueue('private-queue-body ' + '😀'*5000)
+
+        unauthorized = dict(update_id=1, message=self.message('/digest', **{'from': {'id': 8}}))
+        authorized = dict(update_id=2, message=self.message('/digest'))
+        with patch('audit.services.s.now', return_value=self.ts), \
+                patch.object(self.svc, 'telegram', side_effect=[[authorized, unauthorized], True]) as bot:
+            self.svc.poll()
+            with s.connect(self.path) as read_db:
+                read_db.execute('PRAGMA query_only = ON')
+                week = telegram_command(read_db, self.message('/digest 7'), 7)
+        self.assertEqual([call.args[0] for call in bot.call_args_list], ['getUpdates', 'sendMessage'])
+        payload = bot.call_args.kwargs
+        self.assertEqual(payload['chat_id'], 7)
+        self.assertNotIn('parse_mode', payload)
+        text = payload['text']
+        self.assertLessEqual(notify.units(text), notify.LIMIT)
+        self.assertIn('自动封禁：安全抑制 2（未执行） · 确认成功 2 · 失败回执 1 · 结果未确认 3 · 未下发已取消/过期 3', text)
+        self.assertIn('手动封禁/解封：确认成功 1 · 失败回执 0 · 结果未确认 1 · 未下发已取消/过期 1', text)
+        self.assertIn('待发送 1 · 累计过期未送达 4', text)
+        self.assertIn('自动封禁：安全抑制 2（未执行） · 确认成功 3', week)
+        self.assertIn('手动封禁/解封：确认成功 1 · 失败回执 1', week)
+        for reply in (text, week):
+            self.assertNotIn('private-', reply)
+            self.assertNotIn('shared_anomaly', reply)
+            self.assertNotIn('result_missing', reply)
+            self.assertNotIn('maintenance_hold', reply)
+        self.assertEqual(self.pending(), 1)
+        with s.connect(self.path) as db:
+            self.assertEqual(s.settings(db)['offset'], 3)
+            self.assertEqual(s.settings(db)['mute'], self.ts+120)
+            self.assertEqual(db.execute('SELECT count(*) FROM logs').fetchone()[0], 1)
+
     def health_storage(self, **changes):
         """A valid, synthetic saved aggregate; no agent or network involved."""
         storage = dict(measured_at=self.ts-250, host_measured_at=self.ts-5,

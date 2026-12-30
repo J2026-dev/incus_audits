@@ -104,9 +104,10 @@ def enqueue(db, data):
 
 def dispatch(db, node, rows, *, deliver=True, auto_fresh=False, allow_auto=True):
     """Revalidate against this report before sending; keep the same ID until an acknowledgement."""
-    from . import abuse
+    from . import abuse, maintenance
     ts = s.now()
     expire(db, ts)
+    held = maintenance.enforce(db, node, ts)
     by_target = {target_of(r): r for r in rows}
     counts = {}
     for r in rows:
@@ -119,9 +120,9 @@ def dispatch(db, node, rows, *, deliver=True, auto_fresh=False, allow_auto=True)
         automatic = task['action'] == 'auto_ban'
         extra = {}
         if automatic:
-            # A policy may have been disabled after delivery. Do not resend such
-            # a command, but leave its result channel open until expiry.
-            if not allow_auto or not auto_fresh:
+            # A policy or hold may prevent retries without closing the result
+            # channel for an already delivered ID.
+            if not allow_auto or not auto_fresh or maintenance.is_held(held, task['target'], task['uuid']):
                 continue
             extra = abuse.dispatch_info(db, task)
             if extra is None:
@@ -159,7 +160,7 @@ def dispatch(db, node, rows, *, deliver=True, auto_fresh=False, allow_auto=True)
 
 def result(db, token, data, *, allow_auto=True):
     """Agent acknowledgement. Only the current enrollment and a delivered task can match."""
-    node = db.execute('SELECT id,name FROM nodes WHERE hash=?', (s.digest(token),)).fetchone()
+    node = db.execute('SELECT id,name,host_epoch FROM nodes WHERE hash=?', (s.digest(token),)).fetchone()
     if not node:
         raise s.Denied
     s.require({'id', 'ok'} <= data.keys() and type(data['ok']) is bool)
@@ -169,7 +170,7 @@ def result(db, token, data, *, allow_auto=True):
     if not task:
         raise s.Denied  # do not expose whether another node owns the ID
     s.require(task['delivered'] is not None, '操作尚未下发')
-    from . import abuse
+    from . import abuse, maintenance
     automatic = task['action'] == 'auto_ban'
     if automatic and not allow_auto:
         raise s.Denied
@@ -197,7 +198,7 @@ def result(db, token, data, *, allow_auto=True):
         abuse.finish(db, task, node['name'], status, error, ts, details)
     else:
         if task['action'] == 'unban' and data['ok']:
-            abuse.reset_observations(db, task['node'], task['uuid'])
+            maintenance.after_unban(db, task, node['host_epoch'], ts)
         s.log(db, f"手动操作{'成功' if data['ok'] else '失败'} · {node['name']} · {task['target']} · {task['action']}")
     return {'ok': True}
 
