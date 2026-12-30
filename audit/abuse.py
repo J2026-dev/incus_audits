@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS abuse_policies(node INTEGER PRIMARY KEY,enabled INTEG
  config TEXT NOT NULL,updated INTEGER NOT NULL,last_sampled INTEGER);
 CREATE TABLE IF NOT EXISTS abuse_observations(node INTEGER NOT NULL,uuid TEXT NOT NULL,target TEXT NOT NULL,
  sampled INTEGER NOT NULL,span INTEGER,rx INTEGER,tx INTEGER,new_tcp INTEGER,tcp INTEGER,src INTEGER,dst INTEGER,
+ cadence INTEGER,prior_sampled INTEGER,
  PRIMARY KEY(node,uuid,target,sampled));
 CREATE INDEX IF NOT EXISTS abuse_obs_time ON abuse_observations(node,sampled);
 CREATE TABLE IF NOT EXISTS abuse_cases(id TEXT PRIMARY KEY,node INTEGER NOT NULL,target TEXT NOT NULL,
@@ -193,54 +194,97 @@ def observation(row, previous, sampled, since):
     return (span if valid_span else None, rx, tx, new, row.get('tcp'), row.get('src_count'), row.get('dst_count'))
 
 
-def evaluate(policy, observations, sampled):
-    """Return reasons with measured values, exact window and distinct sample counts."""
+def coverage_limit(interval):
+    # Permit collection/HTTP jitter, but not a lost ordinary heartbeat at the
+    # configured cadence. Never extrapolate the length of an interval.
+    return interval + max(3, min(30, interval // 3))
+
+
+def coverage_suffix(eligible, key, cutoff, interval):
+    """Return only consecutive accepted reports with a valid rule measurement."""
+    limit = coverage_limit(interval)
+    column = {'new_tcp': 'new_tcp', 'tcp': 'tcp', 'src': 'src', 'dst': 'dst'}.get(key)
+    suffix = []
+    for row in reversed(eligible):
+        if row['cadence'] != interval:  # Includes migration rows without coverage proof.
+            break
+        if column is not None and row[column] is None:
+            break
+        if key == 'traffic' and (row['rx'] is None or row['tx'] is None):
+            break
+        if key in ('traffic', 'new_tcp') and (row['span'] is None or not 1 <= row['span'] <= limit
+                                               or row['sampled'] - row['span'] < cutoff):
+            break
+        if suffix:
+            newer = suffix[-1]
+            if (newer['prior_sampled'] != row['sampled'] or
+                    not 0 < newer['sampled'] - row['sampled'] <= limit):
+                break
+            if key in ('traffic', 'new_tcp') and abs(newer['sampled'] - newer['span'] - row['sampled']) > 1:
+                break
+        suffix.append(row)
+    return suffix[::-1]
+
+
+def evaluate(policy, observations, sampled, *, interval, coverage_since=None):
+    """Return current reasons. interval=None is a veto-only pre-coverage comparison."""
     reasons = []
     if not observations or observations[-1]['sampled'] != sampled:
         return reasons
-    latest = observations[-1]
     for key, rule in policy['rules'].items():
         if not rule['enabled']:
             continue
         window = rule['window_minutes']
         cutoff = sampled - window * 60
+        if interval is not None and coverage_since is not None:
+            cutoff = max(cutoff, coverage_since)
         eligible = [r for r in observations if cutoff < r['sampled'] <= sampled]
-        if key == 'traffic':
-            valid = [r for r in eligible if r['span'] is not None and r['sampled'] - r['span'] >= cutoff
-                     and r['rx'] is not None and r['tx'] is not None]
-            if not valid or valid[-1]['sampled'] != sampled:
+        coverage = {}
+        if interval is not None:
+            eligible = coverage_suffix(eligible, key, cutoff, interval)
+            if not eligible:
                 continue
-            # A difference is not additive across unknown gaps: an unobserved
-            # upload could cancel apparent download excess (or vice versa).
-            # Count the most recent contiguous measured suffix; retain the same
-            # threshold and the one-second allowance for integer span rounding.
-            start = len(valid) - 1
-            while start > 0 and abs(valid[start]['sampled'] - valid[start]['span'] - valid[start - 1]['sampled']) <= 1:
-                start -= 1
-            valid = valid[start:]
+            limit = coverage_limit(interval)
+            coverage['coverage'] = dict(max_gap_seconds=limit, max_span_seconds=limit,
+                                        first=eligible[0]['sampled'], last=sampled, samples=len(eligible))
+        if key == 'traffic':
+            valid = eligible
+            if interval is None:
+                valid = [r for r in eligible if r['span'] is not None and r['sampled'] - r['span'] >= cutoff
+                         and r['rx'] is not None and r['tx'] is not None]
+                if not valid or valid[-1]['sampled'] != sampled:
+                    continue
+                start = len(valid) - 1
+                while start > 0 and abs(valid[start]['sampled'] - valid[start]['span'] - valid[start - 1]['sampled']) <= 1:
+                    start -= 1
+                valid = valid[start:]
+            elif len(valid) < 2:
+                # One exceptionally large interval is not sustained imbalance.
+                continue
             rx, tx = sum(r['rx'] for r in valid), sum(r['tx'] for r in valid)
             threshold = rule['threshold_gb']
             difference = abs(rx - tx)
             if difference > threshold * 1_000_000_000:
                 reasons.append(dict(rule=key,window_minutes=window,threshold=threshold,
                                     hits=len(valid),observations=len(valid),value=round(difference / 1e9, 6),
-                                    rx_bytes=rx,tx_bytes=tx,first=valid[0]['sampled'],last=sampled))
+                                    rx_bytes=rx,tx_bytes=tx,first=valid[0]['sampled'],last=sampled,**coverage))
             continue
         column = {'new_tcp':'new_tcp','tcp':'tcp','src':'src','dst':'dst'}[key]
         threshold = rule['threshold']
         if key == 'new_tcp':
-            eligible = [r for r in eligible if r['span'] is not None and r['sampled'] - r['span'] >= cutoff]
+            if interval is None:
+                eligible = [r for r in eligible if r['span'] is not None and r['sampled'] - r['span'] >= cutoff]
             meets = lambda n: n is not None and n >= threshold
         else:
             meets = lambda n: n is not None and n > threshold
-        # Do not schedule from a previously hot but now quiet/missing sample.
-        if not eligible or eligible[-1]['sampled'] != sampled or not meets(latest[column]):
+        # A real zero or low value can cover an interval, never count as a hit.
+        if not eligible or eligible[-1]['sampled'] != sampled or not meets(eligible[-1][column]):
             continue
         hits = [r for r in eligible if meets(r[column])]
         if len(hits) > rule['observations']:
             reasons.append(dict(rule=key,window_minutes=window,threshold=threshold,
                                 hits=len(hits),observations=rule['observations'],
-                                value=max(r[column] for r in hits),first=hits[0]['sampled'],last=sampled))
+                                value=max(r[column] for r in hits),first=hits[0]['sampled'],last=sampled,**coverage))
     return reasons
 
 
@@ -294,7 +338,7 @@ def safety_causes(safety, qualified_instances):
     return causes
 
 
-def guard_queued(db, node, ts, qualified_instances, *, held_potential=0):
+def guard_queued(db, node, ts, qualified, *, held_potential=0, coverage_potential=0):
     """Cancel blocked reservations lacking a delivery marker before dispatch.
 
     A queued task admitted before the current limits must not bypass them at
@@ -303,22 +347,34 @@ def guard_queued(db, node, ts, qualified_instances, *, held_potential=0):
     assert that an inconsistent legacy record never ran.
     """
     ident = node['id']
-    queued = db.execute("SELECT c.id,c.target,a.status AS case_status,a.context FROM commands c "
+    permitted = set()
+    queued = db.execute("SELECT c.id,c.target,c.uuid,a.status AS case_status,a.context FROM commands c "
                         'LEFT JOIN abuse_cases a ON a.id=c.id AND a.node=c.node AND a.uuid=c.uuid AND a.target=c.target '
                         "WHERE c.node=? AND c.action='auto_ban' "
                         "AND c.status='pending' AND c.delivered IS NULL", (ident,)).fetchall()
     for task in queued:
         safety = safety_budget(db, ident, ts, exclude_id=task['id'])
-        causes = safety_causes(safety, qualified_instances + held_potential)
+        causes = safety_causes(safety, len(qualified) + held_potential + coverage_potential)
         # A missing or inconsistent case is not authorization for first delivery.
         if task['case_status'] != 'pending':
             causes.append('auto_case_unresolved')
+        saved = json.loads(task['context']) if task['context'] is not None else {}
+        refreshed = qualified.get((task['target'], task['uuid']))
+        saved_rules = {r['rule'] for r in saved.get('reasons', [])}
+        matching = [r for r in refreshed['reasons'] if r['rule'] in saved_rules] if refreshed else []
+        if not matching:
+            causes.append('observation_coverage')
         if not causes:
+            db.execute('UPDATE abuse_cases SET context=? WHERE id=?',
+                       (dump(dict(refreshed, reasons=matching)), task['id']))
+            permitted.add(task['id'])
             continue
         error = causes[0]
-        safety.update(causes=causes, qualified_instances=qualified_instances, phase='first_delivery')
+        safety.update(causes=causes, qualified_instances=len(qualified), phase='first_delivery')
         if held_potential:
             safety['held_potential'] = held_potential
+        if coverage_potential:
+            safety['coverage_potential'] = coverage_potential
         db.execute("UPDATE commands SET status='cancelled',error=?,finished=? WHERE id=? "
                    "AND status='pending' AND delivered IS NULL", (error, ts, task['id']))
         if task['context'] is not None:
@@ -327,6 +383,7 @@ def guard_queued(db, node, ts, qualified_instances, *, held_potential=0):
         s.log(db, f"自动封禁下发已抑制 · {node['name']} · {task['target']} · {error}")
     if queued:
         reconcile(db, ts, ident)
+    return permitted
 
 
 def record_suppression(db, node, row, ts, policy, context, safety):
@@ -357,17 +414,17 @@ def could_trigger(policy, row, values):
 
 
 def on_report(db, node, rows, sampled, ts, *, deliver):
-    """Capture policy-scoped observations only for currently authorized instances."""
+    """Collect evidence and return (valid retry context, first-delivery IDs)."""
     held = maintenance.enforce(db, node['id'], ts)
     if maintenance.NODE_SCOPE in held:
-        return False
+        return False, set()
     policy, since = get_policy(db, node['id'])
     if not policy['enabled'] or not fresh(node, sampled, ts) or sampled < since:
-        return False
+        return False, set()
     ident = node['id']
     previous = db.execute('SELECT last_sampled FROM abuse_policies WHERE node=?', (ident,)).fetchone()[0]
     if previous is not None and sampled <= previous:
-        return False
+        return False, set()
     db.execute('UPDATE abuse_policies SET last_sampled=? WHERE node=?', (sampled, ident))
     previous = max((v for v in (previous, node['sampled']) if v is not None), default=None)
     max_window = max(rule['window_minutes'] for rule in policy['rules'].values() if rule['enabled'])
@@ -385,7 +442,7 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
     reconcile(db, ts, ident)
     busy = bool(db.execute("SELECT 1 FROM commands WHERE node=? AND status='pending' LIMIT 1", (ident,)).fetchone())
     qualified = []
-    held_potential = 0
+    held_potential = coverage_potential = 0
     for row in candidates:
         uuid, target = row['uuid'], control.target_of(row)
         values = observation(row, previous, sampled, since)
@@ -398,40 +455,54 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
             if deliver and could_trigger(policy, row, values):
                 held_potential += 1
             continue
-        db.execute('INSERT INTO abuse_observations(node,uuid,target,sampled,span,rx,tx,new_tcp,tcp,src,dst) '
-                   'VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(node,uuid,target,sampled) DO NOTHING',
-                   (ident, uuid, target, sampled, *values))
+        db.execute('INSERT INTO abuse_observations(node,uuid,target,sampled,span,rx,tx,new_tcp,tcp,src,dst,cadence,prior_sampled) '
+                   'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(node,uuid,target,sampled) DO NOTHING',
+                   (ident, uuid, target, sampled, *values, node['interval'], previous))
         if not deliver:
             continue
         # Skip expensive scans when none of the current values could trigger.
         if not could_trigger(policy, row, values):
             continue
-        history = db.execute('SELECT sampled,span,rx,tx,new_tcp,tcp,src,dst FROM abuse_observations '
+        history = db.execute('SELECT sampled,span,rx,tx,new_tcp,tcp,src,dst,cadence,prior_sampled FROM abuse_observations '
                              'WHERE node=? AND uuid=? AND target=? AND sampled>? ORDER BY sampled',
                              (ident, uuid, target, cutoff)).fetchall()
-        reasons = evaluate(policy, history, sampled)
+        baseline = {r['rule'] for r in evaluate(policy, history, sampled, interval=None)}
+        if not baseline:
+            continue
+        # The stricter suffix can discard balancing traffic; an absolute
+        # difference on that suffix alone must not create a new rule hit.
+        covered = evaluate(policy, history, sampled, interval=node['interval'], coverage_since=node['coverage_since'])
+        reasons = [r for r in covered if r['rule'] in baseline]
         if not reasons:
+            # Tightening the gate must not turn a shared anomaly into a
+            # single admitted target. Old-style matches can only veto.
+            coverage_potential += 1
             continue
         metrics = {k: row[k] for k in s.METRICS if row.get(k) is not None}
         qualified.append((row, {'reasons': reasons, 'metrics': metrics}))
 
     if not deliver:
-        return True
+        return True, set()
     # Also check existing reservations, even if nothing qualifies right now.
     # This runs before control.dispatch and never alters a delivered command.
+    permit = set()
     if busy:
-        guard_queued(db, node, ts, len(qualified), held_potential=held_potential)
+        by_identity = {(control.target_of(row), row['uuid']): context for row, context in qualified}
+        permit = guard_queued(db, node, ts, by_identity, held_potential=held_potential,
+                              coverage_potential=coverage_potential)
     if not qualified:
-        return True
+        return True, permit
     # Decide only after seeing every candidate in this report. Multiple distinct
     # instances meeting existing rules are a shared anomaly, not an invitation
     # to pick the first container to stop. Include targets still in cooldown in
     # this check, since a previous disposition does not rule out a shared cause.
     safety = safety_budget(db, ident, ts)
-    causes = safety_causes(safety, len(qualified) + held_potential)
+    causes = safety_causes(safety, len(qualified) + held_potential + coverage_potential)
     safety.update(causes=causes, qualified_instances=len(qualified), phase='admission')
     if held_potential:
         safety['held_potential'] = held_potential
+    if coverage_potential:
+        safety['coverage_potential'] = coverage_potential
     for row, context in qualified:
         uuid, target = row['uuid'], control.target_of(row)
         # Suppressions are not admissions and must not extend action cooldown.
@@ -451,10 +522,10 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
                    'VALUES(?,?,?,?,?,?,?,?,?)',
                    (task_id, ident, target, uuid, ts, 'pending', dump(policy), dump(context),
                     'pending' if policy['auto_ai'] else 'disabled'))
-        reset_observations(db, ident, uuid)
+        permit.add(task_id)
         s.log(db, f"自动封禁请求 · {node['name']} · {target} · " + '、'.join(LABELS[r['rule']] for r in context['reasons']))
         busy = True  # Preserve the existing node-level serialization gate.
-    return True
+    return True, permit
 
 
 def dispatch_info(db, task):

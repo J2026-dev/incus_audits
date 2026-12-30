@@ -220,14 +220,14 @@ class AutomaticAbuse(unittest.TestCase):
         self.assertEqual(self.budget()['recent'], 1)
         self.assertEqual(self.cases()[-1]['error'], 'node_action_spacing')
 
-    def legacy_task(self, row, *, delivered=None, expires=None):
+    def legacy_task(self, row, *, delivered=None, expires=None, rules=()):
         """Seed an already-admitted automatic reservation, without executing anything."""
         ident = str(uuid4())
         expires = self.clock + abuse.AUTO_TTL if expires is None else expires
         target = control.target_of(row)
         with s.connect(self.path, True) as db:
             policy, _ = abuse.get_policy(db, 1)
-            context = abuse.dump({'reasons': [], 'metrics': {}})
+            context = abuse.dump({'reasons': [{'rule': key} for key in rules], 'metrics': {}})
             db.execute('INSERT INTO commands(id,node,target,uuid,action,status,created,expires,delivered) '
                        'VALUES(?,?,?,?,?,?,?,?,?)', (ident, 1, target, row['uuid'], 'auto_ban', 'pending',
                        self.clock, expires, delivered))
@@ -235,6 +235,94 @@ class AutomaticAbuse(unittest.TestCase):
                        'VALUES(?,?,?,?,?,?,?,?,?)', (ident, 1, target, row['uuid'], self.clock,
                        'sent' if delivered is not None else 'pending', abuse.dump(policy), context, 'disabled'))
         return dict(id=ident, expires=expires)
+
+    def test_coverage_gap_does_not_allow_picking_one_of_several_suspects(self):
+        self.save(self.short_tcp_policy())
+        a = dict(self.row, tcp=900)
+        b = dict(a, name='other', uuid=str(uuid4()))
+        self.push_rows([dict(a, tcp=0), b])
+        self.assertNotIn('command', self.push_rows([a, dict(b, tcp=None)]))
+        self.assertNotIn('command', self.push_rows([b, a]))
+        case, = self.cases()
+        self.assertEqual((case['target'], case['status'], case['error']), ('p/ct', 'suppressed', 'shared_anomaly'))
+        context = json.loads(case['context'])
+        self.assertEqual((context['safety']['qualified_instances'], context['safety']['coverage_potential']), (1, 1))
+        self.assertEqual(context['reasons'][0]['coverage']['samples'], 3)
+
+    def test_coverage_first_delivery_needs_current_rule_on_same_instance(self):
+        self.save(self.short_tcp_policy(auto_ai=True))
+        a = dict(self.row, tcp=900)
+        self.push_rows([a])
+        task = self.legacy_task(a, rules=('tcp',))
+        with s.connect(self.path, True) as db:
+            # A first delivery cannot happen through just a valid node heartbeat.
+            self.assertIsNone(control.dispatch(db, 1, [s.clean(a)], auto_fresh=True))
+        self.assertNotIn('command', self.push_rows([dict(a, tcp=0)]))
+        case, = self.cases()
+        self.assertEqual((case['status'], case['error'], case['ai_status']),
+                         ('cancelled', 'observation_coverage', 'disabled'))
+        with s.connect(self.path) as db:
+            self.assertIsNone(db.execute('SELECT delivered FROM commands WHERE id=?', (task['id'],)).fetchone()[0])
+            self.assertFalse(db.execute("SELECT 1 FROM outbox WHERE kind='abuse:1'").fetchone())
+        with self.assertRaises(ValueError):
+            self.ack(task, ok=False, error='state_changed')
+
+    def test_coverage_first_delivery_refreshes_matching_legacy_reasons(self):
+        self.save(self.short_tcp_policy())
+        a = dict(self.row, tcp=900)
+        self.push_rows([a])
+        task = self.legacy_task(a, rules=('tcp',))
+        self.assertEqual(self.push_rows([a])['command']['id'], task['id'])
+        case, = self.cases()
+        self.assertEqual(case['status'], 'sent')
+        reason, = json.loads(case['context'])['reasons']
+        self.assertEqual((reason['last'], reason['coverage']['samples']), (self.clock, 2))
+        self.assertEqual(self.obs(), 0)
+
+    def test_coverage_migration_cannot_promote_old_rows_into_first_delivery(self):
+        self.save(self.short_tcp_policy())
+        self.push(tcp=900)
+        with s.connect(self.path, True) as db:
+            db.execute('ALTER TABLE abuse_observations DROP COLUMN cadence')
+            db.execute('ALTER TABLE abuse_observations DROP COLUMN prior_sampled')
+        s.init(self.path)
+        self.assertNotIn('command', self.push(tcp=900))
+        self.assertIn('command', self.push(tcp=900))
+        coverage = json.loads(self.cases()[0]['context'])['reasons'][0]['coverage']
+        self.assertEqual((coverage['first'], coverage['samples']), (self.clock - 15, 2))
+
+    def test_coverage_cadence_revert_without_report_still_starts_new_segment(self):
+        self.save(self.short_tcp_policy())
+        self.push(tcp=900)
+        with s.connect(self.path, True) as db:
+            s.update_node(db, dict(id=1, interval=30))
+            s.update_node(db, dict(id=1, interval=15))
+        self.assertNotIn('command', self.push(tcp=900))
+        self.assertIn('command', self.push(tcp=900))
+        reason, = json.loads(self.cases()[0]['context'])['reasons']
+        self.assertEqual((reason['hits'], reason['coverage']['max_gap_seconds']), (2, 20))
+
+    def test_coverage_cadence_change_rejects_delta_crossing_config_boundary(self):
+        self.save(self.policy('traffic'))
+        self.push(sample_span=15, rx_bytes=0, tx_bytes=0)
+        self.clock += 20  # No accepted report here: only the admin's interval change.
+        with s.connect(self.path, True) as db:
+            s.update_node(db, dict(id=1, interval=60))
+        self.assertNotIn('command', self.push(advance=40, sample_span=60, rx_bytes=60_000_000_000, tx_bytes=0))
+        self.assertNotIn('command', self.push(advance=60, sample_span=60, rx_bytes=1, tx_bytes=0))
+        self.assertIn('command', self.push(advance=60, sample_span=60, rx_bytes=51_000_000_000, tx_bytes=0))
+        reason, = json.loads(self.cases()[0]['context'])['reasons']
+        self.assertEqual((reason['hits'], reason['rx_bytes']), (2, 51_000_000_001))
+
+    def test_coverage_cannot_create_difference_by_discarding_balancing_traffic(self):
+        self.save(self.policy('traffic'))
+        # This older contiguous delta is too wide for coverage. Counts can be
+        # valid for aggregate accounting, so it still vetoes an unsafe decision.
+        self.assertNotIn('command', self.push(advance=30, sample_span=30, rx_bytes=0, tx_bytes=100_000_000_000))
+        for _ in range(2):
+            self.assertNotIn('command', self.push(sample_span=15, rx_bytes=30_000_000_000, tx_bytes=0))
+        self.assertEqual(self.cases(), [])  # Difference 40 GB with all measured data, 60 GB without.
+        self.assertIn('command', self.push(sample_span=15, rx_bytes=100_000_000_000, tx_bytes=0))
 
     def test_budget_shared_report_blocks_legacy_first_delivery(self):
         self.save(self.short_tcp_policy())

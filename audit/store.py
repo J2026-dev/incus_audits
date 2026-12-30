@@ -13,7 +13,7 @@ SCHEMA = '''
 CREATE TABLE IF NOT EXISTS pairing(hash TEXT PRIMARY KEY, name TEXT UNIQUE, expires INTEGER);
 CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY, name TEXT UNIQUE, hash TEXT UNIQUE,
  created INTEGER, seen INTEGER, sampled INTEGER, interval INTEGER DEFAULT 15, version TEXT, arch TEXT,
- snapshot TEXT DEFAULT '[]', host_epoch TEXT, pool_sampled INTEGER);
+ snapshot TEXT DEFAULT '[]', host_epoch TEXT, pool_sampled INTEGER, coverage_since INTEGER);
 CREATE TABLE IF NOT EXISTS host_snapshot(node INTEGER PRIMARY KEY, sampled INTEGER, metrics TEXT);
 CREATE TABLE IF NOT EXISTS samples(ts INTEGER, node INTEGER, target TEXT, metrics TEXT);
 CREATE INDEX IF NOT EXISTS samples_time ON samples(ts);
@@ -92,7 +92,10 @@ def init(path):
     with connect(path, True) as db:
         # Upgrade existing installations and restored pre-policy snapshots in place.
         for table, column, dtype in [('nodes', 'host_epoch', 'TEXT'), ('nodes', 'pool_sampled', 'BIGINT'), ('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
-                                     ('reports', 'node', 'BIGINT'), ('reports', 'evidence', 'TEXT')]:
+                                     ('reports', 'node', 'BIGINT'), ('reports', 'evidence', 'TEXT'),
+                                     ('nodes', 'coverage_since', 'BIGINT'),
+                                     ('abuse_observations', 'cadence', 'BIGINT'),
+                                     ('abuse_observations', 'prior_sampled', 'BIGINT')]:
             columns = db.execute(f'SELECT * FROM {table} LIMIT 0').description
             if column not in {c[0] for c in columns}:
                 db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {dtype}')
@@ -171,7 +174,7 @@ def enroll(db, code):
         abuse.clear_node(db, existing[0])
         control.clear_node(db, existing[0])
         inspection.clear_node(db, existing[0])
-        db.execute("UPDATE nodes SET hash=?,created=?,seen=NULL,sampled=NULL,snapshot='[]',arch=NULL,version=NULL,host_epoch=NULL,pool_sampled=NULL WHERE id=?",
+        db.execute("UPDATE nodes SET hash=?,created=?,seen=NULL,sampled=NULL,snapshot='[]',arch=NULL,version=NULL,host_epoch=NULL,pool_sampled=NULL,coverage_since=NULL WHERE id=?",
                    (digest(token), now(), existing[0]))
         db.execute('DELETE FROM host_snapshot WHERE node=?', (existing[0],))
         pool_history.clear_node(db, existing[0])
@@ -192,7 +195,7 @@ def online(node, ts):
 
 def update_node(db, data):
     ident = number(data['id'])
-    row = db.execute('SELECT name FROM nodes WHERE id=?', (ident,)).fetchone()
+    row = db.execute('SELECT name,interval,sampled,coverage_since FROM nodes WHERE id=?', (ident,)).fetchone()
     require(row, '节点不存在')
     if 'name' in data:
         name = text(data['name'], 48)
@@ -203,7 +206,11 @@ def update_node(db, data):
         log(db, f'重命名节点 · {row[0]} → {name}')
     elif 'interval' in data:
         interval = number(data['interval'], 5, 300)
-        db.execute('UPDATE nodes SET interval=? WHERE id=?', (interval, ident))
+        if interval != row['interval']:
+            # A monotone cutoff also covers a change-and-revert before the
+            # next heartbeat, without rewriting the node's observations.
+            boundary = max(now(), row['sampled'] or 0, row['coverage_since'] or 0)
+            db.execute('UPDATE nodes SET interval=?,coverage_since=? WHERE id=?', (interval, boundary, ident))
         log(db, f'更新周期 · {row[0]} · {interval}s')
     else:
         require(data.get('confirm') == row[0], '请输入完整节点名称确认撤销')
@@ -576,8 +583,10 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
       peak=CASE WHEN hourly.peak > excluded.peak THEN hourly.peak ELSE coalesce(excluded.peak,hourly.peak) END,
       rx=coalesce(hourly.rx+excluded.rx,hourly.rx,excluded.rx), tx=coalesce(hourly.tx+excluded.tx,hourly.tx,excluded.tx)''',
                (hour, ident, sum(tcp) if len(tcp) == len(running) else None, rx, tx))
-    auto_fresh = deliver_abuse and abuse.on_report(db, node, rows, sampled, ts, deliver=response)
-    command = control.dispatch(db, ident, rows, deliver=response, auto_fresh=auto_fresh, allow_auto=deliver_abuse)
+    auto_fresh, auto_first = (abuse.on_report(db, node, rows, sampled, ts, deliver=response)
+                              if deliver_abuse else (False, ()))
+    command = control.dispatch(db, ident, rows, deliver=response, auto_fresh=auto_fresh,
+                               auto_first=auto_first, allow_auto=deliver_abuse)
     job = inspection.dispatch(db, ident, rows, deliver=response and deliver_inspection and command is None)
     if response:
         result = {'interval': node['interval']}

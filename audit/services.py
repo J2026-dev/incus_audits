@@ -235,7 +235,7 @@ def telegram_digest(db, days, ts, tone):
                     AND dispatched IS NOT TRUE AND error IN ('shared_anomaly','auto_action_unresolved',
                         'node_action_spacing','node_daily_budget','auto_case_unresolved')) THEN 'suppressed'
                 WHEN source='auto' AND status='cancelled' AND dispatched IS NOT TRUE
-                    AND error='maintenance_hold' THEN 'not_run'
+                    AND error IN ('maintenance_hold','observation_coverage') THEN 'not_run'
                 WHEN status='succeeded' THEN 'succeeded'
                 WHEN status='failed' THEN 'failed'
                 WHEN error='result_missing' OR dispatched IS NOT FALSE THEN 'uncertain'

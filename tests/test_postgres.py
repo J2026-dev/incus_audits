@@ -172,7 +172,10 @@ class PostgreSQL(unittest.TestCase):
         with s.connect(None, True) as db:
             self.assertEqual(s.dashboard(db)['nodes'], [], 'requires a fresh database')
             db.execute('ALTER TABLE nodes DROP COLUMN host_epoch')
+            db.execute('ALTER TABLE nodes DROP COLUMN coverage_since')
             db.execute('DROP TABLE host_samples')
+            db.execute('ALTER TABLE abuse_observations DROP COLUMN cadence')
+            db.execute('ALTER TABLE abuse_observations DROP COLUMN prior_sampled')
             db.execute('ALTER TABLE reports DROP COLUMN node')
             db.execute('ALTER TABLE reports DROP COLUMN evidence')
             db.execute('ALTER TABLE outbox DROP COLUMN kind')
@@ -314,6 +317,8 @@ class PostgreSQL(unittest.TestCase):
             abuse.configure(db,dict(id=1,policy=p,confirm='node'))
         self.ts += 15
         self.assertNotIn('command',self.report(row))
+        self.ts += 60
+        self.assertNotIn('command',self.report(row))  # Two old-style hits, but a missed heartbeat.
         self.ts += 15
         task = self.report(row)['command']
         self.assertEqual(task['action'],'auto_ban')
@@ -322,6 +327,8 @@ class PostgreSQL(unittest.TestCase):
             case = db.execute('SELECT * FROM abuse_cases WHERE id=?',(task['id'],)).fetchone()
             self.assertEqual(case['status'],'succeeded')
             self.assertEqual(case['snapshot'],abuse.expected_snapshot(task['id']))
+            coverage = json.loads(case['context'])['reasons'][0]['coverage']
+            self.assertEqual((coverage['samples'], coverage['max_gap_seconds']), (2, 20))
             self.assertEqual(db.execute('SELECT count(*) FROM abuse_observations').fetchone()[0],0)
 
     def test_concurrent_enqueue_and_partial_unique_indexes(self):

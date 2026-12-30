@@ -1203,6 +1203,15 @@ const abuseAILabels = { pending: "等待 AI", queued: "等待 AI", running: "AI 
 const knownStatus = (labels, value) => Object.hasOwn(labels, value) ? labels[value] : value || "未记录";
 const abuseTime = t => t ? date(t) : "—";
 const decimalGB = n => typeof n === "number" ? `${unit(n / 1e9, " GB")}（${n.toLocaleString()} B）` : "—";
+function abuseCoverage(coverage, delta) {
+  if (!coverage || ![coverage.first, coverage.last, coverage.samples].every(Number.isFinite)) return "";
+  return `<div class="abuse-coverage"><b>连续采样覆盖 · 已通过门槛</b>${evidenceDetail({
+    "相邻样本间隔上限（秒）": coverage.max_gap_seconds,
+    ...(delta ? {"计数区间跨度上限（秒）": coverage.max_span_seconds} : {}),
+    "连续段首个样本": abuseTime(coverage.first), "连续段末次样本": abuseTime(coverage.last),
+    "连续段样本数": coverage.samples,
+  })}<small>样本数包含实测低值和零值，不等于命中次数。</small></div>`;
+}
 function abuseReason(reason) {
   const rule = Object.hasOwn(abuseRules, reason.rule) ? abuseRules[reason.rule] : null, traffic = reason.rule === "traffic";
   const threshold = `${reason.rule === "new_tcp" ? "≥" : ">"} ${reason.threshold ?? "—"}${traffic ? " GB" : ""}`;
@@ -1211,7 +1220,7 @@ function abuseReason(reason) {
     ...(traffic ? {"有效流量样本": reason.observations, "样本命中记录": reason.hits} : {"观察次数阈值（严格 >）": reason.observations, "窗口内命中次数": reason.hits}),
     ...(reason.first || reason.last ? {"首个样本": abuseTime(reason.first), "末次样本": abuseTime(reason.last)} : {}),
     ...(reason.rx_bytes != null || reason.tx_bytes != null ? {"窗口接收": decimalGB(reason.rx_bytes), "窗口发送": decimalGB(reason.tx_bytes)} : {})
-  })}</article>`;
+  })}${abuseCoverage(reason.coverage, traffic || reason.rule === "new_tcp")}</article>`;
 }
 const abuseSafetyCauses = {
   shared_anomaly:"多个实例同时命中规则（节点级共享异常）",
@@ -1219,12 +1228,13 @@ const abuseSafetyCauses = {
   node_action_spacing:"未达到节点自动处置最小间隔",
   node_daily_budget:"已达到节点每日自动处置预算",
   auto_case_unresolved:"自动处置预约状态不一致，需人工复核",
+  observation_coverage:"当前目标缺少同规则的连续有效证据",
 };
 function abuseSafety(c) {
   const safety = c.safety || {};
   const causes = Array.isArray(safety.causes) && safety.causes.length ? safety.causes : c.error ? [c.error] : [];
   const reasons = causes.map(cause => Object.hasOwn(abuseSafetyCauses, cause) ? abuseSafetyCauses[cause] : "其他安全门槛");
-  return `<div class="abuse-safety"><b>未执行 · 安全门槛</b><small>${reasons.length ? esc(reasons.join("；")) : "未记录具体门槛"}${Number.isFinite(safety.qualified_instances) ? ` · 命中实例 ${unit(safety.qualified_instances)} 个` : ""}</small><small>未下发自动封禁或取证任务；不代表没有风险。</small></div>`;
+  return `<div class="abuse-safety"><b>未执行 · 安全门槛</b><small>${reasons.length ? esc(reasons.join("；")) : "未记录具体门槛"}${Number.isFinite(safety.qualified_instances) ? ` · 满足连续覆盖 ${unit(safety.qualified_instances)} 个` : ""}${Number.isFinite(safety.coverage_potential) && safety.coverage_potential > 0 ? ` · 旧口径疑似但缺覆盖 ${unit(safety.coverage_potential)} 个（只用于抑制）` : ""}</small><small>未下发自动封禁或取证任务；不代表没有风险。</small></div>`;
 }
 function abuseCase(c) {
   const reportId = typeof c.ai_report === "object" ? c.ai_report?.id : c.ai_report;
@@ -1233,20 +1243,22 @@ function abuseCase(c) {
   const reportBody = report?.body || (typeof c.ai_report === "object" ? c.ai_report?.body : !numericId && typeof c.ai_report === "string" ? c.ai_report : "");
   const suppressed = c.status === "suppressed" || (c.status === "cancelled" && Array.isArray(c.safety?.causes) && c.safety.causes.length > 0);
   const held = c.status === "cancelled" && c.error === "maintenance_hold";
-  const notRun = suppressed || held;
-  const caseLabel = held ? "未下发 · 维护暂停" : suppressed ? "未执行 · 安全门槛" : knownStatus(abuseCaseLabels, c.status);
+  const coverageCancelled = c.status === "cancelled" && c.error === "observation_coverage";
+  const notRun = suppressed || held || coverageCancelled;
+  const showAI = !notRun;
+  const caseLabel = coverageCancelled ? "未下发 · 采样覆盖或证据不足" : held ? "未下发 · 维护暂停" : suppressed ? "未执行 · 安全门槛" : knownStatus(abuseCaseLabels, c.status);
   const snapshot = c.snapshot || "—";
   const failed = !notRun && ["failed", "expired", "snapshot_failed", "stop_failed", "cancelled"].includes(c.status);
   const succeeded = ["succeeded", "banned"].includes(c.status);
   return `<details class="abuse-case"><summary><span><b>${esc(c.target || "未知实例")}</b><small>${esc(abuseTime(c.created))} · #${esc(c.id)}</small></span><span class="abuse-badges">${tag(caseLabel, failed ? "warn" : succeeded ? "" : "gray")}${notRun ? tag("未请求 AI", "gray") : tag(knownStatus(abuseAILabels, c.ai_status), ["failed", "inspection_failed", "unavailable"].includes(c.ai_status) ? "warn" : "gray")}</span></summary>
     <div class="abuse-case-body">${evidenceDetail({"记录 ID": c.id, "目标": c.target, "创建时间": abuseTime(c.created), "完成时间": abuseTime(c.finished), "处置状态": caseLabel, ...(notRun ? {"自动任务":"未下发", "AI 状态":"未请求 AI"} : {"处置错误": c.error, "封禁前快照": snapshot, "AI 状态": knownStatus(abuseAILabels, c.ai_status), "取证错误": c.inspection_error, ...(numericId ? {"AI 报告 ID": reportId} : {})})})}
-    ${held ? '<p class="note">维护期间取消了尚未下发的自动封禁；不代表风险已解除。</p>' : suppressed ? abuseSafety(c) : c.error ? `<p class="note abuse-error">处置错误：${esc(c.error)}</p>` : ""}
-    ${!suppressed && c.inspection_error ? `<p class="note abuse-error">取证未完成：${esc(c.inspection_error)}</p>` : ""}
-    ${!suppressed && ["failed", "inspection_failed"].includes(c.ai_status) ? '<p class="note abuse-error">AI 或取证未完成。规则命中记录仍可核查；如已保存进程证据，可继续读取，不代表 AI 已成功或无风险。</p>' : ""}
+    ${coverageCancelled ? '<p class="note">因连续采样覆盖不足或证据不够新鲜，首发自动封禁预约已取消，未下发，不触发自动 AI。此取消不表示实例已恢复或风险已解除。</p>' : held ? '<p class="note">维护期间取消了尚未下发的自动封禁；不代表风险已解除。</p>' : suppressed ? abuseSafety(c) : c.error ? `<p class="note abuse-error">处置错误：${esc(c.error)}</p>` : ""}
+    ${showAI && c.inspection_error ? `<p class="note abuse-error">取证未完成：${esc(c.inspection_error)}</p>` : ""}
+    ${showAI && ["failed", "inspection_failed"].includes(c.ai_status) ? '<p class="note abuse-error">AI 或取证未完成。规则命中记录仍可核查；如已保存进程证据，可继续读取，不代表 AI 已成功或无风险。</p>' : ""}
     <div><b>触发原因 · ${Array.isArray(c.reasons) ? c.reasons.length : 0}</b><div class="abuse-reasons">${Array.isArray(c.reasons) && c.reasons.length ? c.reasons.map(abuseReason).join("") : "<p>未记录触发详情。</p>"}</div></div>
-    ${!suppressed && reportBody ? `<div class="report-ai"><div class="report-section-title"><h3>AI 报告 · 仅供参考</h3></div><div class="markdown">${markdown(reportBody)}</div></div>` : ""}
-    ${!suppressed && numericId ? `<section class="report-evidence"><div class="report-section-title"><h3>关联报告的封禁前证据</h3></div>${btn("读取已保存证据", "loadEvidence", reportId)}<div class="evidence-body" aria-live="polite"></div></section>` : ""}
-    <small>${suppressed ? "此记录仅表示当时未执行自动处置；当前状态请在实例详情核对。" : "此记录仅表示当时的处置结果；当前状态请在实例详情核对，已受管封禁仍可手动解封。"}</small></div></details>`;
+    ${showAI && reportBody ? `<div class="report-ai"><div class="report-section-title"><h3>AI 报告 · 仅供参考</h3></div><div class="markdown">${markdown(reportBody)}</div></div>` : ""}
+    ${showAI && numericId ? `<section class="report-evidence"><div class="report-section-title"><h3>关联报告的封禁前证据</h3></div>${btn("读取已保存证据", "loadEvidence", reportId)}<div class="evidence-body" aria-live="polite"></div></section>` : ""}
+    <small>${notRun ? "此记录仅表示当时未执行自动处置；当前状态请在实例详情核对。" : "此记录仅表示当时的处置结果；当前状态请在实例详情核对，已受管封禁仍可手动解封。"}</small></div></details>`;
 }
 function abusePanel(n) {
   const policy = n.abuse_policy, h = abuseHealth(n), cases = n.abuse_cases;
@@ -1271,6 +1283,7 @@ function editAbusePolicy(n) {
   showDetail("自动滥用处置策略", n.name, `<form id="abuse-policy-form">
     ${abuseSwitch("enabled", "启用主控自动封禁策略", p.enabled, "默认关闭；启用后保存必须输入完整节点名称。")}
     <div class="note">危险操作：规则达到阈值可能影响正常业务。必须另在宿主机显式执行 <code class="abuse-inline-code">sudo iaudit auto-ban-enable</code> 才具备本机许可；网页不能替代此操作。自动封禁先创建快照，再停止实例；快照失败则不封禁。保存任何策略都会重置观察窗口。</div>
+    <div class="note"><b>固定采样门槛：</b>断联或指标缺测后从最新连续段重算；计数区间过长不能用于封禁；不影响日常告警或已下发回执。</div>
     <div class="abuse-rule-grid">${Object.entries(abuseRules).map(([key, rule]) => {
       const current = p.rules?.[key] || {};
       const field = key === "traffic" ? "threshold_gb" : "threshold";

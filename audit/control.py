@@ -102,7 +102,7 @@ def enqueue(db, data):
     return dict(id=ident, action=action, status='pending', error=None, expires=expires)
 
 
-def dispatch(db, node, rows, *, deliver=True, auto_fresh=False, allow_auto=True):
+def dispatch(db, node, rows, *, deliver=True, auto_fresh=False, auto_first=(), allow_auto=True):
     """Revalidate against this report before sending; keep the same ID until an acknowledgement."""
     from . import abuse, maintenance
     ts = s.now()
@@ -123,6 +123,10 @@ def dispatch(db, node, rows, *, deliver=True, auto_fresh=False, allow_auto=True)
             # A policy or hold may prevent retries without closing the result
             # channel for an already delivered ID.
             if not allow_auto or not auto_fresh or maintenance.is_held(held, task['target'], task['uuid']):
+                continue
+            # First delivery requires proof from this transaction. A stale
+            # or unrelated task cannot borrow the node's successful heartbeat.
+            if task['delivered'] is None and task['id'] not in auto_first:
                 continue
             extra = abuse.dispatch_info(db, task)
             if extra is None:
@@ -146,6 +150,8 @@ def dispatch(db, node, rows, *, deliver=True, auto_fresh=False, allow_auto=True)
             else:
                 db.execute("UPDATE commands SET status='cancelled',error=?,finished=? WHERE id=?", (error, ts, task['id']))
         elif deliver and command is None:
+            if automatic and task['delivered'] is None:
+                abuse.reset_observations(db, task['node'], task['uuid'])
             # A delivered task might already have changed the state; repeat the same command
             # rather than infer success from the snapshot or issue a different command ID.
             db.execute('UPDATE commands SET delivered=coalesce(delivered,?) WHERE id=?', (ts, task['id']))

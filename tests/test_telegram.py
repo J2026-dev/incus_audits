@@ -186,6 +186,7 @@ class TelegramTests(unittest.TestCase):
             case('maintenance-cancelled', 'cancelled', error='maintenance_hold')
             command('maintenance-cancelled', 'cancelled', dispatched=False, error='maintenance_hold')
             case('restored-maintenance-cancelled', 'cancelled', error='maintenance_hold')
+            case('restored-coverage-cancelled', 'cancelled', error='observation_coverage')
             case('still-pending', 'pending', finished=None)
             command('still-pending', 'pending', finished=None, dispatched=False)
             command('manual-success', 'succeeded', action='unban')
@@ -211,7 +212,7 @@ class TelegramTests(unittest.TestCase):
         self.assertNotIn('parse_mode', payload)
         text = payload['text']
         self.assertLessEqual(notify.units(text), notify.LIMIT)
-        self.assertIn('自动封禁：安全抑制 2（未执行） · 确认成功 2 · 失败回执 1 · 结果未确认 3 · 未下发已取消/过期 3', text)
+        self.assertIn('自动封禁：安全抑制 2（未执行） · 确认成功 2 · 失败回执 1 · 结果未确认 3 · 未下发已取消/过期 4', text)
         self.assertIn('手动封禁/解封：确认成功 1 · 失败回执 0 · 结果未确认 1 · 未下发已取消/过期 1', text)
         self.assertIn('待发送 1 · 累计过期未送达 4', text)
         self.assertIn('自动封禁：安全抑制 2（未执行） · 确认成功 3', week)
@@ -221,6 +222,7 @@ class TelegramTests(unittest.TestCase):
             self.assertNotIn('shared_anomaly', reply)
             self.assertNotIn('result_missing', reply)
             self.assertNotIn('maintenance_hold', reply)
+            self.assertNotIn('observation_coverage', reply)
         self.assertEqual(self.pending(), 1)
         with s.connect(self.path) as db:
             self.assertEqual(s.settings(db)['offset'], 3)
