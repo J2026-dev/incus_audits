@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from html.parser import HTMLParser
 import http.client
 import io
 import json
@@ -15,6 +16,28 @@ LEGACY = 'legacy-test-password'
 OTHER = 'other-test-password'
 NEW = 'replacement-test-password'
 HEADERS = {'Content-Type': 'application/json', 'X-Audit': '1'}
+
+
+class LoginForm(unittest.TestCase):
+    def test_username_starts_empty_without_changing_autocomplete_or_validation(self):
+        class Inputs(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.usernames = []
+
+            def handle_starttag(self, tag, attrs):
+                attributes = dict(attrs)
+                if tag == 'input' and attributes.get('name') == 'username':
+                    self.usernames.append(attributes)
+
+        parser = Inputs()
+        parser.feed((Path(__file__).resolve().parents[1] / 'frontend/index.html').read_text(encoding='utf8'))
+        self.assertEqual(len(parser.usernames), 1)
+        username, = parser.usernames
+        self.assertNotIn('value', username)
+        self.assertEqual(username['placeholder'], '请输入用户名')
+        self.assertEqual(username['autocomplete'], 'username')
+        self.assertIn('required', username)
 
 
 class Administrators(unittest.TestCase):
