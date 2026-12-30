@@ -86,6 +86,25 @@ def get_policy(db, node):
     return validate_policy(policy), row['updated']
 
 
+def cadence_capacity(policy, interval):
+    """Project a perfect configured schedule, not observed coverage or an admission limit."""
+    if type(interval) is not int or not 5 <= interval <= 300:
+        # An unavailable cadence must not break the dashboard or look like zero samples.
+        return None
+    rules = {}
+    for key, rule in policy['rules'].items():
+        seconds = rule['window_minutes'] * 60
+        # Points in (cutoff, latest] need only their end timestamp. Deltas
+        # require the entire preceding interval to be inside the window.
+        nominal_max, remainder = divmod(seconds, interval)
+        if key not in ('traffic', 'new_tcp') and remainder:
+            nominal_max += 1
+        required = 2 if key == 'traffic' else rule['observations'] + 1
+        status = 'insufficient' if nominal_max < required else 'tight' if nominal_max == required else 'room'
+        rules[key] = dict(required=required, nominal_max=nominal_max, status=status)
+    return dict(interval_seconds=interval, rules=rules)
+
+
 def cancel_waiting(db, node=None, error='policy_changed'):
     """Never resend after a policy change; a delivered action may still report.
 
@@ -657,6 +676,7 @@ def maintain(db, ts, retention_days):
 def enrich(db, nodes):
     for node in nodes:
         node['abuse_policy'], _ = get_policy(db, node['id'])
+        node['abuse_policy_capacity'] = cadence_capacity(node['abuse_policy'], node['interval'])
         node['abuse_cases'] = []
         for case in db.execute('SELECT id,target,created,finished,status,error,snapshot,context,ai_status,ai_report,inspection_error '
                                'FROM abuse_cases WHERE node=? ORDER BY created DESC,id DESC LIMIT 10', (node['id'],)):

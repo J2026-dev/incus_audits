@@ -35,7 +35,7 @@
 
 - `ts`、`version`、`demo`：服务器时间、主控版本、是否演示；`services: {ai,dav,tg}` 表示本机服务是否已启用且配置齐全（AI 还要求开关为真），不证明实网可用。
 - `pending[]`：待用配对码的 `name,expires`，不含明文或摘要。
-- `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances,host`。`seen` 为最近有效样本的接收时间，`sampled` 为采样时间，未上报可为 null。重复、倒序或超出时钟容差的上报只返回采样间隔，不累加指标、不更新在线时间，也不下发任务；主控和被控应启用时间同步。离线节点保留最后一次快照，不应加入当前实时总速率。实例可含 `uuid,ban,ban_capable,inspect_capable,auto_ban_capable,new_tcp,sample_span`（见被控协议）及最近同节点/目标/UUID 的 `control` 任务摘要。每个节点另含 `abuse_policy` 和最新 10 条 `abuse_cases`。
+- `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances,host`。`seen` 为最近有效样本的接收时间，`sampled` 为采样时间，未上报可为 null。重复、倒序或超出时钟容差的上报只返回采样间隔，不累加指标、不更新在线时间，也不下发任务；主控和被控应启用时间同步。离线节点保留最后一次快照，不应加入当前实时总速率。实例可含 `uuid,ban,ban_capable,inspect_capable,auto_ban_capable,new_tcp,sample_span`（见被控协议）及最近同节点/目标/UUID 的 `control` 任务摘要。每个节点另含 `abuse_policy`、只读提示 `abuse_policy_capacity`（见下文）和最新 10 条 `abuse_cases`。
 - `trend[]`：最近 168 个 UTC 小时中有数据的桶 `hour,peak,rx,tx`。缺桶不要补零。`active` 为未恢复事件总数，`unacked` 为全库未恢复且尚未确认的数量（导航红点）。
 - `events[]`：活动优先、最多 500 条，字段 `id,node,host,target,kind,severity,detail,first,last,hits,ack,ended`。`ack`、`ended` 为时间或 null。`end_reason` 为 `disabled` 表示因策略停用而结束，不代表指标恢复。
 - `reports[]`：最近 30 条 `id,ts,node,host,target,level,body,has_evidence`，模型响应不可信，前端仅安全转义和有限 Markdown 渲染；大证据对象由独立接口按需读取。`logs[]` 为最近 30 条 `{ts,action}`。
@@ -92,6 +92,20 @@ Agent 只执行只读、范围验证的取证；`POST /inspection/result` 要求
 `abuse_cases[]` 字段 `id,target,created,finished,status,error,snapshot,reasons,ai_status,ai_report,inspection_error`。状态另支持 `cancelled`；每条原因含 `rule,window_minutes,threshold,observations,hits,value,first,last`，流量原因另含 `rx_bytes,tx_bytes`，`value` 为差值 GB，其他为命中峰值；`hits` 为成功采样次数或命中次数。`ai_status` 为 `disabled,pending,running,succeeded,failed,unavailable`。可选自动 AI 报告 `level:"auto_abuse"`，可 via `/audit/evidence` 读取已保存 `review_scope,abuse_context,inspection_error,ai_status` 和可用的实测进程证据；无合法进程证据则明确仅指标复核。AI 不参与封禁决策。
 
 归档排除 `abuse_observations` 数据，保留策略/案例历史，官方恢复流程关闭自动策略、清空临时观察与任务表；历史队列及 AI 请求不重放。节点撤销、重新绑定、历史清理和策略变化均关联观察或任务清理。演示模式不能启动自动封禁。
+
+### 策略采样容量提示（未发布）
+
+`GET /dashboard` 的 `nodes[].abuse_policy_capacity` 按节点当前采集周期和已保存的 `abuse_policy` 计算，结构为 `{interval_seconds,rules}`。`rules` 固定包含 `traffic`、`new_tcp`、`tcp`、`src`、`dst`，每项均为 `{required,nominal_max,status}`；即使策略或单条规则停用也照常计算。`interval_seconds` 为节点的配置周期（秒）。仅当周期异常、不是 5–300 范围内的整数时（例如遗留无效配置），整个字段为 `null`，表示提示不可用，不表示容量为零或不足。
+
+| 规则 | `required`（所需观测数） | `nominal_max`（名义最大观测数） |
+|---|---|---|
+| `traffic` | 2（至少两个有效双向增量区间） | `floor(window_minutes * 60 / interval_seconds)` |
+| `new_tcp` | `observations + 1` | `floor(window_minutes * 60 / interval_seconds)` |
+| `tcp`、`src`、`dst` | `observations + 1` | `ceil(window_minutes * 60 / interval_seconds)` |
+
+增量规则只按完整落在窗口内的区间计算；`tcp`、`src`、`dst` 按窗口内的瞬时观测点计算。`nominal_max` 小于、等于或大于 `required` 时，`status` 分别为 `insufficient`（不足）、`tight`（刚好达到）、`room`（有余量）。
+
+策略编辑器用相同口径随未保存草稿重新计算，即使主开关关闭也能预览勾选的规则，提示可调整规则窗口或节点采样周期。提示只使用配置值，不读取实际采样或历史数据，不提供覆盖率百分比或新增数据访问。名义估算不保证在实际采样抖动下能达到所需观测数，也不保证实际覆盖。这是只读提示，不改变存储、`/abuse/policy` 配置结构、规则判定或任务下发。
 
 ## 被控协议
 

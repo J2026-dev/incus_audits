@@ -1192,6 +1192,38 @@ const abuseRules = {
   src: { label: "不同来源 IP", window_minutes: 30, threshold: 100, observations: 30, description: "每次采样来源 IP 数严格 > 阈值，且窗口内命中次数严格 > 观察次数。" },
   dst: { label: "不同去向 IP", window_minutes: 30, threshold: 100, observations: 30, description: "每次采样去向 IP 数严格 > 阈值，且窗口内命中次数严格 > 观察次数。" },
 };
+const abuseCapacityLabels = { insufficient: "名义容量不足", tight: "名义容量刚好", room: "名义容量有余量" };
+const abuseCapacityAssumptions = "按准时采样且无缺测估算；连接和 IP 规则按每次观测都命中估算。仅供参考，不代表实际覆盖或处置结果。";
+const abuseCapacityInterval = value => Number.isInteger(value) && value >= 5 && value <= 300;
+function abuseDraftCapacity(key, interval, windowMinutes, observations) {
+  // Delta rules need full intervals; gauges only need the sample timestamp.
+  const spans = windowMinutes * 60 / interval;
+  const nominal_max = key === "traffic" || key === "new_tcp" ? Math.floor(spans) : Math.ceil(spans);
+  const required = key === "traffic" ? 2 : observations + 1;
+  const status = nominal_max < required ? "insufficient" : nominal_max === required ? "tight" : "room";
+  return {required, nominal_max, status};
+}
+function abuseCapacityText(key, capacity) {
+  const {required, nominal_max, status} = capacity;
+  const count = key === "traffic" ? "个有效流量区间" : "次命中";
+  return `${abuseCapacityLabels[status]}：至少需 ${required} ${count}，名义最多 ${nominal_max} ${count}。`;
+}
+function abuseSavedCapacity(n) {
+  const policy = n.abuse_policy;
+  if (!policy) return "";
+  const keys = Object.keys(abuseRules).filter(key => policy.rules?.[key]?.enabled === true);
+  const projection = n.abuse_policy_capacity;
+  let body;
+  if (policy.enabled !== true) body = "<p>已保存的策略未启用。</p>";
+  else if (!keys.length) body = "<p>已保存的策略没有启用规则。</p>";
+  else if (!abuseCapacityInterval(projection?.interval_seconds) || !projection.rules) body = "<p>已保存的名义容量估算不可用。</p>";
+  else body = `<p>名义采样间隔：${projection.interval_seconds} 秒。${abuseCapacityAssumptions}</p><ul class="abuse-capacity-list" role="list">${keys.map(key => {
+    const row = projection.rules[key];
+    const valid = row && Number.isSafeInteger(row.required) && row.required >= 2 && Number.isSafeInteger(row.nominal_max) && row.nominal_max >= 0 && typeof row.status === "string" && Object.hasOwn(abuseCapacityLabels, row.status);
+    return `<li data-abuse-capacity-rule="${key}" data-status="${valid ? row.status : "unavailable"}"><b>${abuseRules[key].label}</b><span>${valid ? abuseCapacityText(key, row) : "该规则的名义容量估算不可用。"}</span></li>`;
+  }).join("")}</ul>`;
+  return `<section class="abuse-capacity" data-abuse-capacity="saved" aria-labelledby="abuse-saved-capacity-title"><h3 id="abuse-saved-capacity-title">已保存策略 · 名义采样容量</h3>${body}</section>`;
+}
 function abuseHealth(n) {
   const running = n.instances.filter(r => r.status === "Running"), capable = running.filter(r => r.auto_ban_capable === true).length;
   const unknown = running.filter(r => typeof r.auto_ban_capable !== "boolean").length;
@@ -1266,6 +1298,7 @@ function abusePanel(n) {
   const health = !dashboardReady || !n.online ? "待核实" : policy?.enabled !== true ? "策略未启用" : !ruleCount ? "无启用规则" : h.capable ? "部分或全部实例具备能力" : "本机能力不足或未知";
   return `<section class="card abuse-panel"><div class="row agent-heading"><div><h2>自动滥用处置 · ${esc(n.name)}</h2><small>按节点独立配置，默认关闭；仅在策略和 Agent 本机许可均满足时才可自动封禁。</small></div><div class="spacer"></div><button type="button" data-action="abusePolicy" data-id="${esc(n.id)}" ${!policy || state.demo || !dashboardReady ? "disabled" : ""}>编辑策略</button></div>
     ${maintenancePanel(n)}<div class="abuse-health"><div><small>主控策略</small>${tag(!policy ? "未提供" : policy.enabled === true ? "已启用" : "已关闭", policy?.enabled === true ? "warn" : "gray")}<small>${ruleCount} / 5 条规则启用</small></div><div><small>本机自动封禁能力</small><b data-abuse-local>${esc(h.local)}</b><small>${h.unknown ? `${h.unknown} 个运行实例能力未知 · ` : ""}须在宿主机显式许可</small></div><div><small>健康状态</small><b data-abuse-health>${esc(health)}</b><small>${n.online ? "节点在线" : "节点离线或未上报"} · 上报于 ${esc(date(n.seen))}</small></div><div><small>后续分析与通知</small><b>${!policy ? "—" : `AI ${policy.auto_ai ? state.services.ai ? "开" : "未配置服务" : "关"} · Telegram ${policy.telegram ? state.services.tg ? "开" : "未配置服务" : "关"}`}</b><small>${policy?.telegram && policy.telegram_details ? "发送详细信息" : "不发送详细信息"}</small></div></div>
+    ${abuseSavedCapacity(n)}
     <p class="note">网页不能开启本机许可。需在此节点宿主机显式执行 <code class="abuse-inline-code">sudo iaudit auto-ban-enable</code>。自动封禁先创建快照，再停止实例；快照创建失败则不得自动封禁。</p>
     ${!policy ? '<p>当前主控未提供自动处置策略，无法编辑。</p>' : state.demo ? '<p>演示模式仅供查看，不可保存。</p>' : ""}
     <div class="abuse-history"><div class="row"><h2>最近 10 条处置记录</h2><div class="spacer"></div>${tag(Array.isArray(cases) ? `${Math.min(cases.length, 10)} 条` : "未提供", "gray")}</div>
@@ -1274,8 +1307,29 @@ function abusePanel(n) {
 function abuseSwitch(name, label, checked, description = "") {
   return `<label class="abuse-switch"><span><b>${esc(label)}</b>${description ? `<small>${esc(description)}</small>` : ""}</span><input type="checkbox" role="switch" name="${esc(name)}" ${checked === true ? "checked" : ""}></label>`;
 }
-function abuseNumber(name, label, value, max) {
-  return `<label>${esc(label)}<input name="${name}" type="number" inputmode="numeric" min="1" max="${max}" step="1" value="${esc(value)}" required></label>`;
+function abuseNumber(name, label, value, max, hintId = "") {
+  return `<label>${esc(label)}<input name="${name}" type="number" inputmode="numeric" min="1" max="${max}" step="1" value="${esc(value)}"${hintId ? ` aria-describedby="${hintId}"` : ""} required></label>`;
+}
+function bindAbuseDraftCapacity(f, interval) {
+  if (!abuseCapacityInterval(interval)) return;
+  const el = f.elements;
+  for (const key of Object.keys(abuseRules)) {
+    const enabled = el[`${key}_enabled`], windowInput = el[`${key}_window_minutes`];
+    const threshold = el[`${key}_${key === "traffic" ? "threshold_gb" : "threshold"}`];
+    const observations = el[`${key}_observations`];
+    const hint = f.querySelector(`[data-abuse-capacity-rule="${key}"]`);
+    function update() {
+      const valid = enabled.checked && windowInput.validity.valid && threshold.validity.valid && (!observations || observations.validity.valid);
+      const capacity = valid ? abuseDraftCapacity(key, interval, windowInput.valueAsNumber, observations?.valueAsNumber) : null;
+      if (capacity) hint.dataset.status = capacity.status;
+      else delete hint.dataset.status;
+      const text = capacity ? abuseCapacityText(key, capacity) : "";
+      if (hint.textContent !== text) hint.textContent = text;
+    }
+    enabled.addEventListener("change", update);
+    for (const input of [windowInput, threshold, observations]) input?.addEventListener("input", update);
+    update();
+  }
 }
 function editAbusePolicy(n) {
   if (state.demo || !dashboardReady || !n.abuse_policy) throw Error("当前无法安全编辑策略，请刷新主控状态。");
@@ -1284,11 +1338,15 @@ function editAbusePolicy(n) {
     ${abuseSwitch("enabled", "启用主控自动封禁策略", p.enabled, "默认关闭；启用后保存必须输入完整节点名称。")}
     <div class="note">危险操作：规则达到阈值可能影响正常业务。必须另在宿主机显式执行 <code class="abuse-inline-code">sudo iaudit auto-ban-enable</code> 才具备本机许可；网页不能替代此操作。自动封禁先创建快照，再停止实例；快照失败则不封禁。保存任何策略都会重置观察窗口。</div>
     <div class="note"><b>固定采样门槛：</b>断联或指标缺测后从最新连续段重算；计数区间过长不能用于封禁；不影响日常告警或已下发回执。</div>
-    <div class="abuse-rule-grid">${Object.entries(abuseRules).map(([key, rule]) => {
-      const current = p.rules?.[key] || {};
-      const field = key === "traffic" ? "threshold_gb" : "threshold";
-      return `<section class="abuse-rule">${abuseSwitch(`${key}_enabled`, rule.label, current.enabled ?? true)}<p>${esc(rule.description)}</p><div class="abuse-rule-fields">${abuseNumber(`${key}_window_minutes`, "窗口（1–1440 分钟）", current.window_minutes ?? rule.window_minutes, 1440)}${abuseNumber(`${key}_${field}`, key === "traffic" ? "阈值（GB）" : "阈值（个）", current[field] ?? rule[field], key === "traffic" ? 1000000 : 10000000)}${key === "traffic" ? "" : abuseNumber(`${key}_observations`, "观察次数阈值", current.observations ?? rule.observations, 10000)}</div></section>`;
-    }).join("")}</div>
+    <section data-abuse-capacity="draft" aria-labelledby="abuse-draft-capacity-title">
+      <div class="abuse-capacity"><h3 id="abuse-draft-capacity-title">未保存的草稿 · 名义采样容量</h3><p>${abuseCapacityInterval(n.interval) ? `按 ${n.interval} 秒名义间隔估算。即使主控策略关闭，也会估算勾选的规则；查看提示不会启用策略或更改设置。${abuseCapacityAssumptions}若名义容量不足或刚好，可考虑延长规则窗口，或在节点设置中缩短采样间隔。` : "节点未提供有效的名义采样间隔，无法估算。"}</p></div>
+      <div class="abuse-rule-grid">${Object.entries(abuseRules).map(([key, rule]) => {
+        const current = p.rules?.[key] || {};
+        const field = key === "traffic" ? "threshold_gb" : "threshold";
+        const hintId = `abuse-draft-capacity-${key}`;
+        return `<section class="abuse-rule">${abuseSwitch(`${key}_enabled`, rule.label, current.enabled ?? true)}<p>${esc(rule.description)}</p><div class="abuse-rule-fields">${abuseNumber(`${key}_window_minutes`, "窗口（1–1440 分钟）", current.window_minutes ?? rule.window_minutes, 1440, hintId)}${abuseNumber(`${key}_${field}`, key === "traffic" ? "阈值（GB）" : "阈值（个）", current[field] ?? rule[field], key === "traffic" ? 1000000 : 10000000)}${key === "traffic" ? "" : abuseNumber(`${key}_observations`, "观察次数阈值", current.observations ?? rule.observations, 10000, hintId)}</div><div id="${hintId}" data-abuse-capacity-rule="${key}" role="status" aria-atomic="true"></div></section>`;
+      }).join("")}</div>
+    </section>
     <section class="abuse-rule">${abuseSwitch("auto_ai", "自动 AI 审计", p.auto_ai, "尝试进程取证并生成 AI 报告；AI 结论不决定封禁。")}${abuseSwitch("telegram", "Telegram 通知", p.telegram ?? true)}${abuseSwitch("telegram_details", "Telegram 详细信息", p.telegram_details ?? true, "仅在 Telegram 通知开启时生效。")}</section>
     <p>保存后以主控与 Agent 的最新状态为准。禁用策略不会自动解封已处置的容器。</p>
     <label id="abuse-confirm">请输入完整节点名称 <strong>${esc(n.name)}</strong> 确认启用<input name="confirm" autocomplete="off" spellcheck="false" placeholder="${esc(n.name)}"></label><button type="submit" class="primary">保存策略</button></form>`);
@@ -1305,6 +1363,7 @@ function editAbusePolicy(n) {
   }
   enabled.onchange = confirm.oninput = sync;
   sync();
+  bindAbuseDraftCapacity(f, n.interval);
 }
 async function submitAbusePolicy(f) {
   if (f.busy) return;

@@ -1179,6 +1179,13 @@ dialog:has(.detail-scroll) {
 .abuse-health { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 10px; margin-top: 16px; }
 .abuse-health > div { display: grid; align-content: start; justify-items: start; gap: 5px; min-width: 0; padding: 12px; border-radius: 12px; background: var(--bg); }
 .abuse-inline-code { display: inline; padding: 0; background: transparent; color: inherit; font-weight: 600; }
+.abuse-capacity { margin-block: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; font-size: 14px; }
+.abuse-capacity h3 { margin: 0 0 4px; }
+.abuse-capacity-list { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,225px),1fr)); gap: 8px; list-style: none; padding: 0; margin: 10px 0 0; }
+.abuse-capacity-list > li { padding: 8px 10px; background: var(--bg); border-radius: 8px; }
+.abuse-capacity-list > li > span { display: block; }
+[data-abuse-capacity="draft"] [data-abuse-capacity-rule][data-status] { margin-top: 10px; padding: 8px 10px; background: var(--surface); border-radius: 8px; font-size: 13px; }
+[data-abuse-capacity] [data-status="insufficient"], [data-abuse-capacity] [data-status="tight"] { border-inline-start: 3px solid #b97326; }
 .abuse-history { margin-top: 20px; }
 .abuse-history > .row { flex-wrap: wrap; margin-bottom: 8px; }
 .abuse-case summary { display: flex; align-items: flex-start; gap: 9px; list-style: none; }

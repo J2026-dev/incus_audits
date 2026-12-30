@@ -329,6 +329,11 @@ class PostgreSQL(unittest.TestCase):
             self.assertEqual(case['snapshot'],abuse.expected_snapshot(task['id']))
             coverage = json.loads(case['context'])['reasons'][0]['coverage']
             self.assertEqual((coverage['samples'], coverage['max_gap_seconds']), (2, 20))
+            node = next(n for n in s.dashboard(db)['nodes'] if n['id'] == 1)
+            self.assertEqual(node['abuse_policy'], p)
+            capacity = node['abuse_policy_capacity']
+            self.assertEqual(capacity['interval_seconds'], 15)
+            self.assertEqual(capacity['rules']['tcp'], dict(required=2, nominal_max=120, status='room'))
             self.assertEqual(db.execute('SELECT count(*) FROM abuse_observations').fetchone()[0],0)
 
     def test_concurrent_enqueue_and_partial_unique_indexes(self):
