@@ -319,6 +319,13 @@ class PostgreSQL(unittest.TestCase):
         self.assertNotIn('command',self.report(row))
         self.ts += 60
         self.assertNotIn('command',self.report(row))  # Two old-style hits, but a missed heartbeat.
+        request = dict(id=1, target=control.target_of(row), uuid=row['uuid'])
+        with s.connect(None) as db:
+            diagnostic = abuse.coverage_diagnostics(db, request)
+            self.assertEqual(diagnostic['status'], 'available')
+            self.assertEqual(diagnostic['rules']['tcp'], dict(window_minutes=30, required=2,
+                                                             samples=1, first=self.ts, last=self.ts,
+                                                             limited=False, interruption='gap_too_long'))
         self.ts += 15
         task = self.report(row)['command']
         self.assertEqual(task['action'],'auto_ban')

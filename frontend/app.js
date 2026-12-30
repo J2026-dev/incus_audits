@@ -1149,9 +1149,9 @@ function localBackupPanel(n,r) {
   return `<details class="local-backup"><summary>容器业务备份（本机操作）</summary><p>独立 WebDAV，不使用审计数据库备份的凭据或目录。此版只在被控宿主机执行，管理台不会直接停机或传输业务数据。</p>${valid ? `<small>UUID：${esc(r.uuid)}</small>${commandBox(esc(`sudo iaudit container-backup ${r.project} ${r.name} ${r.uuid}`), "instance-backup-command")}` : `<div class="note">实例身份缺失、重复或不可用，不能生成安全备份命令。</div>`}<small>需要 Agent v0.10.0 或更高版本；先运行 sudo iaudit container-backup-config，暂停本机控制与其他 Incus 写入任务。初始运行的实例会在安全条件下尝试恢复；失败、快照及上传结果须在本机核验。网页异步任务与恢复入口尚在计划中。</small></details>`;
 }
 function detail(i) {
-  const n = node(),
-    r = n.instances[i],
-    a = r.info || {};
+  const n = node(), r = n?.instances[i];
+  if (!r) return;
+  const a = r.info || {};
   const values = {
     项目: r.project,
     状态: r.status,
@@ -1169,7 +1169,9 @@ function detail(i) {
   };
   showDetail(r.name,
     `${r.project} · ${n.name} · ${r.status} · 上报于 ${date(n.seen)}${n.online ? "" : " · 离线快照"}`,
-    `${controlPanel(n, r, true)}${maintenancePanel(n, r, i)}${instanceMetaPanel(n, r, i)}<div id="net-metrics"></div>${scanPanel(r.subnet_scan)}${historySection()}${localBackupPanel(n,r)}<details><summary>实例配置与套餐</summary><div class="details">${Object.entries(values)
+    `${controlPanel(n, r, true)}${maintenancePanel(n, r, i)}${instanceMetaPanel(n, r, i)}<div id="net-metrics"></div>${scanPanel(r.subnet_scan)}
+    <details class="instance-coverage" data-abuse-coverage="instance" data-status="idle"><summary>实际采样覆盖</summary>
+      <div class="instance-coverage-body"><div data-abuse-coverage-result role="status"></div><button id="abuse-coverage-refresh" type="button">刷新覆盖</button></div></details>${historySection()}${localBackupPanel(n,r)}<details><summary>实例配置与套餐</summary><div class="details">${Object.entries(values)
         .map(([k, v]) => `<span>${k}</span><b>${esc(v || "—")}</b>`)
         .join(
           "",
@@ -1179,6 +1181,7 @@ function detail(i) {
         : ""),
   );
   modal.dataset.instanceDetail = "true";
+  mountInstanceCoverage(n, r);
   profile(n, r);
 }
 function commandBox(text, key) {
@@ -1192,6 +1195,106 @@ const abuseRules = {
   src: { label: "不同来源 IP", window_minutes: 30, threshold: 100, observations: 30, description: "每次采样来源 IP 数严格 > 阈值，且窗口内命中次数严格 > 观察次数。" },
   dst: { label: "不同去向 IP", window_minutes: 30, threshold: 100, observations: 30, description: "每次采样去向 IP 数严格 > 阈值，且窗口内命中次数严格 > 观察次数。" },
 };
+const instanceCoverageStatuses = {
+  policy_disabled: "自动滥用处置策略未启用，暂无实际采样覆盖。",
+  maintenance: "处于维护暂停或解封保护期，暂无实际采样覆盖。",
+  instance_ineligible: "当前实例不符合覆盖评估条件。",
+  cadence_unavailable: "无法确认当前采样间隔，暂不能评估覆盖。",
+  no_report: "尚无可用上报，暂不能评估覆盖。",
+  stale_report: "最近上报已过期，暂不能评估当前覆盖。",
+  policy_sample_unavailable: "尚无可用于当前策略的采样，暂不能评估覆盖。",
+};
+const instanceCoverageBoundaries = {
+  cadence_mismatch: "采样间隔不一致",
+  measurement_missing: "所需指标缺测",
+  delta_span_unusable: "增量跨度不可用",
+  prior_sample_missing: "缺少可用的前一采样",
+  gap_too_long: "记录间隔超出连续性限制",
+  delta_discontinuous: "增量记录不连续",
+  no_current_observation: "最近采样没有可用观测",
+};
+const coverageCount = value => Number.isSafeInteger(value) && value >= 0;
+const coveragePositive = value => coverageCount(value) && value > 0;
+const coverageTimestamp = value => coveragePositive(value) && value <= 8640000000000;
+function instanceCoverageBody(data) {
+  const keys = Object.keys(abuseRules).filter(key => Object.hasOwn(data.rules, key));
+  const interval = coveragePositive(data.interval_seconds) ? `${unit(data.interval_seconds)} 秒` : "—";
+  const gap = coveragePositive(data.max_gap_seconds) ? ` · 连续性允许最大间隔 ${unit(data.max_gap_seconds)} 秒` : "";
+  const sampled = coverageTimestamp(data.sampled) ? esc(date(data.sampled)) : "—";
+  return `<small>采样间隔 ${interval}${gap}</small><small>最近采样 ${sampled}</small>
+    ${keys.length ? `<ul class="instance-coverage-list" role="list">${keys.map(key => {
+      const row = data.rules[key];
+      const label = abuseRules[key].label;
+      if (!coverageCount(row?.samples) || !coveragePositive(row.required) || !coveragePositive(row.window_minutes)) {
+        return `<li data-abuse-coverage-rule="${key}"><b>${label}</b><small>该规则的覆盖数据不可用。</small></li>`;
+      }
+      const enough = row.samples >= row.required;
+      const limited = row.limited === true;
+      const countLabel = key === "traffic" ? "有效流量区间" : "有效观测";
+      const countStatus = enough ? "达到最低观测数" : limited ? "仅凭已知下限无法确认是否达到最低数" : "少于最低观测数";
+      const range = row.samples > 0 && coverageTimestamp(row.first) && coverageTimestamp(row.last) && row.first <= row.last
+        ? `${esc(date(row.first))}${row.first === row.last ? "" : ` 至 ${esc(date(row.last))}`}` : "暂无可用范围";
+      const boundary = typeof row.interruption === "string" && Object.hasOwn(instanceCoverageBoundaries, row.interruption)
+        ? `<small>连续计数边界：${instanceCoverageBoundaries[row.interruption]}</small>` : "";
+      return `<li data-abuse-coverage-rule="${key}"><b>${label}</b><small>回看 ${unit(row.window_minutes)} 分钟</small>
+        <span>连续${countLabel}：<strong>${limited ? "至少 " : ""}${unit(row.samples)}</strong> / 最低 <strong>${unit(row.required)}</strong></span>
+        <small>${countStatus} · 已知连续范围：${range}</small>${boundary}</li>`;
+    }).join("")}</ul><small>测得的 0 计为有效观测，不计为命中。达到最低观测数不代表规则命中或封禁。边界提示仅描述已存记录，不能据此确定具体原因。</small>` : "<small>当前响应未包含可显示的已启用规则。</small>"}`;
+}
+function mountInstanceCoverage(n, r) {
+  const panel = modal.querySelector('[data-abuse-coverage="instance"]');
+  const result = panel.querySelector("[data-abuse-coverage-result]");
+  const refreshButton = panel.querySelector("#abuse-coverage-refresh");
+  const identity = instanceAnnotationIdentity(n, r);
+  const payload = identity && coveragePositive(n.id) ? {id:n.id, target:target(r), uuid:r.uuid} : null;
+  const active = () => modal.open && modal.dataset.instanceDetail === "true" && panel.isConnected;
+  const blockReason = () => {
+    if (state?.demo) return "演示模式不读取实际采样覆盖。";
+    if (!payload) return "实例身份缺失或不唯一，无法读取实际采样覆盖。";
+    const current = state && node();
+    const instance = current?.id === payload.id && current.instances.find(item => target(item) === payload.target);
+    if (!instance || instanceAnnotationIdentity(current, instance)?.uuid !== identity.uuid)
+      return "实例身份或节点已变更，请重新打开实例详情。";
+    return "";
+  };
+  const paint = (status, body) => {
+    panel.dataset.status = status;
+    result.innerHTML = body;
+    refreshButton.disabled = status === "loading" || status === "unavailable";
+    refreshButton.textContent = status === "error" ? "重试" : "刷新覆盖";
+  };
+  const fail = () => paint("error", "<small>无法读取实际采样覆盖。当前主控可能暂时不可用，或尚不支持此功能。</small>");
+  const load = async () => {
+    if (!active() || !panel.open || panel.dataset.status === "loading") return;
+    const blocked = blockReason();
+    if (blocked) return paint("unavailable", `<small>${esc(blocked)}</small>`);
+    paint("loading", "<small>正在读取实际采样覆盖…</small>");
+    try {
+      const data = await api("abuse/coverage", payload);
+      if (!active()) return;
+      const changed = blockReason();
+      if (changed) return paint("unavailable", `<small>${esc(changed)}</small>`);
+      if (typeof data?.status === "string" && Object.hasOwn(instanceCoverageStatuses, data.status)) {
+        const freshness = data.status === "stale_report" && coverageTimestamp(data.sampled)
+          ? `<small>最近接受的采样：${esc(date(data.sampled))}${coveragePositive(data.max_gap_seconds) ? ` · 诊断时效 ${unit(data.max_gap_seconds)} 秒` : ""}。过期不一定表示网络断联。</small>` : "";
+        paint(data.status, `<small>${instanceCoverageStatuses[data.status]}</small>${freshness}`);
+      } else if (data?.status === "available" && data.rules && typeof data.rules === "object" && !Array.isArray(data.rules)) {
+        paint("available", instanceCoverageBody(data));
+      } else fail();
+    } catch {
+      if (!active()) return;
+      const changed = blockReason();
+      if (changed) paint("unavailable", `<small>${esc(changed)}</small>`);
+      else fail();
+    }
+  };
+  const blocked = blockReason();
+  if (blocked) paint("unavailable", `<small>${esc(blocked)}</small>`);
+  panel.addEventListener("toggle", () => {
+    if (panel.dataset.status === "idle") load();
+  });
+  refreshButton.addEventListener("click", load);
+}
 const abuseCapacityLabels = { insufficient: "名义容量不足", tight: "名义容量刚好", room: "名义容量有余量" };
 const abuseCapacityAssumptions = "按准时采样且无缺测估算；连接和 IP 规则按每次观测都命中估算。仅供参考，不代表实际覆盖或处置结果。";
 const abuseCapacityInterval = value => Number.isInteger(value) && value >= 5 && value <= 300;
@@ -2071,6 +2174,7 @@ modal.addEventListener("click", e => {
   detailBackdropDown = false;
 });
 modal.onclose = () => {
+  if (modal.open) return; // Ignore a queued close event after another detail has opened.
   delete modal.dataset.instanceDetail;
   detailBackdropDown = false;
   $("#modal").replaceChildren();

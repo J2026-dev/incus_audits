@@ -277,6 +277,10 @@ class Handler(BaseHTTPRequestHandler):
             with s.connect(app.path) as db:
                 result = storage.preview(db, data)
             return self.send(result)
+        if path == '/api/v1/abuse/coverage':
+            with s.connect(app.path) as db:
+                result = abuse.coverage_diagnostics(db, data)
+            return self.send(result)
         if path == '/api/v1/host-history':
             with s.connect(app.path) as db:
                 result = host_history.history(db, data)

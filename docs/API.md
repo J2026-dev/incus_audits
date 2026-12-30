@@ -22,6 +22,7 @@
 | POST `/ack` | `{"id":7}` 确认未恢复且尚未确认的事件 |
 | POST `/control` | `{"id":1,"target":"default/ct-01","uuid":"12345678-1234-4123-8123-123456789abc","action":"ban","confirm":"default/ct-01"}` → `{id,action,status,error,expires}`；`action` 仅 `ban` / `unban`，异步任务，详见下文。 |
 | POST `/abuse/policy` | 管理员保存独立节点自动滥用策略：`{"id":1,"policy":{...},"confirm":"node-01"}` → `{policy}`，启用必须输入完整节点名称。见下文。 |
+| POST `/abuse/coverage` | 管理员在实例详情按需读取连续采样覆盖：`{"id":1,"target":"default/ct-01","uuid":"12345678-1234-4123-8123-123456789abc"}`。见下文。 |
 | POST `/audit` | 指标快照/趋势 `{"id":1,"target":"default/ct-01","level":"snapshot"}`（`snapshot`、`hour` 或 `day`）；进程快照须传 `level:"process",inspection:"任务 UUID"`；可选 `preset` 为固定预设 ID，默认 `comprehensive`。同步返回，刷新 reports。 |
 | POST `/inspection` | 管理员创建按需进程取证任务：`{"id":1,"target":"default/ct-01","uuid":"实例 UUID"}` → `{id,status,expires,error}`。 |
 | POST `/inspection/status` | `{"id":"取证任务 UUID"}` → 任务摘要；状态 `pending/sent/succeeded/failed/expired`。 |
@@ -198,3 +199,16 @@ Telegram `/health [页码]` 是已授权私聊中的只读命令，分页输出�
 - `new_tcp` 和流量还要求整个计数区间在窗口和当前周期内、跨度不超过上述间隔，多个区间必须连续（允许一秒取整误差）。流量至少两个有效双向区间，并且包含被排除的已知平衡流量时原有口径也须过线；过滤旧数据不能制造一个新的流量差值。旧口径命中而覆盖不足的其他实例只可阻止同批单点处置，不会获得资格。
 - 案例 `reasons[].coverage`（可缺省，尤其旧案例）含 `max_gap_seconds,max_span_seconds,first,last,samples`。`first/last` 为连续段首末样本秒；`samples` 包含正常值，和原有 `hits` 不同。`max_span_seconds` 仅适用于增量规则。安全抑制可附 `safety.coverage_potential`（只用于抑制的同批实例数）。覆盖通过不等于违规，也不等于已下发。
 - 首发时同一目标必须有本次事务确认的规则证据；旧预约的原规则没有当前覆盖时可以 `cancelled` / `observation_coverage` 结束，不发命令、不触发 AI、摘要计为未下发。若还命中更高优先级的共享异常或预算门槛，主原因为对应门槛。已标记下发的原 ID 结果通道不变，不在此要求重新积累封禁证据。
+
+### 实例连续覆盖诊断
+
+`POST /api/v1/abuse/coverage` 仅供已认证的管理员从同源实例详情按需调用（会话 Cookie、`Content-Type: application/json`、`X-Audit: 1`）。JSON 对象必须且只能含 `{id,target,uuid}`，分别为节点 ID、`项目/实例名` 和实例 UUID。服务端在同一读取快照中核对当前实例身份；身份错误、失效或不再匹配时返回 400 并提示刷新页面，不回退到同名实例或旧身份。
+
+响应形状：`{status,sampled,interval_seconds,max_gap_seconds,rules:{key:{window_minutes,required,samples,first,last,limited,interruption}}}`。`sampled` 是最近一次接受的报告的采样时间（Unix 秒，无记录时为 `null`）；诊断只以该报告为终点，不回退到较早的有效报告。`interval_seconds` 是当前采样周期，`max_gap_seconds` 是上述允许的最大间隔；周期不可用时两者为 `null`。 若节点已离线、最新采样距主控当前时间超过该间隔，或采样时间明显在将来，则诊断为已过期；这不等同于判断为网络断联。
+
+- `status` 为 `available` 时，`rules` 只列当前策略已启用的规则。其他状态为 `policy_disabled`、`maintenance`、`instance_ineligible`、`cadence_unavailable`、`no_report`、`stale_report` 或 `policy_sample_unavailable`，此时 `rules` 为 `{}`，不代表测得零样本。
+- 每条规则使用与自动覆盖门槛相同的连续后缀。`window_minutes` 是规则窗口，`required` 是该规则所需的最少样本数（`traffic` 为 2，其余为策略的 `observations + 1`），`samples` 是后缀内有效样本数；`first`、`last` 是其首末样本的 Unix 秒，无有效样本时为 `null`。真实低值与零均为有效样本；样本数达到要求不是违规证据。
+- `interruption` 可为 `no_current_observation`（最新报告没有该实例的策略观测）、`measurement_missing`（规则测量缺失）、`delta_span_unusable`（增量跨度不可用）、`prior_sample_missing`（找不到连续段所需的前一采样）、`gap_too_long`（间隔超过上限）、`cadence_mismatch`（采样周期不匹配）、`delta_discontinuous`（增量区间不连续）或 `null`（未报告中断原因）。这些仅说明采样证据为何中断，不判定网络故障或其他具体根因。
+- 查询仅在单一实例身份及相关时间范围内读取至多 `4096 + 1` 条观测（最多 4096 条用于诊断，另 1 条用于探测截断）。`limited: true` 表示实际连续样本数至少为 `samples`；即使返回计数低于 `required`，也不能据此断定样本不足。
+
+PostgreSQL 使用只读、可重复读快照；不新增存储或迁移，不写入策略、证据或任务。该接口不用于列表或批量查询，不返回原始遥测、超阈命中数、处置资格或触发预测，也不计算全窗口覆盖百分比。

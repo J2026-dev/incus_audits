@@ -11,6 +11,7 @@ from uuid import uuid4
 from . import control, inspection, maintenance, store as s
 
 MAX_WINDOW = 1440  # minutes
+DIAGNOSTICS_MAX_ROWS = 4096
 COOLDOWN = 1800  # after a decision, prevents repeated snapshots during an incident
 AUTO_TTL = 600
 # Controller-owned limits: every admission consumes budget, even if it never
@@ -219,30 +220,106 @@ def coverage_limit(interval):
     return interval + max(3, min(30, interval // 3))
 
 
-def coverage_suffix(eligible, key, cutoff, interval):
-    """Return only consecutive accepted reports with a valid rule measurement."""
+def coverage_segment(eligible, key, cutoff, interval):
+    """Consecutive measurements plus the first rejected boundary, if observed."""
     limit = coverage_limit(interval)
     column = {'new_tcp': 'new_tcp', 'tcp': 'tcp', 'src': 'src', 'dst': 'dst'}.get(key)
     suffix = []
+    interruption = None
     for row in reversed(eligible):
         if row['cadence'] != interval:  # Includes migration rows without coverage proof.
-            break
-        if column is not None and row[column] is None:
-            break
-        if key == 'traffic' and (row['rx'] is None or row['tx'] is None):
-            break
-        if key in ('traffic', 'new_tcp') and (row['span'] is None or not 1 <= row['span'] <= limit
-                                               or row['sampled'] - row['span'] < cutoff):
-            break
-        if suffix:
+            interruption = 'cadence_mismatch'
+        elif ((column is not None and row[column] is None) or
+              (key == 'traffic' and (row['rx'] is None or row['tx'] is None))):
+            interruption = 'measurement_missing'
+        elif key in ('traffic', 'new_tcp') and (row['span'] is None or not 1 <= row['span'] <= limit
+                                                or row['sampled'] - row['span'] < cutoff):
+            interruption = 'delta_span_unusable'
+        elif suffix:
             newer = suffix[-1]
-            if (newer['prior_sampled'] != row['sampled'] or
-                    not 0 < newer['sampled'] - row['sampled'] <= limit):
-                break
-            if key in ('traffic', 'new_tcp') and abs(newer['sampled'] - newer['span'] - row['sampled']) > 1:
-                break
+            if newer['prior_sampled'] != row['sampled']:
+                interruption = 'prior_sample_missing'
+            elif not 0 < newer['sampled'] - row['sampled'] <= limit:
+                interruption = 'gap_too_long'
+            elif key in ('traffic', 'new_tcp') and abs(newer['sampled'] - newer['span'] - row['sampled']) > 1:
+                interruption = 'delta_discontinuous'
+        if interruption:
+            break
         suffix.append(row)
-    return suffix[::-1]
+    return suffix[::-1], interruption
+
+
+def coverage_suffix(eligible, key, cutoff, interval):
+    """Return only consecutive accepted reports with a valid rule measurement."""
+    return coverage_segment(eligible, key, cutoff, interval)[0]
+
+
+def coverage_diagnostics(db, data):
+    """An admin-only explanation of sample counts, not a replay of a decision."""
+    s.require(isinstance(data, dict) and set(data) == {'id', 'target', 'uuid'})
+    ident = s.number(data['id'], 1)
+    target = s.text(data['target'], 257)
+    uuid = control.identity(data['uuid'])
+    s.require(uuid, '实例标识无效，请刷新页面')
+    node = db.execute('SELECT seen,sampled,interval,coverage_since,snapshot FROM nodes WHERE id=?',
+                      (ident,)).fetchone()
+    s.require(node, '节点已变更，请刷新页面')
+    rows = json.loads(node['snapshot'])
+    instance = next((row for row in rows if control.target_of(row) == target), None)
+    s.require(instance and instance.get('uuid') == uuid, '实例已变更，请刷新页面')
+    ts = s.now()
+    sampled, interval = node['sampled'], node['interval']
+    valid_interval = type(interval) is int and 5 <= interval <= 300
+    limit = coverage_limit(interval) if valid_interval else None
+    result = dict(status='available', sampled=sampled, interval_seconds=interval if valid_interval else None,
+                  max_gap_seconds=limit, rules={})
+
+    def unavailable(status):
+        return dict(result, status=status)
+
+    policy, since = get_policy(db, ident)
+    if not policy['enabled']:
+        return unavailable('policy_disabled')
+    if maintenance.is_held(maintenance.active_scopes(db, ident, ts), target, uuid):
+        return unavailable('maintenance')
+    if (instance['status'] != 'Running' or instance.get('ban') is not False or
+            instance.get('auto_ban_capable') is not True or sum(row.get('uuid') == uuid for row in rows) != 1):
+        return unavailable('instance_ineligible')
+    if limit is None:
+        return unavailable('cadence_unavailable')
+    if sampled is None or node['seen'] is None:
+        return unavailable('no_report')
+    if not s.online(node, ts) or not ts - limit <= sampled <= ts + 30:
+        return unavailable('stale_report')
+    last_policy = db.execute('SELECT last_sampled FROM abuse_policies WHERE node=?', (ident,)).fetchone()[0]
+    generation = max(since, node['coverage_since'] or since)
+    if last_policy != sampled or sampled <= generation:
+        return unavailable('policy_sample_unavailable')
+
+    rules = {key: rule for key, rule in policy['rules'].items() if rule['enabled']}
+    oldest = max(generation, sampled - max(rule['window_minutes'] for rule in rules.values()) * 60)
+    # Restrict the PK range scan to one identity. Read at most one extra row
+    # to identify a budget boundary; never scan the node or count all history.
+    history = db.execute('SELECT sampled,span,rx,tx,new_tcp,tcp,src,dst,cadence,prior_sampled FROM abuse_observations '
+                         'WHERE node=? AND uuid=? AND target=? AND sampled>? AND sampled<=? '
+                         'ORDER BY sampled DESC LIMIT ?',
+                         (ident, uuid, target, oldest, sampled, DIAGNOSTICS_MAX_ROWS + 1)).fetchall()
+    extra = history.pop()['sampled'] if len(history) > DIAGNOSTICS_MAX_ROWS else None
+    history.reverse()
+    current_observed = bool(history and history[-1]['sampled'] == sampled)
+    for key, rule in rules.items():
+        window = rule['window_minutes']
+        cutoff = max(generation, sampled - window * 60)
+        if current_observed:
+            eligible = [row for row in history if row['sampled'] > cutoff]
+            suffix, interruption = coverage_segment(eligible, key, cutoff, interval)
+        else:
+            suffix, interruption = [], 'no_current_observation'
+        limited = extra is not None and extra > cutoff and len(suffix) == DIAGNOSTICS_MAX_ROWS
+        result['rules'][key] = dict(window_minutes=window, required=2 if key == 'traffic' else rule['observations'] + 1,
+                                    samples=len(suffix), first=suffix[0]['sampled'] if suffix else None,
+                                    last=sampled if suffix else None, limited=limited, interruption=interruption)
+    return result
 
 
 def evaluate(policy, observations, sampled, *, interval, coverage_since=None):
