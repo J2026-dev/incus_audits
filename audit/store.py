@@ -1,6 +1,6 @@
 """Metric storage, enrollment, rollups and incident lifecycle."""
 from .database import connect, initialize
-from . import control, inspection, abuse, host_history, pool_history, maintenance, instance_meta, backup_projection
+from . import control, inspection, abuse, host_history, pool_history, maintenance, instance_meta, backup_projection, remote_backup
 import hashlib
 import ipaddress
 import json
@@ -88,7 +88,7 @@ def now():
 
 def init(path):
     initialize(path, SCHEMA + abuse.SCHEMA + host_history.SCHEMA + pool_history.SCHEMA
-               + maintenance.SCHEMA + instance_meta.SCHEMA + backup_projection.SCHEMA)
+               + maintenance.SCHEMA + instance_meta.SCHEMA + backup_projection.SCHEMA + remote_backup.SCHEMA)
     with connect(path, True) as db:
         # Upgrade existing installations and restored pre-policy snapshots in place.
         for table, column, dtype in [('nodes', 'host_epoch', 'TEXT'), ('nodes', 'pool_sampled', 'BIGINT'), ('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
@@ -149,6 +149,8 @@ def rebind(db, data):
     ident = number(data['id'])
     node = db.execute('SELECT name FROM nodes WHERE id=?', (ident,)).fetchone()
     require(node and node[0] == data.get('confirm'), '请输入完整节点名称确认重新绑定')
+    remote_backup.require_no_claim(db, ident)
+    remote_backup.clear_node(db, ident)
     abuse.clear_node(db, ident)
     control.clear_node(db, ident)
     inspection.clear_node(db, ident)
@@ -171,6 +173,8 @@ def enroll(db, code):
     # Only the confirmed rebind action can issue a code for an existing name.
     existing = db.execute('SELECT id FROM nodes WHERE name=?', (row[0],)).fetchone()
     if existing:
+        remote_backup.require_no_claim(db, existing[0])
+        remote_backup.clear_node(db, existing[0])
         abuse.clear_node(db, existing[0])
         control.clear_node(db, existing[0])
         inspection.clear_node(db, existing[0])
@@ -214,6 +218,8 @@ def update_node(db, data):
         log(db, f'更新周期 · {row[0]} · {interval}s')
     else:
         require(data.get('confirm') == row[0], '请输入完整节点名称确认撤销')
+        remote_backup.require_no_claim(db, ident)
+        remote_backup.clear_node(db, ident)
         db.execute('DELETE FROM host_snapshot WHERE node=?', (ident,))
         pool_history.clear_node(db, ident)
         db.execute('DELETE FROM pairing WHERE name=?', (row[0],))
@@ -583,11 +589,12 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
       peak=CASE WHEN hourly.peak > excluded.peak THEN hourly.peak ELSE coalesce(excluded.peak,hourly.peak) END,
       rx=coalesce(hourly.rx+excluded.rx,hourly.rx,excluded.rx), tx=coalesce(hourly.tx+excluded.tx,hourly.tx,excluded.tx)''',
                (hour, ident, sum(tcp) if len(tcp) == len(running) else None, rx, tx))
-    auto_fresh, auto_first = (abuse.on_report(db, node, rows, sampled, ts, deliver=response)
+    backup_busy = remote_backup.busy(db, ident, ts)
+    auto_fresh, auto_first = (abuse.on_report(db, node, rows, sampled, ts, deliver=response and not backup_busy)
                               if deliver_abuse else (False, ()))
-    command = control.dispatch(db, ident, rows, deliver=response, auto_fresh=auto_fresh,
+    command = control.dispatch(db, ident, rows, deliver=response and not backup_busy, auto_fresh=auto_fresh,
                                auto_first=auto_first, allow_auto=deliver_abuse)
-    job = inspection.dispatch(db, ident, rows, deliver=response and deliver_inspection and command is None)
+    job = inspection.dispatch(db, ident, rows, deliver=response and deliver_inspection and command is None and not backup_busy)
     if response:
         result = {'interval': node['interval']}
         if command:
@@ -620,6 +627,7 @@ def maintain(db):
     ts, cfg = now(), settings(db)
     control.maintain(db, ts)
     inspection.maintain(db, ts)
+    remote_backup.maintain(db, ts)
     abuse.maintain(db, ts, cfg['event_days'])
     for node in db.execute('SELECT id,name,created,seen,interval FROM nodes'):
         if not online(node, ts) and ts - node['created'] > 60:
@@ -656,6 +664,7 @@ def dashboard(db):
     maintenance.enrich(db, nodes, ts)
     instance_meta.enrich(db, nodes)
     backup_projection.enrich(db, nodes)
+    remote_backup.enrich(db, nodes, ts)
     counts = db.execute('SELECT count(*) AS active, count(*)-count(ack) AS unacked FROM events WHERE ended IS NULL').fetchone()
     outbox = db.execute('SELECT count(*) AS pending,min(ts) AS oldest FROM outbox').fetchone()
     return dict(nodes=nodes, ts=ts, settings=settings(db), tg_queue=dict(pending=outbox['pending'], oldest=outbox['oldest']),

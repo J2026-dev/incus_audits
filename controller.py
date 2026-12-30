@@ -14,6 +14,7 @@ import tempfile
 import threading
 from urllib.parse import urlsplit
 
+from audit import remote_backup
 from audit import store as s
 from audit.services import Services
 from audit.geoip import GeoDB
@@ -28,7 +29,8 @@ from audit import VERSION, auth, control, inspection, integrations, storage, abu
 # e.g. {"TRUSTED_PROXY_CIDRS": "172.20.0.4/32"}. Comma-separated IPs/CIDRs;
 # an empty string disables forwarding trust. Never publish API port 9786.
 DEFAULT_PROXY_CIDRS = '127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7'
-AGENT_ROUTES = frozenset(('/api/v1/enroll', '/api/v1/report', '/api/v1/control/result', '/api/v1/inspection/result'))
+AGENT_ROUTES = frozenset(('/api/v1/enroll', '/api/v1/report', '/api/v1/control/result', '/api/v1/inspection/result',
+                          '/api/v1/backup/claim', '/api/v1/backup/result'))
 
 
 def authority(value, scheme):
@@ -252,9 +254,13 @@ class Handler(BaseHTTPRequestHandler):
                     result = s.report(db, bearer[7:], data, response=True, deliver_inspection=not app.demo, deliver_abuse=not app.demo)
                 elif path == '/api/v1/control/result':
                     result = control.result(db, bearer[7:], data, allow_auto=not app.demo)
+                elif app.demo:
+                    raise s.Denied
+                elif path == '/api/v1/backup/claim':
+                    result = remote_backup.claim(db, bearer[7:], data)
+                elif path == '/api/v1/backup/result':
+                    result = remote_backup.result(db, bearer[7:], data)
                 else:
-                    if app.demo:
-                        raise s.Denied
                     result = inspection.result(db, bearer[7:], data)
             return self.send(result)
         if path == '/api/v1/login':
@@ -323,6 +329,9 @@ class Handler(BaseHTTPRequestHandler):
                     result = inspection.enqueue(db, data)
                 elif path == '/api/v1/control':
                     result = control.enqueue(db, data)
+                elif path == '/api/v1/backup/request':
+                    s.require(not app.demo, '演示模式不执行业务备份')
+                    result = remote_backup.enqueue(db, data)
                 elif path == '/api/v1/maintenance':
                     s.require(not app.demo, '演示模式不修改维护暂停')
                     result = maintenance.configure(db, data)

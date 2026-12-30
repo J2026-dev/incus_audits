@@ -22,7 +22,7 @@ trusted configuration, never supplied by a controller job. Job input is only
 project, name and expected volatile.uuid. No code here consumes agent settings.
 """
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import base64
 import hashlib
 import http.client
@@ -300,8 +300,20 @@ def _pipe(argv, env, cwd, seconds, consume):
                 proc.stdout.close()
 
 
+def _local_socket(path):
+    try:
+        if not isinstance(path, str) or not Path(path).is_absolute() or '\x00' in path:
+            raise BackupError('incus_socket_unavailable')
+        resolved = Path(path).resolve(strict=True)
+        if not resolved.is_socket():
+            raise BackupError('incus_socket_unavailable')
+        return str(resolved)
+    except (OSError, RuntimeError, ValueError):
+        raise BackupError('incus_socket_unavailable') from None
+
+
 class IncusCLI:
-    def __init__(self, config, directory):
+    def __init__(self, config, directory, *, incus_socket=None):
         self.config = config
         self.directory = directory
         # No inherited remote, aliases, proxies, credential env, or config.
@@ -309,6 +321,8 @@ class IncusCLI:
         conf.mkdir(mode=0o700)
         self.env = dict(PATH='/usr/sbin:/usr/bin:/sbin:/bin', HOME=str(directory),
                         INCUS_CONF=str(conf), LC_ALL='C')
+        if incus_socket is not None:
+            self.env['INCUS_SOCKET'] = _local_socket(incus_socket)
 
     def _command(self, args, seconds, consume=lambda _: None):
         _pipe([self.config.incus_binary, '--force-local', *args],
@@ -381,6 +395,16 @@ class IncusCLI:
 
     def start(self, target):
         self._instance(target, ['start', 'local:' + target.name], self.config.start_seconds)
+
+
+def probe_local_incus(config: BackupConfig, incus_socket: str) -> str:
+    """Check the selected daemon before volunteering to claim work. Never fall back."""
+    pinned = _local_socket(incus_socket)
+    with tempfile.TemporaryDirectory(prefix='iaudit-incus-check-') as root:
+        cli = IncusCLI(replace(config, query_seconds=min(config.query_seconds, 5)),
+                       Path(root), incus_socket=pinned)
+        cli.preflight()
+        return cli.env['INCUS_SOCKET']
 
 
 class WebDAV:
@@ -529,13 +553,15 @@ def _check(incus, target, result, status, stamp):
         raise BackupError('lifecycle_changed')
 
 
-def _work(config, target, result, directory, dav):
-    incus = IncusCLI(config, directory)
+def _work(config, target, result, directory, dav, *, allow_stop=True, incus_socket=None):
+    incus = IncusCLI(config, directory, incus_socket=incus_socket)
     incus.preflight()
     _space(directory, config.max_bytes + config.reserve_bytes)
     initial = _observe(incus, target, result)
     stamp = _eligible(initial)
     result.initial_status = initial['status']
+    if result.initial_status == 'Running' and not allow_stop:
+        raise BackupError('running_stop_not_authorized')
     if len(incus.snapshots(target)) >= config.max_snapshots:
         raise BackupError('snapshot_limit')
     # Independent unguessable identifiers; no tenant names in the DAV object.
@@ -662,7 +688,8 @@ def _work(config, target, result, directory, dav):
                  result.recovery in ('not_needed', 'confirmed') and not result.error)
 
 
-def run_backup(config: BackupConfig, target: BackupTarget) -> BackupResult:
+def run_backup(config: BackupConfig, target: BackupTarget, *, allow_stop: bool = True,
+               incus_socket: str | None = None) -> BackupResult:
     """Run exactly one explicit backup. Never raise raw operational exceptions.
 
     Caller sets the two in-memory maintenance flags only after establishing
@@ -676,11 +703,13 @@ def run_backup(config: BackupConfig, target: BackupTarget) -> BackupResult:
     try:
         _validate_config(config, execute=True)
         _validate_target(target)
+        if type(allow_stop) is not bool:
+            raise BackupError('invalid_stop_permission')
         dav = WebDAV(config.webdav)
         with _stage(config.staging_dir) as directory:
             entered = True
             try:
-                _work(config, target, result, directory, dav)
+                _work(config, target, result, directory, dav, allow_stop=allow_stop, incus_socket=incus_socket)
             except BackupError as exc:
                 result.error = result.error or str(exc)
             except (OSError, ValueError, TypeError, RuntimeError):

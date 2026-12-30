@@ -90,6 +90,33 @@ class Transport(unittest.TestCase):
         self.assertIn('Max-Age=0', cleared)
         self.request('dashboard', 401, headers=headers)
 
+    def test_remote_backup_admin_and_agent_routes_do_not_share_auth(self):
+        from uuid import uuid4
+        from audit import store as s
+        cookie = self.login()
+        admin = ADMIN | {'Cookie': cookie.split(';')[0]}
+        with s.connect(self.api.path, True) as db:
+            token = s.enroll(db, s.issue(db, 'backup-node'))
+            uuid = str(uuid4())
+            s.report(db, token, dict(sampled=s.now(), version='test', arch='test', instances=[
+                dict(project='p', name='ct', status='Stopped', uuid=uuid, ban=False)]))
+        bearer = {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token}
+        data = dict(id=1, target='p/ct', confirm='p/ct', uuid=uuid, allow_stop=False)
+        self.request('backup/request', 401, data, bearer)
+        self.request('backup/claim', 401, {'ready': True}, admin)
+        self.request('backup/claim', 200, {'ready': True}, bearer)
+        self.request('backup/request', 401, data, admin | {'Origin': 'https://example.invalid'})
+        pending, _ = self.request('backup/request', 200, data, admin)
+        response, _ = self.request('backup/claim', 200, {'ready': True}, bearer)
+        self.assertEqual(response['job']['id'], pending['id'])
+        result = dict(id=pending['id'], status='failed', error='preflight')
+        self.request('backup/result', 401, result, admin)
+        self.request('backup/result', 200, result, bearer)
+        self.api.demo = True
+        self.request('backup/request', 400, data, admin)
+        self.request('backup/claim', 401, {'ready': True}, bearer)
+        self.request('backup/result', 401, result, bearer)
+
     def test_https_proxy_session_cookie_and_matching_origin(self):
         # Simulate the private TLS-terminating proxy over local HTTP; no external
         # connection, real certificates or trust-store changes are made.

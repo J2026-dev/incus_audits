@@ -253,3 +253,15 @@ backup_acceptance docker
 - **上传确认 ≠ 恢复已验证。** 回执的 `recovery` 指备份流程中源容器运行状态的恢复，不是还原归档；大小和 SHA-256 也不证明对象仍存在、可读或业务可用。生产恢复验收须另开任务：用授权凭据取回指定对象，独立校验大小/哈希，在隔离的 Incus 环境以不同实例名导入并验证启动及业务数据，不覆盖源容器。本流程不取回、不导入，也不做数据库一致性承诺。
 - 正常结束、断言失败或 Ctrl-C 时，函数回收专用临时目录；测试容器用 `--rm`，退出钩子只清理名称和标签匹配的测试容器。不改原生服务、现有容器、镜像或部署文件。进程被强杀或 daemon 不可达时，按打印的绝对路径和容器名找残留：先用 `env -u DOCKER_HOST -u DOCKER_CONTEXT docker --host unix:///var/run/docker.sock container inspect --format '{{index .Config.Labels "ia.acceptance"}}' <测试容器名>` 核对标签等于打印的测试目录，再仅移除该容器；确认临时目录真实路径与打印值相同、非符号链接且在 `/tmp/ia-linux-acceptance.*` 下，再删该目录。不要用 `docker system prune` 或 `compose down`。完成后可退出为测试打开的 root shell。
 - 本流程只验收回执桥与主控投影测试，不验收真实 systemd 安装、完整 Compose 运行、TLS/主控联网、真实重绑注册/重启、Incus 权限与停机、真实归档/WebDAV 或恢复。记录仓库提交、原生/Docker `PASS` 或 `SKIP` 及原因即可；不要附生产配对文件或真实回执。
+
+
+## 远程容器备份端到端验收
+
+仅在授权的独立 Incus 测试主机执行。要求一个 `dir` 存储池、支持 `direct_backup` 的本地 Incus、已缓存的基础发行版容器镜像，以及充足的暂存和池空间（至少 5 GiB）。Docker 场景还需本地 Docker 和已缓存的 Linux Python 镜像，脚本不会安装软件或拉取镜像。若默认临时分区不足，可先把 `TMPDIR` 指向容量充足的受信任目录。
+
+```bash
+sudo python3 -B tools/remote_backup_e2e.py --confirm RUN-REAL-INCUS-E2E
+sudo python3 -B tools/remote_backup_docker_e2e.py --confirm RUN-REAL-INCUS-E2E
+```
+
+两项测试都使用无网卡、无额外磁盘的临时容器、回环主控（SQLite）和独立 HTTPS WebDAV PUT 测试接收端，不更改现有 Agent 的配对、授权或信任库。仅停机操作的权限测试、显式授权后的快照与重启、归档 SHA-256、以新 UUID 恢复及临时实例清理均须通过；Docker 场景由临时只读采样容器上报实际 UUID/状态，业务备份仍在宿主机执行。用 `--docker-image` 可指定一个已缓存镜像；无额外参数也不会使用已配置的正式 WebDAV。

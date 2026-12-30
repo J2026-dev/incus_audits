@@ -23,7 +23,7 @@ from agent_inspection import InspectionError, collect as collect_inspection
 from agent_storage import StorageSampler, STANDARD_SOCKETS, with_host_capacity
 from backup_status import validate_backup_status
 
-VERSION = '0.10.0'
+VERSION = '0.11.0'
 TCP_ID_LIMIT = 10000
 TCP_BASELINE_LIMIT = 100000
 SCAN_WINDOW_SECONDS = 120

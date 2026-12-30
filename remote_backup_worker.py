@@ -1,0 +1,271 @@
+"""Root-host one-shot consumer for the dedicated remote backup protocol.
+
+The timer runs this script with no flags. It is not part of the sampler or its
+Docker image. Use the same flock as iaudit for the entire claim/backup/result
+cycle, and for changes to local remote-backup consent. A wrapper that already
+holds the lock (iaudit uses fd 9) must pass --maintenance-lock-fd 9 to its
+management invocation, or let this script acquire it instead. Never use both
+independent acquisitions. External Incus writers still need coordination.
+"""
+import argparse
+from contextlib import contextmanager
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+
+import agent
+from agent_backup import BackupTarget, load_config, probe_local_incus, run_backup
+from agent_backup_cli import CONF, CONFIG, PAIR, control_disabled, private_config_slot
+
+AUTH = CONF / 'remote-backup.json'
+LOCK = CONF / 'backup-maintenance.lock'
+AUTH_LIMIT = 1024
+CLAIM = '/api/v1/backup/claim'
+RESULT = '/api/v1/backup/result'
+CONSENT = 'AUTHORIZE REMOTE BACKUP'
+JOB_FIELDS = {'id', 'target', 'uuid', 'allow_stop'}
+OBJECT_NAME = re.compile(r'ia-backup-[0-9a-f]{64}\.tar\.gz')
+SHA256 = re.compile(r'[0-9a-f]{64}')
+
+
+class LockBusy(Exception):
+    pass
+
+
+@contextmanager
+def maintenance_lock(inherited=None):
+    import fcntl  # Linux service; keep the pure protocol code importable for tests.
+
+    private_config_slot(LOCK)
+    fd = inherited if inherited is not None else os.open(
+        LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or
+                stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or
+                not os.path.samestat(info, LOCK.lstat())):
+            raise ValueError('Unsafe maintenance lock')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise LockBusy from None
+        yield
+    finally:
+        # Never explicitly unlock the inherited open file description; the
+        # wrapper may still be using it after this command returns.
+        if inherited is None:
+            os.close(fd)
+
+
+def read_pairing():
+    pair = agent.read_private_sampler_json(PAIR, agent.PAIR_CONFIG_LIMIT)
+    fingerprint = agent.pairing_fingerprint(pair)
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,512}', pair['token']):
+        raise ValueError('Invalid paired token')
+    return pair, fingerprint
+
+
+def _authorized(fingerprint):
+    # The sampler reader applies the same root/0700 directory, root/0600
+    # regular-file, no symlink or hardlink, size and strict JSON requirements.
+    consent = agent.read_private_sampler_json(AUTH, AUTH_LIMIT)
+    return type(consent) is dict and consent == {'pairing_fingerprint': fingerprint}
+
+
+def _ready_config(fingerprint):
+    if not _authorized(fingerprint) or not control_disabled(PAIR):
+        raise ValueError('Local backup not authorized')
+    config = load_config(CONFIG)  # Includes strict validation of configured WebDAV.
+    if config.enabled is not True:
+        raise ValueError('Local backup not enabled')
+    return config
+
+
+def _sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def authorize(*, installer=False):
+    private_config_slot(AUTH)
+    _, fingerprint = read_pairing()
+    if not installer:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise ValueError('Interactive authorization requires a terminal')
+        print('Authorize the paired controller to request container backups to the locally configured WebDAV.')
+        print('Requests that allow stopping may interrupt service. Pause other Incus writers and review uncertain runs locally.')
+        if input(f'Type {CONSENT} to confirm: ') != CONSENT:
+            raise ValueError('Authorization not confirmed')
+    if read_pairing()[1] != fingerprint:
+        raise ValueError('Pairing changed')
+    fd, temp = tempfile.mkstemp(prefix='.remote-backup-', dir=AUTH.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump({'pairing_fingerprint': fingerprint}, stream)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, AUTH)
+        _sync_directory(AUTH.parent)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def revoke():
+    private_config_slot(AUTH)
+    AUTH.unlink(missing_ok=True)
+    _sync_directory(AUTH.parent)
+
+
+def _parse_job(job):
+    if type(job) is not dict or job.keys() != JOB_FIELDS or not agent.valid_uuid(job['id']):
+        raise ValueError('Invalid job')
+    target, uuid, allow_stop = job['target'], job['uuid'], job['allow_stop']
+    if type(target) is not str or len(target) > 257 or type(allow_stop) is not bool:
+        raise ValueError('Invalid job selector')
+    project, separator, name = target.partition('/')
+    if (not separator or len(project) > 128 or len(name) > 128 or not agent.valid_name(project) or
+            not agent.valid_name(name) or not agent.valid_uuid(uuid)):
+        raise ValueError('Invalid job selector')
+    return BackupTarget(project, name, uuid), allow_stop
+
+
+def _needs_review(ident):
+    return dict(id=ident, status='uncertain', error='needs_review')
+
+
+def _outcome(ident, result):
+    if result.manual_reconcile is not False or result.cleanup_error or result.recovery_error:
+        return _needs_review(ident)
+    if result.ok is True:
+        if (result.error or result.snapshot != 'confirmed' or result.export != 'confirmed' or
+                result.upload != 'confirmed' or result.recovery not in ('not_needed', 'confirmed') or
+                result.stop not in ('not_attempted', 'confirmed') or
+                type(result.object_name) is not str or not OBJECT_NAME.fullmatch(result.object_name) or
+                type(result.size_bytes) is not int or not 1 <= result.size_bytes <= 2**40 or
+                type(result.sha256) is not str or not SHA256.fullmatch(result.sha256)):
+            return _needs_review(ident)
+        return dict(id=ident, status='succeeded', error=None,
+                    artifact=dict(object_name=result.object_name, size_bytes=result.size_bytes, sha256=result.sha256))
+    # Even a deterministic failure (e.g. invalid export) can leave a stop,
+    # snapshot or partial remote object. Never collapse a partial run to failed.
+    if (result.ok is False and result.recovery == 'not_needed' and
+            all(phase == 'not_attempted' for phase in (result.stop, result.snapshot, result.export, result.upload))):
+        return dict(id=ident, status='failed', error='backup_failed')
+    return _needs_review(ident)
+
+
+def _post(pair, path, data):
+    return agent.post(pair['url'], path, pair['token'], data)
+
+
+def _worker_once():
+    # Called with the maintenance lock. Do not make a network request when
+    # opted out, busy or misconfigured; stale readiness expires server-side.
+    try:
+        pair, fingerprint = read_pairing()
+        config = _ready_config(fingerprint)
+    except Exception:
+        return 0
+
+    try:
+        # Loaded by systemd from the installer's verified sampler setting.
+        socket_path = probe_local_incus(config, os.getenv('IA_INCUS_SOCKET', agent.SOCKET))
+    except Exception:
+        try:
+            _post(pair, CLAIM, {'ready': False})
+        except Exception:
+            pass  # A previous readiness report expires naturally.
+        return 0
+
+    try:
+        response = _post(pair, CLAIM, {'ready': True})
+    except Exception:
+        # A claim may have committed before its response was lost. No retry.
+        print('remote_backup_claim_unconfirmed', file=sys.stderr)
+        return 1
+    if type(response) is not dict or response.keys() != {'job'}:
+        print('remote_backup_invalid_claim', file=sys.stderr)
+        return 1
+    job = response['job']
+    if job is None:
+        return 0
+    ident = job.get('id') if type(job) is dict else None
+    if not agent.valid_uuid(ident):
+        print('remote_backup_invalid_claim', file=sys.stderr)
+        return 1
+
+    # The lock serializes supported local changes; re-read anyway and refuse
+    # to use a stale pairing, credential, authorization or backup config.
+    try:
+        if read_pairing()[1] != fingerprint:
+            raise ValueError('Pairing changed')
+    except Exception:
+        print('remote_backup_claim_pairing_changed', file=sys.stderr)
+        return 1  # Never use stale credentials to acknowledge the claim.
+    try:
+        target, allow_stop = _parse_job(job)
+        if _ready_config(fingerprint) != config:
+            raise ValueError('Backup config changed')
+        exec_config = replace(config, agent_control_disabled=True, exclusive_maintenance=True)
+    except Exception:
+        payload = dict(id=ident, status='failed', error='preflight')
+    else:
+        try:
+            payload = _outcome(ident, run_backup(exec_config, target, allow_stop=allow_stop, incus_socket=socket_path))
+        except (Exception, KeyboardInterrupt):
+            payload = _needs_review(ident)
+    try:
+        _post(pair, RESULT, payload)
+    except Exception:
+        # No re-execution or result retry. The server owns unresolved claims.
+        print('remote_backup_result_unconfirmed', file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    operations = parser.add_mutually_exclusive_group()
+    operations.add_argument('--authorize', action='store_true')
+    operations.add_argument('--authorize-install', action='store_true', help='installer only, after explicit consent')
+    operations.add_argument('--revoke', action='store_true')
+    parser.add_argument('--maintenance-lock-fd', type=int, help='already-held iaudit lock descriptor (management only)')
+    args = parser.parse_args(argv)
+    management = args.authorize or args.authorize_install or args.revoke
+    if args.maintenance_lock_fd is not None and (not management or args.maintenance_lock_fd < 3):
+        parser.error('--maintenance-lock-fd requires a management operation and a descriptor >= 3')
+    if sys.platform != 'linux' or not hasattr(os, 'geteuid') or os.geteuid() != 0:
+        print('remote_backup_requires_linux_root', file=sys.stderr)
+        return 1
+    os.umask(0o077)
+    try:
+        with maintenance_lock(args.maintenance_lock_fd):
+            if args.revoke:
+                revoke()
+            elif management:
+                authorize(installer=args.authorize_install)
+            else:
+                return _worker_once()
+    except LockBusy:
+        if not management:
+            return 0
+        print('remote_backup_maintenance_busy', file=sys.stderr)
+        return 1
+    except (Exception, KeyboardInterrupt):
+        print('remote_backup_local_operation_failed', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

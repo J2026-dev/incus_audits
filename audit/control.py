@@ -72,6 +72,7 @@ def expire(db, ts):
 
 def enqueue(db, data):
     """An explicit admin decision, never an incident/alert side effect. Return the task summary."""
+    from . import remote_backup
     s.require(set(data) == {'id', 'target', 'uuid', 'action', 'confirm'})
     node_id = s.number(data['id'], 1)
     target = s.text(data['target'], 257)
@@ -83,6 +84,7 @@ def enqueue(db, data):
     ts = s.now()
     node = db.execute('SELECT * FROM nodes WHERE id=?', (node_id,)).fetchone()
     s.require(node and s.online(node, ts), '节点不存在或已离线')
+    s.require(not remote_backup.busy(db, node_id, ts), '节点已有待处理的业务备份')
     rows = json.loads(node['snapshot'])
     instance = next((r for r in rows if target_of(r) == target), None)
     s.require(instance and instance.get('uuid') == uuid, '实例已变更，请刷新页面')

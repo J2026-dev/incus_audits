@@ -1358,3 +1358,24 @@ dialog:has(.detail-scroll) {
 .backup-receipt-body code { padding: 6px 8px; }
 .backup-receipt-commands { grid-template-columns: repeat(auto-fit,minmax(min(100%, 285px),1fr)); }
 .backup-receipt-commands .command-box { margin: 3px 0; }
+
+/* Remote backup request status and explicit stop authorization. */
+.remote-backup, .remote-backup-summary, .remote-backup-artifact {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.remote-backup { padding: 14px; border: 1px solid var(--line); border-radius: 12px; }
+.remote-backup small { margin: 0; }
+.remote-backup-summary { padding: 10px; border-radius: 9px; background: var(--bg); }
+.remote-backup-artifact { padding-top: 7px; border-top: 1px solid var(--line); }
+.remote-backup-artifact .command-box { margin: 3px 0; background: var(--surface); }
+.remote-backup-artifact code { user-select: text; }
+.remote-backup-consent {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  cursor: pointer;
+  color: var(--ink);
+}
+.remote-backup-consent input { width: 20px; height: 20px; margin: 0; padding: 0; accent-color: var(--blue); }

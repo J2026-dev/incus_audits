@@ -8,6 +8,7 @@ export IA_CONF="$conf"
 src=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$src"
 upgrade=no
+offer_remote_backup=no
 role=${1:-}
 if [[ $role == --upgrade ]]; then
     installed=$(cat "$conf/mode")
@@ -52,12 +53,29 @@ source deploy/prerequisites.sh
 [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null || {
     echo '需要运行 systemd 的 Linux 宿主机。' >&2; exit 1;
 }
+agent_locked=no
+lock_agent_install() {
+    # FD 9 stays locked through prerequisites, pairing and installer authorization.
+    local lock=$conf/backup-maintenance.lock
+    command -v flock >/dev/null || { echo '需要 util-linux 中的 flock，未修改现有安装。' >&2; exit 1; }
+    if [[ -L $conf || ! -d $conf || $(stat -c '%u:%a' -- "$conf") != 0:700 ||
+          -L $lock || ( -e $lock && ( ! -f $lock || $(stat -c '%u:%a:%h' -- "$lock") != 0:600:1 ) ) ]]; then
+        echo '维护锁路径不安全。' >&2; exit 1
+    fi
+    exec 9>>"$lock"
+    flock -n 9 || { echo '已有容器备份或授权维护任务，请等待完成后重试安装。' >&2; exit 1; }
+    agent_locked=yes
+}
 if [[ $role == agent ]]; then
+    # Existing installations must lock before APT or Docker can change the host.
+    if [[ -e $conf || -L $conf ]]; then lock_agent_install; fi
     python_ready || prepare_environment native
     detect_incus_socket "$conf"
 fi
 prepare_environment "$mode"
 install -d -m 700 "$conf"
+# Only a fresh install can bootstrap flock in prepare_environment before locking.
+if [[ $role == agent && $agent_locked == no ]]; then lock_agent_install; fi
 if [[ $mode == controller ]]; then
     if [[ ! -e $conf/mode ]]; then
         python3 - <<'PY'
@@ -91,14 +109,16 @@ if [[ $src != "$base" ]]; then
         install -m 644 frontend/{index.html,style.css,app.js,api.js} "$base/frontend/"
         install -m 644 deploy/{Caddyfile,init-db.sh} "$base/deploy/"
     else
-        install -m 644 agent.py agent_inspection.py agent_storage.py agent_storage_meta.py agent_backup.py agent_backup_cli.py "$base/"
-        install -m 644 deploy/incus-audits-agent.service deploy/incus-audits-storage-meta.{service,timer} "$base/deploy/"
+        install -m 644 agent.py agent_inspection.py agent_storage.py agent_storage_meta.py agent_backup.py agent_backup_cli.py remote_backup_worker.py "$base/"
+        install -m 644 deploy/incus-audits-agent.service deploy/incus-audits-{storage-meta,remote-backup}.{service,timer} "$base/deploy/"
     fi
 fi
 cd "$base"
 if [[ $mode != controller ]]; then
     install -d -m 700 "$conf/sampler"
     printf 'IA_INCUS_SOCKET=%s\n' "$IA_INCUS_SOCKET" > "$conf/agent-socket.env"
+    # Both sampler modes use the same host worker. Installing units does not arm it.
+    install -m 644 deploy/incus-audits-remote-backup.{service,timer} /etc/systemd/system/
     if [[ $mode == native ]]; then
         install -m 644 deploy/incus-audits-agent.service /etc/systemd/system/
         systemctl daemon-reload
@@ -119,6 +139,7 @@ if [[ $mode != controller ]]; then
     fi
     bash deploy/iaudit probe-install "$mode"
     if [[ ! -f $conf/sampler/agent.json ]]; then
+        if [[ $upgrade == no && ! -e $conf/mode ]]; then offer_remote_backup=yes; fi
         url=${2:-}
         [[ -n $url ]] || read -rp '主控地址（https://域名）: ' url
         privacy=()
@@ -154,10 +175,24 @@ install -m 755 deploy/iaudit /usr/local/bin/iaudit
 if [[ $mode == native ]]; then
     systemctl enable incus-audits-agent.service
     systemctl restart incus-audits-agent.service
+elif [[ $mode == docker ]]; then
+    # Reuse FD 9 in iaudit; a second open/flock would contend with this installer.
+    /usr/local/bin/iaudit up --maintenance-lock-fd 9
 else
     /usr/local/bin/iaudit up
 fi
 /usr/local/bin/iaudit status
+if [[ $offer_remote_backup == yes && -t 0 && -t 1 ]]; then
+    echo '远程容器备份默认关闭。授权后，当前主控可请求快照、导出及上传至本机配置的专用 WebDAV，并可能停机，无需逐次在本机确认。'
+    echo '执行备份仍需配置本机独立容器备份，并关闭 Agent 封禁控制授权。'
+    if read -rp '接受以上影响时，输入 AUTHORIZE REMOTE BACKUP 授权（回车跳过）：' confirm && [[ $confirm == 'AUTHORIZE REMOTE BACKUP' ]]; then
+        if ! python3 -B remote_backup_worker.py --authorize-install --maintenance-lock-fd 9; then
+            echo '未能保存远程容器备份授权。Agent 仍可运行；可用 sudo iaudit remote-backup-enable 重试。' >&2
+        elif ! systemctl enable --now incus-audits-remote-backup.timer; then
+            echo '已保存授权，但未能启动远程容器备份定时器。Agent 仍可运行；可用 sudo iaudit remote-backup-enable 重试。' >&2
+        fi
+    fi
+fi
 if [[ $mode == controller ]]; then
     echo "访问 https://$(sed -n 's/^AUDIT_DOMAIN=//p' "$conf/compose.env") · 首次签发需要 DNS 和公网端口正常。"
 fi

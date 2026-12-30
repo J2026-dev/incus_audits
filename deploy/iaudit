@@ -6,11 +6,19 @@ cd /opt/incus-audits
 conf=/etc/incus-audits
 export IA_CONF="$conf"
 unit=incus-audits-agent.service
+remote_backup_timer=incus-audits-remote-backup.timer
 cmd=${1:-menu}
 if [[ $cmd == probe-install ]]; then
     mode=$2; cmd=probe
 else
     mode=$(cat "$conf/mode")
+fi
+installer_up=no
+if [[ $cmd == up && ${2:-} == --maintenance-lock-fd ]]; then
+    # Internal Docker installer entry point: reuse its open lock description
+    # and start only the sampler, leaving the timer's existing state unchanged.
+    [[ $mode == docker && $# == 3 && $3 == 9 ]] || { echo '无效的安装器维护锁参数。' >&2; exit 1; }
+    installer_up=yes
 fi
 if [[ $mode != controller && -s $conf/agent-socket.env ]]; then
     IA_INCUS_SOCKET=$(sed -n 's/^IA_INCUS_SOCKET=//p' "$conf/agent-socket.env")
@@ -25,13 +33,43 @@ agent_compose() {
         dc+=(-f compose.agent.inspection.yaml)
     fi
 }
-# Serialize local permission changes with explicit container backup maintenance.
+# Serialize local permission changes with manual and remote backup maintenance.
 # This does not lock external Incus writers; the operator must pause those.
 maintenance_lock() {
-    [[ ! -L $conf/backup-maintenance.lock ]] || { echo '维护锁路径不安全。' >&2; exit 1; }
+    local lock=$conf/backup-maintenance.lock
+    if [[ -L $lock || ( -e $lock && ( ! -f $lock || $(stat -c '%u:%a:%h' -- "$lock") != 0:600:1 ) ) ]]; then
+        echo '维护锁路径不安全。' >&2; exit 1
+    fi
     command -v flock >/dev/null || { echo '维护命令需要 util-linux 中的 flock。' >&2; exit 1; }
-    exec 9>"$conf/backup-maintenance.lock"
+    if [[ ${1:-} == inherited ]]; then
+        [[ -f $lock && /proc/$$/fd/9 -ef $lock ]] || { echo '未继承有效的安装器维护锁。' >&2; exit 1; }
+    else
+        exec 9>>"$lock"
+    fi
     flock -n 9 || { echo '已有容器备份或授权维护任务，请等待完成。' >&2; exit 1; }
+}
+pause_remote_backup() {
+    # Stop only the timer, never a worker that may be recovering a guest.
+    if [[ -f /etc/systemd/system/$remote_backup_timer ]]; then
+        systemctl disable --now "$remote_backup_timer"
+    fi
+}
+resume_remote_backup() {
+    local consent=$conf/remote-backup.json
+    if [[ -f /etc/systemd/system/$remote_backup_timer && -f $consent && ! -L $consent &&
+          $(stat -c '%u:%a:%h' -- "$consent") == 0:600:1 ]]; then
+        systemctl enable --now "$remote_backup_timer"
+    fi
+}
+withdraw_remote_backup() {
+    # Caller holds FD 9. Remove consent even if stopping the timer fails.
+    # Never stop the worker service or remove the shared lock inode.
+    local result=0
+    if [[ -e $conf/remote-backup.json || -L $conf/remote-backup.json ]]; then
+        python3 -B remote_backup_worker.py --revoke --maintenance-lock-fd 9 || result=$?
+    fi
+    pause_remote_backup || result=$?
+    return "$result"
 }
 # Publication is an explicit host-only command, never a Compose/remote action.
 case $cmd in
@@ -58,6 +96,7 @@ if [[ $cmd == menu ]]; then
         echo '17 授权自动封禁   18 停止自动封禁授权'
         echo '19 容器备份配置   20 容器备份   21 容器备份状态   22 删除独立备份配置'
         if [[ $mode == docker ]]; then echo '23 启用日志容量元数据   24 停用日志容量元数据'; fi
+        echo '25 授权远程容器备份   26 撤销远程容器备份授权'
     fi
     read -rp '请选择 [1]: ' choice
     case $choice in
@@ -66,7 +105,8 @@ if [[ $cmd == menu ]]; then
         13) cmd=control-enable;; 14) cmd=control-disable;; 15) cmd=inspection-enable;; 16) cmd=inspection-disable;;
         17) cmd=auto-ban-enable;; 18) cmd=auto-ban-disable;; 19) cmd=container-backup-config;;
         20) cmd=container-backup;; 21) cmd=container-backup-status;; 22) cmd=container-backup-disable;;
-        23) cmd=storage-meta-enable;; 24) cmd=storage-meta-disable;; *) exit 1;;
+        23) cmd=storage-meta-enable;; 24) cmd=storage-meta-disable;;
+        25) cmd=remote-backup-enable;; 26) cmd=remote-backup-disable;; *) exit 1;;
     esac
 fi
 if [[ $cmd == logs && $mode != controller ]]; then
@@ -75,6 +115,21 @@ if [[ $cmd == logs && $mode != controller ]]; then
 fi
 case $cmd in
     start|up|stop|restart|status|logs)
+        if [[ $mode != controller && $cmd != status && $cmd != logs ]]; then
+            if [[ $installer_up == yes ]]; then
+                maintenance_lock inherited
+            else
+                maintenance_lock
+                if [[ $cmd == stop || $cmd == restart ]]; then
+                    pause_remote_backup
+                    # Disabling a timer does not cancel a worker it already queued.
+                    # FD 9 excludes any in-flight backup; cancel only after locking.
+                    if [[ -f /etc/systemd/system/incus-audits-remote-backup.service ]]; then
+                        systemctl stop incus-audits-remote-backup.service
+                    fi
+                fi
+            fi
+        fi
         if [[ $mode == native ]]; then
             case $cmd in
                 logs) journalctl -u "$unit" --no-pager -n 100;;
@@ -95,6 +150,9 @@ case $cmd in
                 logs) "${dc[@]}" logs --tail 100;;
                 *) "${dc[@]}" "$cmd";;
             esac
+        fi
+        if [[ $mode != controller && $installer_up == no && ( $cmd == start || $cmd == up || $cmd == restart ) ]]; then
+            resume_remote_backup
         fi;;
     control-enable|control-disable|auto-ban-enable|auto-ban-disable|inspection-enable|inspection-disable)
         [[ $mode == docker || $mode == native ]] || { echo '该命令仅限被控'; exit 1; }
@@ -169,35 +227,55 @@ case $cmd in
             container-backup-status) python3 -B agent_backup_cli.py status;;
             container-backup-disable) python3 -B agent_backup_cli.py disable;;
         esac;;
+    remote-backup-enable|remote-backup-disable)
+        [[ $mode == docker || $mode == native ]] || { echo '该命令仅限被控宿主机'; exit 1; }
+        [[ $# -le 1 ]] || { echo "用法：sudo iaudit $cmd" >&2; exit 1; }
+        maintenance_lock
+        if [[ $cmd == remote-backup-enable ]]; then
+            python3 -B remote_backup_worker.py --authorize --maintenance-lock-fd 9
+            systemctl enable --now "$remote_backup_timer"
+            echo '已启动宿主机远程容器备份定时器。'
+        else
+            withdraw_remote_backup
+            echo '已撤销远程容器备份授权并停用定时器。'
+        fi;;
     rebind|uninstall-agent)
         [[ $mode == docker || $mode == native ]] || { echo '该命令仅限被控'; exit 1; }
         maintenance_lock
         if [[ $cmd == rebind ]]; then
             if [[ $mode == docker ]]; then
                 "${dc[@]}" run --rm --no-deps -v "$conf/sampler:/pair:rw" agent --config /pair/agent.json --rebind
-                "${dc[@]}" up -d --force-recreate --wait
             else
                 python3 -B agent.py --config "$conf/sampler/agent.json" --rebind
+            fi
+            # The pairing fingerprint already invalidates any previous grant.
+            if ! withdraw_remote_backup; then
+                echo '新配对不会继承旧授权，但未能清理远程容器备份设置，请执行 sudo iaudit remote-backup-disable。' >&2
+            fi
+            if [[ $mode == docker ]]; then
+                "${dc[@]}" up -d --force-recreate --wait
+            else
                 systemctl restart "$unit"
             fi
-            echo '已替换本机配对凭据，请在主控验证连接。'
+            echo '已替换本机配对凭据，请在主控验证连接。如需远程容器备份，请重新在本机授权。'
         else
-            read -rp '仅移除本机 Agent 服务、配对令牌和快捷命令，保留源码、Docker 与 Incus。输入 REMOVE 确认：' confirm
+            read -rp '移除本机 Agent 服务、远程备份授权、配对令牌和快捷命令，保留源码、Docker 与 Incus。输入 REMOVE 确认：' confirm
             [[ $confirm == REMOVE ]] || exit 1
+            withdraw_remote_backup
+            rm -f -- /etc/systemd/system/incus-audits-remote-backup.{service,timer}
             if [[ $mode == docker ]]; then
                 "${dc[@]}" down
                 if [[ -f /etc/systemd/system/incus-audits-storage-meta.timer ]]; then
                     systemctl disable --now incus-audits-storage-meta.timer
                     systemctl stop incus-audits-storage-meta.service
                     rm -f -- /etc/systemd/system/incus-audits-storage-meta.{service,timer}
-                    systemctl daemon-reload
                     rm -f -- "$conf/sampler/storage-meta/logs.json" "$conf/storage-meta-disabled"
                 fi
             else
                 systemctl disable --now "$unit"
                 rm -f -- "/etc/systemd/system/$unit"
-                systemctl daemon-reload
             fi
+            systemctl daemon-reload
             rm -f -- "$conf/sampler/agent.json" "$conf/agent-socket.env" "$conf/mode" /usr/local/bin/iaudit
             echo '本机 Agent 已移除。请回主控解绑节点，吊销旧令牌。'
         fi;;
@@ -256,7 +334,8 @@ PY
                 dest=/var/backups/incus-audits
                 install -m 700 -d "$dest"
                 path=$(mktemp "$dest/ia-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX.dump")
-                "${dc[@]}" exec -T postgres pg_dump -U postgres -d incusaudits -Fc --no-owner --no-acl --exclude-table-data=public.pairing --exclude-table-data=public.outbox --exclude-table-data=public.commands --exclude-table-data=public.inspection_jobs --exclude-table-data=public.abuse_observations --exclude-table-data=public.backup_latest --exclude-table-data=public.maintenance_holds > "$path"
+                "${dc[@]}" exec -T postgres pg_dump -U postgres -d incusaudits -Fc --no-owner --no-acl --exclude-table-data=public.pairing --exclude-table-data=public.outbox --exclude-table-data=public.commands --exclude-table-data=public.inspection_jobs --exclude-table-data=public.abuse_observations --exclude-table-data=public.backup_latest --exclude-table-data=public.maintenance_holds \
+                    --exclude-table-data=public.remote_backup_workers --exclude-table-data=public.remote_backup_jobs > "$path"
                 "${dc[@]}" exec -T postgres pg_restore --list < "$path" >/dev/null
                 echo "备份已验证：$path";;
             dav)
@@ -279,7 +358,7 @@ PY
                 "${dc[@]}" exec -T postgres pg_restore -U postgres --role=auditor --no-owner --no-acl --clean --if-exists --single-transaction --exit-on-error -d incusaudits < "$file"
                 # Reset live state and disarm policies in one statement, even if the dump predates them.
                 # Keep case history; the API recreates the dropped tables on startup.
-                "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d incusaudits -c 'DO $$ BEGIN DROP TABLE IF EXISTS public.commands, public.inspection_jobs, public.abuse_observations, public.backup_latest, public.maintenance_holds; IF to_regclass($rel$public.abuse_policies$rel$) IS NOT NULL THEN UPDATE public.abuse_policies SET enabled=0; END IF; END; $$;' >/dev/null
+                "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d incusaudits -c 'DO $$ BEGIN DROP TABLE IF EXISTS public.commands, public.inspection_jobs, public.abuse_observations, public.backup_latest, public.maintenance_holds, public.remote_backup_jobs, public.remote_backup_workers; IF to_regclass($rel$public.abuse_policies$rel$) IS NOT NULL THEN UPDATE public.abuse_policies SET enabled=0; END IF; END; $$;' >/dev/null
                 "${dc[@]}" start api
                 trap - EXIT
                 echo '恢复完成。自动封禁策略已停用，请核对后按需重新启用。';;
@@ -290,6 +369,7 @@ PY
         echo '启用授权需本机输入 ENABLE 确认；自动封禁需先授权手动封禁。撤销授权不会自动解封。'
         echo '仅被控: iaudit container-backup-config | container-backup-status | container-backup [项目 容器 UUID] | container-backup-disable'
         echo '仅被控手动发布: sudo iaudit container-backup-publish-status | container-backup-unpublish-status'
+        echo '仅被控: sudo iaudit remote-backup-enable | remote-backup-disable（默认关闭，启用需本机确认）'
         echo 'Docker 被控: iaudit storage-meta-enable | storage-meta-disable'
         echo '仅主控: iaudit config | passwd | backup | dav | restore [/绝对路径.dump]'
         exit 1;;

@@ -1,0 +1,203 @@
+"""One-shot, identity-bound business backups for a locally authorized host worker."""
+import json
+import re
+from uuid import uuid4
+
+from . import control, store as s
+
+READY_SECONDS = 100
+START_SECONDS = 300
+RESULT_SECONDS = 52 * 3600  # Covers configured export, upload and lifecycle deadlines.
+HISTORY_SECONDS = 30 * 86400
+NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
+ERRORS = {'failed': {'preflight', 'backup_failed'}, 'uncertain': {'needs_review'}, 'succeeded': {None}}
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS remote_backup_workers(node INTEGER PRIMARY KEY, seen INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS remote_backup_jobs(seq INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE,node INTEGER NOT NULL,target TEXT NOT NULL,
+ uuid TEXT NOT NULL,allow_stop INTEGER NOT NULL,status TEXT NOT NULL,created INTEGER NOT NULL,
+ expires INTEGER NOT NULL,claimed INTEGER,finished INTEGER,error TEXT,artifact TEXT);
+CREATE INDEX IF NOT EXISTS remote_backup_jobs_node ON remote_backup_jobs(node,status);
+CREATE INDEX IF NOT EXISTS remote_backup_jobs_target ON remote_backup_jobs(node,target,uuid,seq);
+CREATE INDEX IF NOT EXISTS remote_backup_jobs_finished ON remote_backup_jobs(finished);
+'''
+
+
+def _snapshot(node, target, uuid):
+    rows = json.loads(node['snapshot'])
+    if sum(row.get('uuid') == uuid for row in rows) != 1:
+        return None
+    return next((r for r in rows if control.target_of(r) == target and r.get('uuid') == uuid), None)
+
+
+def _eligible(instance, allow_stop):
+    return (instance and instance.get('ban') is False and instance.get('ban_capable') is not True and
+            (instance['status'] == 'Stopped' or (allow_stop and instance['status'] == 'Running')))
+
+
+def _current(node, ts):
+    return s.online(node, ts) and abs(ts - (node['sampled'] or 0)) <= max(60, 2 * node['interval'] + 15)
+
+
+def _rebind_pending(db, node, ts):
+    return bool(db.execute('SELECT 1 FROM pairing WHERE name=? AND expires>?', (node['name'], ts)).fetchone())
+
+
+def _control_busy(db, ident, ts):
+    # Cancellation/expiry cannot recall a command already delivered. Keep the
+    # same grace period used to accept late acknowledgements.
+    return bool(db.execute("SELECT 1 FROM commands WHERE node=? AND "
+                           "((status='pending' AND expires>?) OR (delivered IS NOT NULL AND "
+                           "status IN ('pending','expired','cancelled') AND expires>?)) LIMIT 1",
+                           (ident, ts, ts - control.ACK_GRACE)).fetchone())
+
+
+def busy(db, ident, ts):
+    return bool(db.execute("SELECT 1 FROM remote_backup_jobs WHERE node=? AND "
+                           "((status='pending' AND expires>?) OR (status='claimed' AND claimed>?)) LIMIT 1",
+                           (ident, ts, ts - RESULT_SECONDS)).fetchone())
+
+
+def _expire(db, ts, ident=None):
+    scope = '' if ident is None else ' AND node=?'
+    node_arg = () if ident is None else (ident,)
+    db.execute("UPDATE remote_backup_jobs SET status='expired',finished=expires,error='not_claimed' "
+               "WHERE status='pending' AND expires<=?" + scope, (ts, *node_arg))
+    db.execute("UPDATE remote_backup_jobs SET status='uncertain',finished=?,error='needs_review' "
+               "WHERE status='claimed' AND claimed<=?" + scope, (ts, ts - RESULT_SECONDS, *node_arg))
+
+
+def _summary(row, ts):
+    status, finished, error = row['status'], row['finished'], row['error']
+    if status == 'pending' and row['expires'] <= ts:
+        status, finished, error = 'expired', row['expires'], 'not_claimed'
+    elif status == 'claimed' and row['claimed'] + RESULT_SECONDS <= ts:
+        status, finished, error = 'uncertain', row['claimed'] + RESULT_SECONDS, 'needs_review'
+    return dict(id=row['id'], status=status, created=row['created'], finished=finished, error=error,
+                artifact=json.loads(row['artifact']) if row['artifact'] else None)
+
+
+def enqueue(db, data):
+    s.require(set(data) == {'id', 'target', 'uuid', 'confirm', 'allow_stop'})
+    ident = s.number(data['id'], 1)
+    target = s.text(data['target'], 257)
+    parts = target.split('/')
+    s.require(len(parts) == 2 and all(NAME.fullmatch(part) and '..' not in part for part in parts))
+    uuid = control.identity(data['uuid'])
+    allow_stop = data['allow_stop']
+    s.require(uuid and type(allow_stop) is bool)
+    s.require(data['confirm'] == target, '请输入完整实例名称确认备份')
+    node = db.execute('SELECT id,name,seen,sampled,interval,snapshot FROM nodes WHERE id=?', (ident,)).fetchone()
+    ts = s.now()
+    s.require(node and _current(node, ts) and not _rebind_pending(db, node, ts), '节点无近期上报或正在重新绑定')
+    instance = _snapshot(node, target, uuid)
+    s.require(instance, '实例已变更，请刷新页面')
+    s.require(_eligible(instance, allow_stop), '实例不可备份；若正在运行，必须明确同意暂时停机')
+    worker = db.execute('SELECT seen FROM remote_backup_workers WHERE node=?', (ident,)).fetchone()
+    s.require(worker and worker['seen'] > ts - READY_SECONDS, '被控未报告远程备份可用，请检查本机授权及业务 WebDAV 配置')
+    _expire(db, ts, ident)
+    s.require(not busy(db, ident, ts) and not _control_busy(db, ident, ts), '节点已有备份或容器控制任务')
+    job = str(uuid4())
+    db.execute('INSERT INTO remote_backup_jobs(id,node,target,uuid,allow_stop,status,created,expires) VALUES(?,?,?,?,?,?,?,?)',
+               (job, ident, target, uuid, int(allow_stop), 'pending', ts, ts + START_SECONDS))
+    s.log(db, f'请求业务备份 · {node["name"]} · {target}')
+    return _summary(db.execute('SELECT * FROM remote_backup_jobs WHERE id=?', (job,)).fetchone(), ts)
+
+
+def _authenticated_node(db, token):
+    node = db.execute('SELECT id,name,seen,sampled,interval,snapshot FROM nodes WHERE hash=?', (s.digest(token),)).fetchone()
+    if not node:
+        raise s.Denied
+    return node
+
+
+def claim(db, token, data):
+    s.require(set(data) == {'ready'} and type(data['ready']) is bool)
+    node = _authenticated_node(db, token)
+    ident, ts = node['id'], s.now()
+    _expire(db, ts, ident)
+    if not data['ready'] or _rebind_pending(db, node, ts):
+        db.execute('DELETE FROM remote_backup_workers WHERE node=?', (ident,))
+        return {'job': None}
+    db.execute('INSERT INTO remote_backup_workers(node,seen) VALUES(?,?) '
+               'ON CONFLICT(node) DO UPDATE SET seen=excluded.seen', (ident, ts))
+    if not _current(node, ts) or _control_busy(db, ident, ts):
+        return {'job': None}
+    if db.execute("SELECT 1 FROM remote_backup_jobs WHERE node=? AND status='claimed' LIMIT 1", (ident,)).fetchone():
+        return {'job': None}
+    row = db.execute("SELECT * FROM remote_backup_jobs WHERE node=? AND status='pending' ORDER BY seq LIMIT 1",
+                     (ident,)).fetchone()
+    if not row:
+        return {'job': None}
+    if not _eligible(_snapshot(node, row['target'], row['uuid']), bool(row['allow_stop'])):
+        db.execute("UPDATE remote_backup_jobs SET status='failed',finished=?,error='preflight' WHERE id=?", (ts, row['id']))
+        return {'job': None}
+    # A claim is never served a second time, even when its HTTP response is lost.
+    db.execute("UPDATE remote_backup_jobs SET status='claimed',claimed=? WHERE id=?", (ts, row['id']))
+    return {'job': dict(id=row['id'], target=row['target'], uuid=row['uuid'], allow_stop=bool(row['allow_stop']))}
+
+
+def _artifact(value):
+    s.require(isinstance(value, dict) and set(value) == {'object_name', 'size_bytes', 'sha256'})
+    for key, pattern in (('object_name', r'ia-backup-[0-9a-f]{64}\.tar\.gz'), ('sha256', r'[0-9a-f]{64}')):
+        s.require(isinstance(value[key], str) and re.fullmatch(pattern, value[key]))
+    s.number(value['size_bytes'], 1, 2**40)
+    return json.dumps(value, sort_keys=True, separators=(',', ':'))
+
+
+def result(db, token, data):
+    s.require(set(data) in ({'id', 'status', 'error'}, {'id', 'status', 'error', 'artifact'}))
+    job = control.identity(data['id'])
+    status, error = data['status'], data['error']
+    s.require(job and isinstance(status, str) and status in ERRORS and
+              (error is None or isinstance(error, str)) and error in ERRORS[status])
+    s.require(('artifact' in data) == (status == 'succeeded'))
+    artifact = _artifact(data['artifact']) if 'artifact' in data else None
+    node = _authenticated_node(db, token)
+    row = db.execute('SELECT * FROM remote_backup_jobs WHERE node=? AND id=?', (node['id'], job)).fetchone()
+    if not row:
+        raise s.Denied
+    s.require(row['claimed'] is not None)
+    ts = s.now()
+    if row['status'] == 'claimed' and row['claimed'] + RESULT_SECONDS > ts:
+        db.execute('UPDATE remote_backup_jobs SET status=?,finished=?,error=?,artifact=? WHERE id=?',
+                   (status, ts, error, artifact, job))
+    else:
+        s.require((row['status'], row['error'], row['artifact']) == (status, error, artifact))
+    return {'ok': True}
+
+
+def require_no_claim(db, ident):
+    ts = s.now()
+    _expire(db, ts, ident)
+    s.require(not db.execute("SELECT 1 FROM remote_backup_jobs WHERE node=? AND status='claimed'", (ident,)).fetchone(),
+              '被控已领取业务备份，请等待结果后再撤销或重新绑定节点')
+
+
+def clear_node(db, ident):
+    db.execute('DELETE FROM remote_backup_workers WHERE node=?', (ident,))
+    db.execute('DELETE FROM remote_backup_jobs WHERE node=?', (ident,))
+
+
+def maintain(db, ts):
+    _expire(db, ts)
+    db.execute('DELETE FROM remote_backup_workers WHERE seen<=?', (ts - READY_SECONDS,))
+    db.execute('DELETE FROM remote_backup_jobs WHERE finished<?', (ts - HISTORY_SECONDS,))
+
+
+def enrich(db, nodes, ts):
+    occupied = {r['node'] for r in db.execute("SELECT DISTINCT node FROM remote_backup_jobs WHERE "
+                                              "(status='pending' AND expires>?) OR (status='claimed' AND claimed>?)",
+                                              (ts, ts - RESULT_SECONDS))}
+    ready = {r['node'] for r in db.execute('SELECT node FROM remote_backup_workers WHERE seen>?', (ts - READY_SECONDS,))}
+    latest = {}
+    for row in db.execute('SELECT * FROM (SELECT j.*,row_number() OVER ('
+                          'PARTITION BY node,target,uuid ORDER BY seq DESC) AS rank '
+                          'FROM remote_backup_jobs j) ranked WHERE rank=1'):
+        latest[(row['node'], row['target'], row['uuid'])] = _summary(row, ts)
+    for node in nodes:
+        node['remote_backup_ready'] = node['id'] in ready and _current(node, ts)
+        node['remote_backup_busy'] = node['id'] in occupied
+        for instance in node['instances']:
+            job = latest.get((node['id'], control.target_of(instance), instance.get('uuid')))
+            if job:
+                instance['remote_backup'] = job

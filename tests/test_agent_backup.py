@@ -123,8 +123,8 @@ class Fixture:
         self.owner.assertLessEqual(len(chunk), backup.CHUNK)
         self.sent.extend(chunk)
 
-    def go(self, target=TARGET):
-        result = backup.run_backup(self.config, target)
+    def go(self, target=TARGET, **kwargs):
+        result = backup.run_backup(self.config, target, **kwargs)
         self.owner.assertEqual(list(self.root.iterdir()), [])
         text = repr(asdict(result)) + repr(self.config)
         for secret in ('DAV_SECRET', 'backup-user', 'backup.example', 'private/archive'):
@@ -162,9 +162,18 @@ class LifecycleTests(unittest.TestCase):
         self.assertGreaterEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
         f.http.getresponse.return_value.read.assert_not_called()
 
+    def test_stopped_only_permission_rechecks_live_status_before_mutation(self):
+        f = Fixture(self)
+        result = f.go(allow_stop=False)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error, 'running_stop_not_authorized')
+        self.assertEqual(result.observed_status, 'Running')
+        self.assertEqual(f.actions(), [])
+        f.connection.assert_not_called()
+
     def test_already_stopped_never_starts(self):
         f = Fixture(self, 'Stopped')
-        result = f.go()
+        result = f.go(allow_stop=False)
         self.assertTrue(result.ok, result)
         self.assertEqual(f.actions(), ['snapshot', 'export', 'connect'])
         self.assertEqual(result.recovery, 'not_needed')

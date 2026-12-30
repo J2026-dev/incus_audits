@@ -1,0 +1,15 @@
+[Unit]
+Description=Incus Audits host remote container backup worker
+After=network-online.target incus.service
+ConditionPathExists=/etc/incus-audits/remote-backup.json
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/incus-audits
+EnvironmentFile=/etc/incus-audits/agent-socket.env
+ExecStart=/usr/bin/python3 -B /opt/incus-audits/remote_backup_worker.py
+# Export, upload and recovery may take much longer than a polling interval.
+TimeoutStartSec=infinity
+UMask=0077

@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from audit import abuse, control, inspection, storage, host_history, pool_history, maintenance, instance_meta, store as s
+from audit import abuse, control, inspection, storage, host_history, pool_history, maintenance, instance_meta, remote_backup, store as s
 from audit.database import dump_postgres
 from audit.services import evidence, telegram_command
 from test_pool_history import pool, storage as pool_storage
@@ -26,15 +26,16 @@ from test_backup_projection import public_receipt
 
 
 EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations',
-             'backup_latest', 'maintenance_holds')
+             'backup_latest', 'maintenance_holds', 'remote_backup_workers', 'remote_backup_jobs')
 TABLES = ('pairing', 'nodes', 'host_snapshot', 'host_samples', 'pool_samples', 'pool_series', 'samples', 'hourly', 'events',
-          'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases')
+          'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases', 'remote_backup_workers', 'remote_backup_jobs')
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy' / 'iaudit'
 
 
 def deploy_args(tool, flag):
     """Read only the relevant command arguments, never execute the installer."""
-    lines = [shlex.split(line) for line in DEPLOY.read_text(encoding='utf-8').splitlines()
+    script = DEPLOY.read_text(encoding='utf-8').replace('\\' + '\n', '')
+    lines = [shlex.split(line) for line in script.splitlines()
              if f' postgres {tool} ' in line and flag in line]
     if len(lines) != 1:
         raise AssertionError(f'Expected one deployment {tool} command with {flag}')
@@ -87,7 +88,7 @@ class PostgreSQLBackupUnit(unittest.TestCase):
             self.assertIn(flag, args)
         cleanup = deploy_args('psql', 'public.commands')
         self.assertIn('ON_ERROR_STOP=1', cleanup)
-        for table in ('abuse_observations', 'backup_latest', 'maintenance_holds'):
+        for table in ('abuse_observations', 'backup_latest', 'maintenance_holds', 'remote_backup_workers', 'remote_backup_jobs'):
             self.assertIn(f'public.{table}', cleanup[cleanup.index('-c') + 1])
         self.assertIn('UPDATE public.abuse_policies SET enabled=0', cleanup[cleanup.index('-c') + 1])
 
@@ -492,6 +493,28 @@ class PostgreSQL(unittest.TestCase):
         with self.assertRaises(s.Denied):
             self.ack(task['id'])
 
+    def test_remote_backup_claim_is_atomic(self):
+        self.seed_control()
+        instance = self.instance | {'ban_capable': False, 'status': 'Stopped'}
+        self.report(instance)
+        with s.connect(None, True) as db:
+            self.assertIsNone(remote_backup.claim(db,self.token,{'ready':True})['job'])
+            queued = remote_backup.enqueue(db,dict(id=1,target='p/ct',uuid=instance['uuid'],confirm='p/ct',allow_stop=False))
+        threads = Barrier(2)
+
+        def claim(_):
+            threads.wait(timeout=5)
+            with s.connect(None, True) as db:
+                return remote_backup.claim(db,self.token,{'ready':True})['job']
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            job, = filter(None, pool.map(claim, range(2)))
+        self.assertEqual(job['id'],queued['id'])
+        with s.connect(None, True) as db:
+            remote_backup.result(db,self.token,dict(id=job['id'],status='failed',error='preflight'))
+        with s.connect(None) as db:
+            self.assertEqual(db.execute('SELECT status FROM remote_backup_jobs WHERE id=?',(job['id'],)).fetchone()[0], 'failed')
+
     def test_backup_and_restore_never_replay_commands(self):
         self.seed_control()
         self.instance['inspect_capable'] = True
@@ -527,6 +550,13 @@ class PostgreSQL(unittest.TestCase):
             db.execute('INSERT INTO abuse_observations(node,uuid,target,sampled,tcp) VALUES(?,?,?,?,?)',
                        (1,self.instance['uuid'],'p/ct',self.ts,900))
             db.execute('INSERT INTO backup_latest VALUES(?,?,?)', (1,self.ts,json.dumps(public_receipt(self.ts))))
+            # A live claim must neither reappear from an old dump nor survive
+            # restore as a destination-only table. Use the second enrolled node.
+            backup_id = str(uuid4())
+            db.execute('INSERT INTO remote_backup_workers VALUES(?,?)', (2,self.ts))
+            db.execute('INSERT INTO remote_backup_jobs(id,node,target,uuid,allow_stop,status,created,expires,claimed) '
+                       'VALUES(?,?,?,?,?,?,?,?,?)',
+                       (backup_id,2,'p/ct',self.instance['uuid'],0,'claimed',self.ts,self.ts+300,self.ts))
             for table in EPHEMERAL:
                 self.assertGreater(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 0)
         source = self.tasks()
@@ -558,6 +588,7 @@ class PostgreSQL(unittest.TestCase):
                 db.execute('DROP TABLE abuse_cases')
                 db.execute('DROP TABLE maintenance_holds')
                 db.execute('DROP TABLE backup_latest')
+                db.execute('DROP TABLE remote_backup_jobs,remote_backup_workers')
             subprocess.run([*raw_dump, '-f', str(archives['legacy'])], check=True, timeout=60)
 
             restore_args = disposable_db_args(deploy_args('pg_restore', '--clean'), 'ia_restore')
@@ -583,6 +614,7 @@ class PostgreSQL(unittest.TestCase):
                             elif kind == 'full':
                                 self.assertEqual(restored_ids, old_ids)
                                 self.assertEqual(restored_inspections,old_inspections)
+                                self.assertEqual(db.execute('SELECT id FROM remote_backup_jobs').fetchone()[0], backup_id)
                             else:
                                 # --clean only drops objects in the dump; a pre-control
                                 # archive leaves destination-only commands intact.
@@ -593,7 +625,8 @@ class PostgreSQL(unittest.TestCase):
                         s.init(None)  # exactly what a restarted controller does
                         self.assertEqual(self.tasks(), [])
                         with s.connect(None) as db:
-                            for table in ('inspection_jobs', 'abuse_observations', 'backup_latest', 'maintenance_holds'):
+                            for table in ('inspection_jobs', 'abuse_observations', 'backup_latest', 'maintenance_holds',
+                                          'remote_backup_workers', 'remote_backup_jobs'):
                                 self.assertEqual(db.execute('SELECT count(*) FROM ' + table).fetchone()[0],0)
                             self.assertFalse(abuse.get_policy(db,1)[0]['enabled'])
                             for job in old_inspections | ({previous_inspection} if previous_inspection else set()):
@@ -611,6 +644,10 @@ class PostgreSQL(unittest.TestCase):
                         self.assertEqual(self.report(self.instance, other)['command']['id'], previous)
                         with s.connect(None, True) as db:
                             previous_inspection=inspection.enqueue(db,inspection_request)['id']
+                            db.execute('INSERT INTO remote_backup_workers VALUES(?,?)', (2,self.ts))
+                            db.execute('INSERT INTO remote_backup_jobs(id,node,target,uuid,allow_stop,status,created,expires) '
+                                       'VALUES(?,?,?,?,?,?,?,?)',
+                                       (str(uuid4()),2,'p/ct',self.instance['uuid'],0,'pending',self.ts,self.ts+300))
 
 
 if __name__ == '__main__':

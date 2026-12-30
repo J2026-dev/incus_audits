@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll for Incus Audits remote container backup jobs
+
+[Timer]
+OnActiveSec=30s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+Unit=incus-audits-remote-backup.service
+
+[Install]
+WantedBy=timers.target

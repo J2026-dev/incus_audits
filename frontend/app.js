@@ -126,6 +126,7 @@ let selected,
   seq = 0;
 const node = () => state.nodes.find((n) => n.id === selected) || state.nodes[0];
 const modal = $("dialog");
+let detailBackdropDown = false;
 const hostHistoryWindows = {1:"1 小时", 6:"6 小时", 24:"24 小时", 72:"3 天", 168:"7 天", 336:"14 天"};
 let hostHistoryOpen = false, hostHistoryHours = 24, hostHistoryRequest = null;
 let poolHistorySelection = null, poolHistoryHours = 24, poolHistoryRequest = null;
@@ -145,8 +146,9 @@ function toast(msg) {
   $("#toast").hidden = false;
   timer = setTimeout(() => ($("#toast").hidden = true), 3800);
 }
-function show(content) {
-  delete modal.dataset.instanceDetail;
+function show(content, {readOnly = false} = {}) {
+  detailBackdropDown = false;
+  modal.toggleAttribute("data-backdrop-dismiss", readOnly);
   $("#modal").innerHTML = content + '<p class="error" role="alert" hidden></p>';
   if ($(".detail-scroll")) {
     $(".detail-scroll").append($("#modal > .error"));
@@ -985,13 +987,13 @@ function eventHistory(id) {
   const n = state.nodes.find((item) => item.id === event.node);
   if (!n) return toast("节点已撤销");
   const [project, name] = event.target.split("/");
-  showDetail(event.target, `事件 #${id} · ${date(event.first)} · ${event.detail}`, historySection());
+  showDetail(event.target, `事件 #${id} · ${date(event.first)} · ${event.detail}`, historySection(), {readOnly: true});
   $("#history-range").value = "24";
   profile(n, {project, name}, true);
 }
-function showDetail(title, subtitle, body) {
+function showDetail(title, subtitle, body, options) {
   show(`<div class="detail-heading"><h2>${esc(title)}</h2><small>${esc(subtitle)}</small></div>
-    <div class="detail-scroll" tabindex="0">${body}</div>`);
+    <div class="detail-scroll" tabindex="0">${body}</div>`, options);
 }
 const cdnNames = {cloudflare:"Cloudflare", fastly:"Fastly", cloudfront:"Amazon CloudFront", akamai:"Akamai"};
 const cdnLabel = loc => cdnNames[loc.cdn] || loc.cdn;
@@ -1144,9 +1146,157 @@ function agentCommand() {
   return esc(`setup=$(curl -fsSL https://raw.githubusercontent.com/J2026-dev/incus_audits/main/install.sh) && bash -c "$setup" -- agent ${url}`);
 }
 
+const remoteBackupErrors = {
+  not_claimed: "被控未在有效期内领取请求。",
+  preflight: "实例状态、身份或被控配置已变化，未开始备份。",
+  backup_failed: "被控未能开始备份，请检查实例与本机备份配置。",
+  needs_review: "备份可能已部分执行，请在被控核对原实例状态、快照及 WebDAV 文件。",
+};
+const remoteBackupStatuses = {
+  pending: ["等待领取", "gray"], claimed: ["Agent 已领取 · 结果待确认", "gray"],
+  succeeded: ["报告成功", ""], failed: ["报告失败", "warn"],
+  uncertain: ["结果不确定", "warn"], expired: ["请求已过期", "warn"],
+};
+function remoteBackupIdentity(n, r) {
+  const identity = instanceAnnotationIdentity(n, r);
+  if (!identity || ![r.project, r.name].every(value => /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value) && !value.includes(".."))) return null;
+  return {id: n.id, target: identity.target, uuid: identity.uuid};
+}
+const remoteBackupActive = r => ["pending", "claimed"].includes(r.remote_backup?.status);
+function remoteBackupReason(dashboard, n, r, identity) {
+  if (dashboard.demo) return "演示模式不可提交备份。";
+  if (!n.online) return "节点离线或尚未上报。";
+  if (n.remote_backup_ready !== true) return "节点尚未报告远程备份就绪。";
+  if (!identity) return "容器身份缺失、无效或不唯一；项目名和实例名各不得超过 128 个字符。";
+  if (r.ban !== false) return "仅可备份明确报告为未受管封禁的容器。";
+  if (r.ban_capable === true) return "容器仍报告控制能力；请在被控端关闭本机控制授权并等待新上报。";
+  if (!["Running", "Stopped"].includes(r.status)) return "仅可为运行中或已停止的容器请求备份。";
+  // Use the controller clock and the same freshness window as backup enqueue.
+  if (!Number.isFinite(dashboard.ts) || !Number.isFinite(n.sampled) || n.sampled <= 0 ||
+      !Number.isFinite(n.interval) || n.interval <= 0 || Math.abs(dashboard.ts - n.sampled) > Math.max(60, 2 * n.interval + 15))
+    return "节点的实例采样缺失或不在有效时间窗口内，请等待新上报后刷新。";
+  if (remoteBackupActive(r)) return "此容器已有备份请求未结束，请刷新查看结果。";
+  if (n.remote_backup_busy === true || n.instances.some(remoteBackupActive))
+    return "此节点已有备份请求未结束，请等待后刷新。";
+  return "";
+}
+function remoteBackupSummary(summary) {
+  if (!summary) return "<small>暂无远程备份请求记录。</small>";
+  const [label, tone] = Object.hasOwn(remoteBackupStatuses, summary.status) ? remoteBackupStatuses[summary.status] : ["状态未知", "warn"];
+  const artifact = summary.status === "succeeded" ? summary.artifact : null;
+  return `<div class="remote-backup-summary">
+    <div class="row annotation-heading"><b>最近记录（可能来自此前的请求）</b>${tag(label, tone)}</div>
+    ${summary.id != null ? `<small>请求 ID：${esc(summary.id)}</small>` : ""}
+    ${summary.created ? `<small>创建时间：${esc(date(summary.created))}</small>` : ""}
+    ${summary.finished ? `<small>结束时间：${esc(date(summary.finished))}</small>` : ""}
+    ${typeof summary.error === "string" && summary.error ? `<small class="control-error">${esc(Object.hasOwn(remoteBackupErrors, summary.error) ? remoteBackupErrors[summary.error] : "报告了无法识别的备份错误。")}</small>` : ""}
+    ${["uncertain", "expired", "failed"].includes(summary.status) || label === "状态未知" ? "<small>再次提交前，请在被控端核对容器与备份结果。</small>" : ""}
+    ${artifact ? `<div class="remote-backup-artifact"><b>归档信息</b>
+      ${typeof artifact.object_name === "string" && artifact.object_name ? `<div><small>对象名称</small>${commandBox(esc(artifact.object_name), "remote-backup-object")}</div>` : ""}
+      ${Number.isSafeInteger(artifact.size_bytes) && artifact.size_bytes >= 0 ? `<small>归档大小：${artifact.size_bytes.toLocaleString()} 字节</small>` : ""}
+      ${typeof artifact.sha256 === "string" && /^[0-9a-f]{64}$/i.test(artifact.sha256) ? `<div><small>SHA-256</small>${commandBox(esc(artifact.sha256), "remote-backup-sha256")}</div>` : ""}
+      <small>此记录不代表归档已验证可恢复。</small></div>` : ""}</div>`;
+}
+function remoteBackupPanel(n, r, i) {
+  const identity = remoteBackupIdentity(n, r);
+  const reason = !dashboardReady ? "主控连接中断，请刷新后重试。" : remoteBackupReason(state, n, r, identity);
+  return `<section class="remote-backup" aria-labelledby="remote-backup-heading">
+    <b id="remote-backup-heading" tabindex="-1">远程容器备份</b>
+    <small>主控仅提交异步请求，由被控 Agent 执行。提交或领取不代表备份成功。</small>
+    ${remoteBackupSummary(r.remote_backup)}
+    <div class="control-buttons"><button type="button" data-action="remoteBackup" data-id="${i}" ${reason ? "disabled" : ""}>请求备份</button>
+    ${identity ? btn("刷新备份状态", "refreshRemoteBackup", i) : ""}</div>
+    ${reason ? `<small>${esc(reason)}</small>` : ""}
+    ${n.remote_backup_ready !== true ? "<small>请在被控宿主机运行 <kbd>sudo iaudit container-backup-config</kbd> 和 <kbd>sudo iaudit remote-backup-enable</kbd>。远程备份通常要求关闭本机控制授权。</small>" : ""}</section>`;
+}
+function confirmRemoteBackup(n, r) {
+  const identity = remoteBackupIdentity(n, r);
+  const reason = !dashboardReady ? "主控连接中断，请刷新后重试。" : remoteBackupReason(state, n, r, identity);
+  if (reason) throw Error(reason);
+  const running = r.status === "Running";
+  show(`<h2>确认远程容器备份</h2><p>节点：${esc(n.name)}</p><p>目标：<strong>${esc(identity.target)}</strong></p>
+    <p class="note">${running ? "备份可能停止容器并中断业务；备份后不保证恢复运行。请确认当前处于允许停机的维护窗口。" : "容器当前已停止。本次请求不授权停机。"}</p>
+    <form id="remote-backup-form"><label>输入完整目标（项目/实例）确认
+      <input name="confirm" required autofocus autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+      ${running ? '<label class="remote-backup-consent"><input type="checkbox" name="allow_stop" required><span>我明确允许为此次备份停止此容器。</span></label>' : ""}
+      <button type="submit" class="${running ? "danger" : "primary"}">提交备份请求</button></form>`);
+  const f = $("#remote-backup-form");
+  f.backupIntent = {identity, running};
+  f.elements.confirm.focus();
+}
+function findRemoteBackupInstance(dashboard, identity) {
+  const n = dashboard.nodes.find(item => item.id === identity.id);
+  const i = n?.instances.findIndex(item => target(item) === identity.target && uuidForAnnotation(item.uuid) === identity.uuid) ?? -1;
+  const r = n?.instances[i];
+  if (!r || !remoteBackupIdentity(n, r)) throw Error("容器已不存在或身份已改变，请关闭后重新选择。");
+  return {n, r, i};
+}
+function openUpdatedBackupDetail(dashboard, n, i) {
+  ++seq;
+  state = dashboard;
+  dashboardReady = true;
+  selected = n.id;
+  render();
+  detail(i);
+  $("#remote-backup-heading").focus();
+}
+async function refreshRemoteBackup(button, identity) {
+  if (!identity) return;
+  button.disabled = true;
+  $("#modal .error").hidden = true;
+  try {
+    const fresh = await api("dashboard");
+    if (!modal.open || !button.isConnected) return;
+    const {n, i} = findRemoteBackupInstance(fresh, identity);
+    openUpdatedBackupDetail(fresh, n, i);
+  } catch (err) {
+    if (modal.open && button.isConnected) failure(err);
+  } finally {
+    button.disabled = false;
+  }
+}
+async function submitRemoteBackup(f) {
+  const {identity, running} = f.backupIntent;
+  const b = f.querySelector("button[type=submit]");
+  const active = () => modal.open && f.isConnected;
+  const validate = () => {
+    if (f.elements.confirm.value !== identity.target) throw Error("请输入完全匹配的项目/实例全名。");
+    if (running && !f.elements.allow_stop?.checked) throw Error("必须明确同意停机，才能为运行中的容器提交备份请求。");
+  };
+  if (b.disabled) return;
+  let posted = false;
+  try {
+    validate();
+    $("#modal .error").hidden = true;
+    b.disabled = true;
+    b.textContent = "核对状态并提交…";
+    const fresh = await api("dashboard");
+    if (!active()) return;
+    const {n, r, i} = findRemoteBackupInstance(fresh, identity);
+    const reason = remoteBackupReason(fresh, n, r, identity);
+    if (reason || (r.status === "Running") !== running) {
+      openUpdatedBackupDetail(fresh, n, i);
+      failure(Error(reason || "容器运行状态已变化，请重新确认是否允许停机。"));
+      return;
+    }
+    validate();
+    posted = true;
+    const summary = await api("backup/request", {...identity, confirm: identity.target, allow_stop: running});
+    if (!active()) return;
+    r.remote_backup = summary;
+    openUpdatedBackupDetail(fresh, n, i);
+    toast("主控已返回请求状态；请查看最近记录。");
+  } catch (err) {
+    if (active()) failure(posted ? Error(`未能确认请求结果：${err.message}。请关闭窗口并刷新备份状态后再决定是否重试。`) : err);
+  } finally {
+    b.disabled = posted;
+    b.textContent = posted ? "请查看备份状态" : "提交备份请求";
+  }
+}
+
 function localBackupPanel(n,r) {
   const names = [r.project,r.name], valid = names.every(x=>typeof x === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/.test(x)) && typeof r.uuid === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(r.uuid) && r.uuid !== "00000000-0000-0000-0000-000000000000" && n.instances.filter(x=>x.uuid===r.uuid).length===1;
-  return `<details class="local-backup"><summary>容器业务备份（本机操作）</summary><p>独立 WebDAV，不使用审计数据库备份的凭据或目录。此版只在被控宿主机执行，管理台不会直接停机或传输业务数据。</p>${valid ? `<small>UUID：${esc(r.uuid)}</small>${commandBox(esc(`sudo iaudit container-backup ${r.project} ${r.name} ${r.uuid}`), "instance-backup-command")}` : `<div class="note">实例身份缺失、重复或不可用，不能生成安全备份命令。</div>`}<small>需要 Agent v0.10.0 或更高版本；先运行 sudo iaudit container-backup-config，暂停本机控制与其他 Incus 写入任务。初始运行的实例会在安全条件下尝试恢复；失败、快照及上传结果须在本机核验。网页异步任务与恢复入口尚在计划中。</small></details>`;
+  return `<details class="local-backup"><summary>容器业务备份（本机操作）</summary><p>独立 WebDAV，不使用审计数据库备份的凭据或目录。下方命令仅在被控宿主机执行，与网页远程请求分开。</p>${valid ? `<small>UUID：${esc(r.uuid)}</small>${commandBox(esc(`sudo iaudit container-backup ${r.project} ${r.name} ${r.uuid}`), "instance-backup-command")}` : `<div class="note">实例身份缺失、重复或不可用，不能生成安全备份命令。</div>`}<small>需要 Agent v0.10.0 或更高版本；先运行 sudo iaudit container-backup-config，暂停本机控制与其他 Incus 写入任务。初始运行的实例会在安全条件下尝试恢复；失败、快照及上传结果须在本机核验。归档恢复请在本机核验后操作。</small></details>`;
 }
 function detail(i) {
   const n = node(), r = n?.instances[i];
@@ -1169,7 +1319,7 @@ function detail(i) {
   };
   showDetail(r.name,
     `${r.project} · ${n.name} · ${r.status} · 上报于 ${date(n.seen)}${n.online ? "" : " · 离线快照"}`,
-    `${controlPanel(n, r, true)}${maintenancePanel(n, r, i)}${instanceMetaPanel(n, r, i)}<div id="net-metrics"></div>${scanPanel(r.subnet_scan)}
+    `${controlPanel(n, r, true)}${remoteBackupPanel(n, r, i)}${maintenancePanel(n, r, i)}${instanceMetaPanel(n, r, i)}<div id="net-metrics"></div>${scanPanel(r.subnet_scan)}
     <details class="instance-coverage" data-abuse-coverage="instance" data-status="idle"><summary>实际采样覆盖</summary>
       <div class="instance-coverage-body"><div data-abuse-coverage-result role="status"></div><button id="abuse-coverage-refresh" type="button">刷新覆盖</button></div></details>${historySection()}${localBackupPanel(n,r)}<details><summary>实例配置与套餐</summary><div class="details">${Object.entries(values)
         .map(([k, v]) => `<span>${k}</span><b>${esc(v || "—")}</b>`)
@@ -1179,8 +1329,8 @@ function detail(i) {
       (n.online && r.status === "Running"
         ? btn("选择审计级别", "review", i, "primary")
         : ""),
+    {readOnly: true},
   );
-  modal.dataset.instanceDetail = "true";
   mountInstanceCoverage(n, r);
   profile(n, r);
 }
@@ -1247,7 +1397,7 @@ function mountInstanceCoverage(n, r) {
   const refreshButton = panel.querySelector("#abuse-coverage-refresh");
   const identity = instanceAnnotationIdentity(n, r);
   const payload = identity && coveragePositive(n.id) ? {id:n.id, target:target(r), uuid:r.uuid} : null;
-  const active = () => modal.open && modal.dataset.instanceDetail === "true" && panel.isConnected;
+  const active = () => modal.open && panel.isConnected;
   const blockReason = () => {
     if (state?.demo) return "演示模式不读取实际采样覆盖。";
     if (!payload) return "实例身份缺失或不唯一，无法读取实际采样覆盖。";
@@ -1555,7 +1705,7 @@ function agents() {
       <section class="card"><small class="step">02 · 检查与维护</small><h2>本机维护命令</h2><p>在对应被控终端运行。诊断会核对本地实例和连接可见性，不会修改 Incus。</p>
       <small>检查采集环境</small>${commandBox("sudo iaudit probe", "probe-command")}<small>更新 Agent 并保留配对</small>${commandBox("sudo iaudit update", "update-command")}</section>
     </div>
-    ${n ? `<section class="card"><div class="row capacity-heading">${head("容器业务备份 · 独立 WebDAV")}<div class="spacer"></div>${tag("本机手动","gray")}</div><p>在被控宿主机配置专用目录和凭据，不复用主控审计数据库备份。当前不通过主控远程触发，适用于指定维护窗口、获得授权的容器。</p><div class="agent-steps"><div><small>初次独立配置（均需 Agent 更新）</small>${commandBox("sudo iaudit container-backup-config", "backup-config-command")}</div><div><small>查询本机独立配置与最近一次运行回执（不显示凭据）</small>${commandBox("sudo iaudit container-backup-status", "backup-status-command")}</div></div><small>在「节点与实例 → 实例详情」复制身份绑定的备份命令。最近一次本机运行回执包含各阶段、结果、时间戳及可用时的归档大小与 SHA-256；并非主控任务状态，也不代表上传后已验证可恢复。安全停机、快照、导出和恢复操作由本机确认；管理台不远程停机、上传或启动备份。</small>${backupReceipt(n)}</section>` : ""}
+    ${n ? `<section class="card"><div class="row capacity-heading">${head("容器业务备份 · 独立 WebDAV")}<div class="spacer"></div>${tag("本机手动","gray")}</div><p>在被控宿主机配置专用目录和凭据，不复用主控审计数据库备份。下方命令用于本机手动备份；远程请求及其状态在实例详情中查看。</p><div class="agent-steps"><div><small>初次独立配置（均需 Agent 更新）</small>${commandBox("sudo iaudit container-backup-config", "backup-config-command")}</div><div><small>查询本机独立配置与最近一次运行回执（不显示凭据）</small>${commandBox("sudo iaudit container-backup-status", "backup-status-command")}</div></div><small>在「节点与实例 → 实例详情」复制身份绑定的备份命令。最近一次本机运行回执包含各阶段、结果、时间戳及可用时的归档大小与 SHA-256；并非主控任务状态，也不代表上传后已验证可恢复。安全停机、快照、导出和恢复操作由本机确认；本机回执与远程请求状态分别显示。</small>${backupReceipt(n)}</section>` : ""}
     ${pending.length ? `<section class="card">${head("待使用的配对码")}${pending.map((p,i)=>`<div class="line row"><b>${esc(p.name)}</b><small>有效至 ${date(p.expires)}</small><div class="spacer"></div>${btn("取消配对码", "cancelPair", i, "danger")}</div>`).join("")}</section>` : ""}
     ${n ? `<section class="card"><div class="row agent-heading"><h2>卸载与解绑 · ${esc(n.name)}</h2><div class="spacer"></div>${btn("解除绑定", "revoke", n.id, "danger")}</div>
     <p>先在被控终端卸载 Agent，再解除绑定。主控会撤销令牌并移除当前快照，保留历史记录。不会删除或停止 Incus 实例。</p>
@@ -2072,7 +2222,7 @@ function restoreGuide() {
     <p>按提示输入文件绝对路径。归档目录校验通过后输入 RESTORE，系统会停用 API，先备份现库，再以单个事务恢复并重启 API。请记下自动备份路径，必要时可用它回退。</p>
     <b>3 · 验证主控与被控</b>
     ${commandBox("sudo iaudit probe", "restore-probe")}
-    <p>检查 HTTPS、数据库、最近上报和历史记录。换机请先停旧主控，在新机安装兼容版本并切换域名解析。管理员密码、域名和第三方凭据不在归档中，须单独配置。备份后新绑定或换过令牌的被控需要重新绑定。</p>`);
+    <p>检查 HTTPS、数据库、最近上报和历史记录。换机请先停旧主控，在新机安装兼容版本并切换域名解析。管理员密码、域名和第三方凭据不在归档中，须单独配置。备份后新绑定或换过令牌的被控需要重新绑定。</p>`, {readOnly: true});
 }
 function manageStorage() {
   showDetail("历史数据管理", "只清理主控数据库，不操作被控或远端备份。", `
@@ -2162,20 +2312,22 @@ $("#theme").onclick = () => {
   if ($("#night")) $("#night").checked = localStorage.theme === "dark";
 };
 $("#close").onclick = () => modal.close();
-// Only dismiss the instance detail when a pointer starts and ends on its backdrop.
-let detailBackdropDown = false;
+// Only opt-in read-only views close on a click that starts and ends on the backdrop.
 const outsideModal = e => {
   const r = modal.getBoundingClientRect();
   return e.target === modal && (e.clientX < r.left || e.clientX >= r.right || e.clientY < r.top || e.clientY >= r.bottom);
 };
-modal.addEventListener("pointerdown", e => { detailBackdropDown = modal.dataset.instanceDetail === "true" && outsideModal(e); });
+modal.addEventListener("pointerdown", e => {
+  detailBackdropDown = e.isPrimary && e.button === 0 && modal.hasAttribute("data-backdrop-dismiss") && outsideModal(e);
+});
+modal.addEventListener("pointercancel", () => { detailBackdropDown = false; });
 modal.addEventListener("click", e => {
-  if (detailBackdropDown && modal.dataset.instanceDetail === "true" && outsideModal(e)) modal.close();
+  if (e.detail > 0 && detailBackdropDown && modal.hasAttribute("data-backdrop-dismiss") && outsideModal(e)) modal.close();
   detailBackdropDown = false;
 });
 modal.onclose = () => {
   if (modal.open) return; // Ignore a queued close event after another detail has opened.
-  delete modal.dataset.instanceDetail;
+  modal.removeAttribute("data-backdrop-dismiss");
   detailBackdropDown = false;
   $("#modal").replaceChildren();
   if (state && (page === "agents" || page === "nodes")) refresh();
@@ -2258,6 +2410,14 @@ document.addEventListener("click", async (e) => {
       case "detail":
         detail(+id);
         return;
+      case "remoteBackup":
+      case "refreshRemoteBackup": {
+        const current = node(), r = current?.instances[+id];
+        if (!r) return;
+        if (action === "remoteBackup") confirmRemoteBackup(current, r);
+        else await refreshRemoteBackup(b, remoteBackupIdentity(current, r));
+        return;
+      }
       case "containerControl":
         await confirmControl(JSON.parse(b.dataset.control));
         return;
@@ -2291,7 +2451,7 @@ document.addEventListener("click", async (e) => {
         state = fresh;
         render();
         const age = current.seen ? Math.max(0, fresh.ts-current.seen) : null;
-        show(`<h2>${esc(current.name)} · ${current.online ? "连接正常" : "未收到近期上报"}</h2><p>最近认证上报：${date(current.seen)}${age == null ? "" : `（${age} 秒前）`}。在线判定窗口为 ${Math.max(60,current.interval*3+15)} 秒。</p><p>${current.online ? `主控已接收 ${current.instances.length} 个实例的快照。` : "请检查被控服务、主控域名解析、证书和配对状态。"}</p>${commandBox("sudo iaudit probe", "verify-command")}`);
+        show(`<h2>${esc(current.name)} · ${current.online ? "连接正常" : "未收到近期上报"}</h2><p>最近认证上报：${date(current.seen)}${age == null ? "" : `（${age} 秒前）`}。在线判定窗口为 ${Math.max(60,current.interval*3+15)} 秒。</p><p>${current.online ? `主控已接收 ${current.instances.length} 个实例的快照。` : "请检查被控服务、主控域名解析、证书和配对状态。"}</p>${commandBox("sudo iaudit probe", "verify-command")}`, {readOnly: true});
         return;
       }
       case "rename":
@@ -2367,6 +2527,7 @@ document.addEventListener("click", async (e) => {
 document.addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target, formId = f.getAttribute("id");
+  if (formId === "remote-backup-form") return submitRemoteBackup(f);
   if (formId === "maintenance-form" || formId === "instance-meta-form") return submitAnnotation(f, e.submitter);
   const d = Object.fromEntries(new FormData(f)),
     b = f.querySelector("button"),

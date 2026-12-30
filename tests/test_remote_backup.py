@@ -1,0 +1,156 @@
+"""Tests for the business-backup command boundary (no real tenant operation)."""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from audit import control, remote_backup as backup, store as s
+
+
+class RemoteBackups(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / 'audit.db'
+        self.ts = 1000000
+        clock = patch('audit.store.now', side_effect=lambda: self.ts)
+        clock.start()
+        self.addCleanup(clock.stop)
+        s.init(self.path)
+        with s.connect(self.path, True) as db:
+            self.token = s.enroll(db, s.issue(db, 'node'))
+            self.other = s.enroll(db, s.issue(db, 'other'))
+        self.instance = dict(project='p', name='ct', status='Stopped', uuid=str(uuid4()), ban=False)
+        self.data = dict(id=1, target='p/ct', confirm='p/ct', uuid=self.instance['uuid'], allow_stop=False)
+        self.artifact = dict(object_name='ia-backup-' + 'a' * 64 + '.tar.gz', size_bytes=123, sha256='b' * 64)
+        self.report(self.instance)
+
+    def update(self, call, *args, **kwargs):
+        with s.connect(self.path, True) as db:
+            return call(db, *args, **kwargs)
+
+    def report(self, *instances):
+        self.ts += 1
+        return self.update(s.report, self.token, dict(sampled=self.ts, instances=list(instances),
+                                                      version='test', arch='test'), response=True)
+
+    def claim(self, ready=True, token=None):
+        return self.update(backup.claim, token or self.token, {'ready': ready})['job']
+
+    def enqueue(self, **changes):
+        return self.update(backup.enqueue, self.data | changes)
+
+    def result(self, job, *, token=None, **changes):
+        return self.update(backup.result, token or self.token, dict(id=job['id'], status='succeeded',
+                                                                    error=None, artifact=self.artifact) | changes)
+
+    def node(self):
+        with s.connect(self.path) as db:
+            return next(n for n in s.dashboard(db)['nodes'] if n['id'] == 1)
+
+    def test_bound_one_shot_claim_and_idempotent_result(self):
+        with self.assertRaises(ValueError):
+            self.enqueue()
+        self.assertIsNone(self.claim())
+        self.assertTrue(self.node()['remote_backup_ready'])
+        pending = self.enqueue()
+        self.assertTrue(self.node()['remote_backup_busy'])
+        self.assertEqual(self.node()['instances'][0]['remote_backup'], pending)
+        self.assertIsNone(self.claim(token=self.other))
+        with self.assertRaises(ValueError):
+            self.result(pending)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claims = list(pool.map(lambda _: self.claim(), range(2)))
+        job, = filter(None, claims)
+        self.assertEqual(job, dict(id=pending['id'], target='p/ct', uuid=self.instance['uuid'], allow_stop=False))
+        with self.assertRaises(s.Denied):
+            self.result(job, token=self.other)
+        with self.assertRaises(ValueError):
+            self.result(job, artifact=self.artifact | {'url': 'https://example.invalid'})
+        with self.assertRaises(ValueError):
+            self.result(job, artifact=self.artifact | {'object_name': '../secret.tar.gz'})
+        for _ in range(2):
+            self.assertEqual(self.result(job), {'ok': True})
+        with self.assertRaises(ValueError):
+            self.result(job, artifact=self.artifact | {'size_bytes': 124})
+        self.assertFalse(self.node()['remote_backup_busy'])
+        self.assertEqual(self.node()['instances'][0]['remote_backup']['artifact'], self.artifact)
+        second = self.enqueue()  # same second still shows newest
+        self.assertEqual(self.node()['instances'][0]['remote_backup'], second)
+
+    def test_stale_or_revoked_worker_and_expired_request(self):
+        self.claim()
+        self.ts += backup.READY_SECONDS
+        self.report(self.instance)
+        with self.assertRaises(ValueError):
+            self.enqueue()
+        self.claim()
+        self.enqueue()
+        self.assertIsNone(self.claim(ready=False))
+        self.assertFalse(self.node()['remote_backup_ready'])
+        self.ts += backup.START_SECONDS
+        self.report(self.instance)
+        self.assertIsNone(self.claim())
+        self.assertEqual(self.node()['instances'][0]['remote_backup']['status'], 'expired')
+
+    def test_claim_rechecks_target_and_stop_permission(self):
+        self.claim()
+        for changes in ({'allow_stop': 1}, {'confirm': 'ct'}, {'target': '../ct'}, {'uuid': str(uuid4())},
+                        {'webdav': 'https://example.invalid'}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.enqueue(**changes)
+        self.enqueue()
+        self.report(self.instance | {'status': 'Running'})
+        self.assertIsNone(self.claim())
+        self.assertEqual(self.node()['instances'][0]['remote_backup']['error'], 'preflight')
+        with self.assertRaises(ValueError):
+            self.enqueue()
+        self.enqueue(allow_stop=True)
+        self.report(self.instance | {'uuid': str(uuid4())})
+        self.assertIsNone(self.claim())
+        self.assertNotIn('remote_backup', self.node()['instances'][0])
+        self.report(self.instance | {'status': 'Running'})
+        self.enqueue(allow_stop=True)
+        self.assertIs(self.claim()['allow_stop'], True)
+
+    def test_lost_claim_is_never_reissued_and_late_success_not_assumed(self):
+        self.claim()
+        pending = self.enqueue()
+        self.claim()  # response lost
+        self.assertIsNone(self.claim())
+        for call in (s.rebind, s.update_node):
+            with self.assertRaises(ValueError):
+                self.update(call, dict(id=1, confirm='node'))
+        self.ts += backup.RESULT_SECONDS
+        self.report(self.instance)
+        self.assertIsNone(self.claim())
+        with self.assertRaises(ValueError):
+            self.result(pending)
+        self.assertEqual(self.node()['instances'][0]['remote_backup']['status'], 'uncertain')
+        code = self.update(s.rebind, dict(id=1, confirm='node'))
+        self.assertIsNone(self.claim())
+        new = self.update(s.enroll, code)
+        with self.assertRaises(s.Denied):
+            self.claim()
+        self.assertIsNone(self.claim(token=new))
+
+    def test_control_and_backup_refuse_concurrent_work(self):
+        self.claim()
+        self.enqueue()
+        control_request = {k: self.data[k] for k in ('id', 'target', 'uuid', 'confirm')} | {'action': 'ban'}
+        capable = self.instance | {'ban_capable': True}
+        self.report(capable)
+        with self.assertRaisesRegex(ValueError, '业务备份'):
+            self.update(control.enqueue, control_request)
+        self.assertIsNone(self.claim())  # revalidation aborts pending backup
+        control_task = self.update(control.enqueue, control_request)
+        self.assertEqual(self.report(capable)['command']['id'], control_task['id'])
+        self.report(self.instance)
+        with self.assertRaises(ValueError):
+            self.enqueue()
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -212,3 +212,11 @@ Telegram `/health [页码]` 是已授权私聊中的只读命令，分页输出�
 - 查询仅在单一实例身份及相关时间范围内读取至多 `4096 + 1` 条观测（最多 4096 条用于诊断，另 1 条用于探测截断）。`limited: true` 表示实际连续样本数至少为 `samples`；即使返回计数低于 `required`，也不能据此断定样本不足。
 
 PostgreSQL 使用只读、可重复读快照；不新增存储或迁移，不写入策略、证据或任务。该接口不用于列表或批量查询，不返回原始遥测、超阈命中数、处置资格或触发预测，也不计算全窗口覆盖百分比。
+
+
+## 管理员发起的远程业务备份
+
+- `POST /backup/request`：管理员会话及同源 `X-Audit: 1`。请求恰含 `{id,target,uuid,confirm,allow_stop}`；`id` 为节点 ID，`confirm` 等于完整 `project/name`，`uuid` 来自当前实例，`allow_stop` 为显式布尔。拒绝演示模式、无近期上报/未就绪节点、身份变更、封禁或允许封禁的实例及同节点冲突作业。请求 300 秒未领取即过期。
+- `POST /backup/claim`：被控 Bearer，`{ready:true}` 更新就绪并一次性领取匹配当前实例的任务，`{ready:false}` 清除就绪。不取消已领取任务。响应为 `{job:null}` 或 `{job:{id,target,uuid,allow_stop}}`；此处 `id` 为任务 UUID。超过 100 秒未报告就绪即失效。回包丢失不会再次投递同一任务。
+- `POST /backup/result`：同一被控 Bearer，`{id,status,error}`；`status:"succeeded"` 要求 `error:null` 并附 `artifact:{object_name,size_bytes,sha256}`。`failed` 仅接受 `preflight` 或 `backup_failed`，`uncertain` 仅接受 `needs_review`。仅允许已领取任务提交，重传必须与已记录结果一致。不存在的任务或其他节点任务不会披露信息；未收到有效回执的任务超时记不确定。
+- `GET /dashboard` 的节点含布尔 `remote_backup_ready` 与 `remote_backup_busy`，实例可含最新 `remote_backup:{id,status,created,finished,error,artifact}`。不提供归档下载地址或业务 WebDAV 配置；作业表和就绪表不随审计数据库恢复重放。
