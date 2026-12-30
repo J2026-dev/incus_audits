@@ -1,6 +1,6 @@
 # HTTP 协议 v1
 
-所有业务接口以 `/api/v1` 开头，使用 UTF-8 JSON；时间戳为 Unix 秒，容量和流量为字节，速率为 B/s。成功为 200，空结果为 `{}`。400 参数错误、401 认证失败或过期、403 已登录但缺少权限、404 路径不存在、502 外部服务或存储错误。常规错误返回 `{"error":"说明"}`。心跳检查为 `GET /healthz`，不带业务前缀，仅内部访问。后端不提供 HTML。
+所有业务接口以 `/api/v1` 开头，使用 UTF-8 JSON；时间戳为 Unix 秒，容量和流量为字节，速率为 B/s。成功为 200，空结果为 `{}`。400 参数错误、401 认证失败或过期、403 已登录但缺少权限、404 路径不存在、409 节点配置或绑定已变化、502 外部服务或存储错误。常规错误返回 `{"error":"说明"}`。心跳检查为 `GET /healthz`，不带业务前缀，仅内部访问。后端不提供 HTML。
 
 ## Web 客户端
 
@@ -48,6 +48,10 @@
 | 仅全权账号 | GET/POST `/administrators`、GET/POST `/integrations` |
 
 `dashboard.administrator` 为 `{username,superuser,permissions}`，其中 `permissions` 是有效权限 ID；全权管理员包含表中所有可授予权限及专属能力。登录名不区分 ASCII 大小写。Agent 接口继续使用独立的配对/令牌认证。
+
+自 v0.12，`rebind`、`node`、`maintenance`、`instance-meta`、`abuse/policy`、`control`、`backup/request`、`inspection` 请求必须附上确认时使用的 `node_revision`（取自 `dashboard.nodes[].revision`）。节点设置写入、重新绑定准备及实际绑定会更换该版本；普通心跳不更换。服务端在执行写事务内比较，不一致、缺失或节点已撤销返回 `409`，不下发请求；应刷新并重新人工确认，不能取新版本后自动重试。Agent 令牌协议不变。后续各接口的原字段说明省略了这一通用字段。
+
+`GET /operations` 仅全权账号可读，返回最近 100 条、最多保留 90 天的 `{operations:[{id,ts,actor,action,node,node_name,target,job,outcome,finished,status}]}`。其中 `outcome` 是网页请求层的 `applied` / `queued` / `rejected` / `failed`；Agent 回执另以 `status` 和 `finished` 表示，`sent`、`claimed`、`expired`、`uncertain`、`unknown` 不代表执行成功或一定没有执行。记录不含密码、配对码、令牌、请求正文、备注、异常文本或 WebDAV 路径。当前覆盖网页写操作、网页发起的 Agent 作业回执及 root 密码重置；自动策略、Telegram 和其他宿主机命令继续使用原事件或日志，不假冒为网页管理员操作。未回填旧日志。操作记录随审计数据库归档保存，不作为作业恢复或重放依据。
 
 `dashboard` 顶层键：
 

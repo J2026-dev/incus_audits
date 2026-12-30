@@ -387,7 +387,8 @@ def run(fixture, openssl, *, report_hook=None):
         ready, _ = admin.observed(fixture.name, uuid)
         require(ready['remote_backup_ready'] is True, 'worker_did_not_advertise_readiness')
         target = f'{PROJECT}/{fixture.name}'
-        request = dict(id=node['id'], target=target, confirm=target, uuid=uuid, allow_stop=False)
+        request = dict(id=node['id'], target=target, confirm=target, uuid=uuid, allow_stop=False,
+                       node_revision=node['revision'])
         admin.request('backup/request', request, expect=401, authenticated=False)
         pending = admin.request('backup/request', request)
         require(pending['status'] == 'pending', 'stopped_job_not_pending')

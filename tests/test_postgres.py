@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from audit import administrators, abuse, control, inspection, storage, host_history, pool_history, maintenance, instance_meta, remote_backup, store as s
+from audit import administrators, operations, abuse, control, inspection, storage, host_history, pool_history, maintenance, instance_meta, remote_backup, store as s
 from audit.database import dump_postgres
 from audit.services import evidence, telegram_command
 from test_pool_history import pool, storage as pool_storage
@@ -28,7 +28,7 @@ from test_backup_projection import public_receipt
 EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations',
              'backup_latest', 'maintenance_holds', 'remote_backup_workers', 'remote_backup_jobs')
 TABLES = ('pairing', 'nodes', 'host_snapshot', 'host_samples', 'pool_samples', 'pool_series', 'samples', 'hourly', 'events',
-          'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases', 'remote_backup_workers', 'remote_backup_jobs', 'administrators')
+          'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases', 'remote_backup_workers', 'remote_backup_jobs', 'administrators', 'operations')
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy' / 'iaudit'
 
 
@@ -516,6 +516,30 @@ class PostgreSQL(unittest.TestCase):
             remote_backup.result(db,self.token,dict(id=job['id'],status='failed',error='preflight'))
         with s.connect(None) as db:
             self.assertEqual(db.execute('SELECT status FROM remote_backup_jobs WHERE id=?',(job['id'],)).fetchone()[0], 'failed')
+
+    def test_operations_preserve_terminal_result_across_rebind(self):
+        self.seed_control()
+        task = self.enqueue()
+        self.report(self.instance)
+        self.ack(task['id'])
+        def revision(db, node_id):
+            return next(n['revision'] for n in s.dashboard(db)['nodes'] if n['id'] == node_id)
+
+        with s.connect(None, True) as db:
+            before, other_before = revision(db, 1), revision(db, 2)
+            operations.record(db, self.ts, 'incus', 'control/ban', node=1, target='p/ct',
+                              job=task['id'], outcome='queued')
+            code = s.rebind(db, dict(id=1, confirm='node'))
+            self.assertNotEqual(revision(db, 1), before)
+            post_issue = revision(db, 1)
+            s.enroll(db, code)
+            self.assertNotEqual(revision(db, 1), post_issue)
+            self.assertEqual(revision(db, 2), other_before)
+            self.assertEqual(db.execute('SELECT count(*) FROM commands').fetchone()[0], 0)
+        with s.connect(None) as db:
+            row = operations.listing(db, self.ts)['operations'][0]
+            self.assertEqual((row['outcome'], row['status']), ('queued', 'succeeded'))
+            self.assertIsNotNone(row['finished'])
 
     def test_admin_writes_and_restore_preserve_local_accounts(self):
         encoded = administrators.password_hash('postgres-qa-password')

@@ -1,0 +1,15 @@
+# No source host port 80/443. The selected port terminates HTTPS in Caddy.
+services:
+  frontend:
+    environment:
+      IA_TLS_BUNDLE: ${IA_TLS_BUNDLE:?missing origin certificate bundle}
+    ports:
+      - "${IA_ORIGIN_PORT:?missing origin HTTPS port}:443"
+    volumes:
+      - ./deploy/Caddyfile.cloudflare:/etc/caddy/Caddyfile:ro
+      - type: bind
+        source: ${IA_CONF:-/etc/incus-audits}/tls
+        target: /run/origin-tls
+        read_only: true
+        bind:
+          create_host_path: false

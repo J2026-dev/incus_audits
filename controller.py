@@ -20,7 +20,7 @@ from audit import store as s
 from audit.services import Services
 from audit.geoip import GeoDB
 from audit.presets import public_presets
-from audit import VERSION, administrators, auth, control, inspection, integrations, storage, abuse, host_history, pool_history, maintenance, instance_meta
+from audit import VERSION, administrators, operations, auth, control, inspection, integrations, storage, abuse, host_history, pool_history, maintenance, instance_meta
 
 
 # The shipped Compose deployment exposes only Caddy; its private web network is
@@ -46,6 +46,30 @@ WEB_PERMISSIONS = {
 }
 
 
+# The browser submits the revision it displayed at confirmation time. Compare
+# it under the same database write lock as the actual node mutation.
+NODE_WRITES = {
+    'node': 'id', 'rebind': 'id', 'abuse/policy': 'id', 'control': 'id',
+    'backup/request': 'id', 'inspection': 'id', 'maintenance': 'node', 'instance-meta': 'node',
+}
+NODE_CONFIGURATION = frozenset(('node', 'abuse/policy', 'maintenance', 'instance-meta'))
+JOB_ROUTES = frozenset(('control', 'inspection', 'backup/request'))
+
+
+class StaleNode(Exception):
+    pass
+
+
+def operation_action(route, data):
+    if route == 'node':
+        return 'node/rename' if 'name' in data else 'node/interval' if 'interval' in data else 'node/revoke'
+    if route == 'control' and data.get('action') in ('ban', 'unban'):
+        return 'control/' + data['action']
+    if route == 'administrators' and data.get('action') in ('create', 'update', 'delete'):
+        return 'administrators/' + data['action']
+    return route
+
+
 def init_admins(path, config, password):
     s.init(path)
     with s.connect(path, True) as db:
@@ -58,7 +82,9 @@ def reset_admin_password(path, username, replacement):
     encoded = administrators.password_hash(replacement)
     with s.connect(path, True) as db:
         administrators.reset(db, username, encoded)
-        s.log(db, '主机 root 重置管理员密码 · ' + administrators.username(username))
+        name = administrators.username(username)
+        s.log(db, '主机 root 重置管理员密码 · ' + name)
+        operations.record(db, s.now(), 'root', 'root/passwd', target=name)
 
 
 def authority(value, scheme):
@@ -240,6 +266,32 @@ class Handler(BaseHTTPRequestHandler):
         administrators.authorize(row, needed)
         return row
 
+    def begin_operation(self, actor, route, data):
+        self.operation = {'actor': actor['username'], 'action': operation_action(route, data)}
+
+    def operation_node(self, db, raw_id):
+        if type(raw_id) is int and 1 <= raw_id <= 2**53:
+            row = db.execute('SELECT id,name,management_revision FROM nodes WHERE id=?', (raw_id,)).fetchone()
+            if row:
+                self.operation.update(node=row['id'], node_name=row['name'])
+                return row
+        return None
+
+    def write_operation(self, db, **extra):
+        operations.record(db, s.now(), **(self.operation | extra))
+
+    def finish_external_operation(self, outcome):
+        if self.operation is not None:
+            try:
+                with s.connect(self.server.path, True) as db:
+                    self.write_operation(db, outcome=outcome)
+            except Exception as exc:
+                # Do not report a second failure for an external side effect
+                # that may already have taken place. Never log request data.
+                logging.warning('Operation record unavailable: %s', type(exc).__name__)
+            finally:
+                self.operation = None
+
     def dispatch(self):
         app = self.server
         path = self.path
@@ -260,6 +312,12 @@ class Handler(BaseHTTPRequestHandler):
                 with s.connect(app.path) as db:
                     self.session(db, 'superuser')
                     result = administrators.listing(db)
+                return self.send(result)
+            if path == '/api/v1/operations':
+                self.same_origin()
+                with s.connect(app.path) as db:
+                    self.session(db, 'superuser')
+                    result = operations.listing(db, s.now())
                 return self.send(result)
             if path == '/api/v1/dashboard':
                 self.same_origin()
@@ -313,14 +371,17 @@ class Handler(BaseHTTPRequestHandler):
                     result = s.report(db, bearer[7:], data, response=True, deliver_inspection=not app.demo, deliver_abuse=not app.demo)
                 elif path == '/api/v1/control/result':
                     result = control.result(db, bearer[7:], data, allow_auto=not app.demo)
+                    operations.preserve_result(db, s.now(), 'control', data['id'])
                 elif app.demo:
                     raise s.Denied
                 elif path == '/api/v1/backup/claim':
                     result = remote_backup.claim(db, bearer[7:], data)
                 elif path == '/api/v1/backup/result':
                     result = remote_backup.result(db, bearer[7:], data)
+                    operations.preserve_result(db, s.now(), 'backup/request', data['id'])
                 else:
                     result = inspection.result(db, bearer[7:], data)
+                    operations.preserve_result(db, s.now(), 'inspection', data['id'])
             return self.send(result)
         if path == '/api/v1/login':
             return self.send({}, cookie=app.login(data.get('username'), data.get('password')))
@@ -336,7 +397,11 @@ class Handler(BaseHTTPRequestHandler):
         # Check the live account after reading the request. For local writes,
         # re-check in the write transaction to serialize against role changes.
         with s.connect(app.path) as db:
-            self.session(db, permission)
+            actor = self.session(db, permission)
+            if route in ('integrations', 'audit', 'backup', 'administrators'):
+                self.begin_operation(actor, route, data)
+                if route == 'audit':
+                    self.operation_node(db, data.get('id'))
         if path == '/api/v1/administrators':
             prepared = administrators.prepare_change(data)
             with s.connect(app.path, True) as db:
@@ -344,10 +409,14 @@ class Handler(BaseHTTPRequestHandler):
                 action, name = administrators.change(db, prepared)
                 s.log(db, f"{action} · {name} · 操作账号 {actor['username']}")
                 result = administrators.listing(db)
+                self.write_operation(db, target=name)
+            self.operation = None
             return self.send(result)
         if path == '/api/v1/integrations':
             s.require(not app.demo, '演示模式不保存凭据，也不会连接外部服务')
-            return self.send(app.services.configure(data))
+            result = app.services.configure(data)
+            self.finish_external_operation('applied')
+            return self.send(result)
         if path in ('/api/v1/inspection/status', '/api/v1/audit/evidence'):
             with s.connect(app.path) as db:
                 result = (inspection.status(db, data) if path == '/api/v1/inspection/status'
@@ -379,11 +448,21 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/v1/audit':
             s.require(not app.demo, '演示模式不执行 AI 审计')
             app.services.analyze(data)
+            self.operation['target'] = s.text(data['target'], 257)
+            self.finish_external_operation('applied')
         elif path == '/api/v1/backup':
             result['name'] = app.services.backup()
+            self.finish_external_operation('applied')
         else:
             with s.connect(app.path, True) as db:
-                self.session(db, permission)
+                self.begin_operation(self.session(db, permission), route, data)
+                if route in NODE_WRITES:
+                    node = self.operation_node(db, data.get(NODE_WRITES[route]))
+                    revision = data.pop('node_revision', None)
+                    if not node or not node['management_revision'] or revision != node['management_revision']:
+                        raise StaleNode
+                elif route == 'purge':
+                    self.operation_node(db, data.get('node'))
                 if path == '/api/v1/pair':
                     result['code'] = s.issue(db, data['name'])
                 elif path == '/api/v1/rebind':
@@ -420,22 +499,35 @@ class Handler(BaseHTTPRequestHandler):
                     result = storage.purge(db, data)
                 else:
                     return self.send({}, 404)
+                if route in NODE_CONFIGURATION:
+                    s.rotate_node_revision(db, node['id'])
+                job = result.get('id') if route in JOB_ROUTES else None
+                target = (data.get('target') if route in JOB_ROUTES | {'instance-meta', 'maintenance'}
+                          else data.get('name') if route in ('node', 'pair', 'pair/cancel') else None)
+                self.write_operation(db, job=job, target=target, outcome='queued' if job else 'applied')
+            self.operation = None
         self.send(result)
 
     def handle_api(self):
         self.close_connection = True
+        self.operation = None
         try:
             self.dispatch()
+        except StaleNode:
+            self.finish_external_operation('rejected')
+            self.send({'error': '节点配置或绑定已变更，请刷新页面后重新确认操作'}, 409)
         except administrators.Forbidden:
             self.send({'error': '当前管理员没有执行此操作的权限'}, 403)
         except s.Denied:
             self.send({'error': '认证失败或登录过期，请稍后重试'}, 401)
         except (KeyError, TypeError, ValueError, CookieError, IndexError, RecursionError) as exc:
+            self.finish_external_operation('rejected')
             msg = str(exc) if type(exc) is ValueError and str(exc)[:1] and not str(exc).isascii() else '请求参数或服务响应无效'
             self.send({'error': msg}, 400)
         except (ConnectionResetError, BrokenPipeError):
             pass
         except Exception as exc:
+            self.finish_external_operation('failed')
             logging.warning('Request failed: %s', type(exc).__name__)
             self.send({'error': '请求失败，请检查外部服务、配置或存储状态'}, 502)
 

@@ -2,7 +2,7 @@
 
 独立于开通平台的 Incus 容器审计系统。主控采用 Docker Compose、PostgreSQL、Python API、Caddy 和独立的 Miuix 风格静态前端；每台被控可选择原生轻量 Agent 或 Docker Agent。容器内无需安装软件。
 
-当前版本：**v0.11.0**。新增管理员远程容器备份与只读详情框外关闭。v0.10.0 新增被控 Incus 存储容量、容器根盘和日志空间覆盖展示；新增本机显式维护窗口下的独立容器快照/导出/WebDAV 备份。v0.9.0 新增每次审计可选的七种提示词预设、进程风险证据扩展、风险与覆盖筛选、Telegram 猫娘/标准话术；加固通信与凭据、修正采样边界、实例身份和流量统计。v0.8.0 新增 ip2region IPv4/IPv6 国内省市及运营商参考、CDN 网段标注和同 IPv4 /24 同目的端口被动风险观察。v0.7.1 修正双栈对端重复计数、采样窗口时间、重复/过期上报与流量汇总；补充按连接方向拆分的进程扫描证据及误报修正。v0.7.0 新增每被控独立自动滥用处置策略、窗口观察、封禁前 Incus 快照、可选 AI 复核和 Telegram 通知；默认关闭自动处置，保留按需进程取证及人工封禁/解封。实网验收范围见 [验收记录](docs/VALIDATION.md)，持续加固任务见 [专项清单](docs/HARDENING.md)。
+当前工作区版本：**v0.12.0**。新增统一操作记录与主控可选 Cloudflare CDN 高位 HTTPS 入口；真实 Cloudflare 专用域名集成验收仍待完成。v0.11.0 新增管理员远程容器备份与只读详情框外关闭。v0.10.0 新增被控 Incus 存储容量、容器根盘和日志空间覆盖展示；新增本机显式维护窗口下的独立容器快照/导出/WebDAV 备份。v0.9.0 新增每次审计可选的七种提示词预设、进程风险证据扩展、风险与覆盖筛选、Telegram 猫娘/标准话术；加固通信与凭据、修正采样边界、实例身份和流量统计。v0.8.0 新增 ip2region IPv4/IPv6 国内省市及运营商参考、CDN 网段标注和同 IPv4 /24 同目的端口被动风险观察。v0.7.1 修正双栈对端重复计数、采样窗口时间、重复/过期上报与流量汇总；补充按连接方向拆分的进程扫描证据及误报修正。v0.7.0 新增每被控独立自动滥用处置策略、窗口观察、封禁前 Incus 快照、可选 AI 复核和 Telegram 通知；默认关闭自动处置，保留按需进程取证及人工封禁/解封。实网验收范围见 [验收记录](docs/VALIDATION.md)，持续加固任务见 [专项清单](docs/HARDENING.md)。
 
 ## 首次安装
 
@@ -18,11 +18,51 @@ setup=$(curl -fsSL https://raw.githubusercontent.com/J2026-dev/incus_audits/main
 
 ### 主控
 
+以下为默认的 `direct`（`80/443` + Caddy ACME）安装流程；已有站点占用 `80/443` 时，可选择 [Cloudflare 高位 HTTPS 入口](#cloudflare-cdn-高位-https-端口)。
+
 1. 准备专用域名，A/AAAA 正确解析，且公网可访问 TCP 80 和 443。若端口已占用先规划独立主控，不要覆盖原有站点。
 2. 选择 `1` 主控。自动检查 Docker Engine、Buildx 及支持 `docker compose up --wait-timeout` 的 Compose 插件。
 3. 输入域名（不带协议和路径）和首个全权管理员用户名（默认 `incus`）。首次设置管理员密码时，**直接回车自动生成 16 位随机密码**，仅在交互终端显示一次，请保存后再按回车继续。也可手动输入 16–1024 位密码并再次确认，输入过程隐藏。数据库密码自动生成。按需配置 WebDAV、AI 和 Telegram，不要把真实配置放入仓库。
 4. 安装器启动 `incusaudits-poastgresql`（PostgreSQL 17）、`incusaudits-api` 和 `incusaudits-frontend`。仅 Caddy 发布公网端口，自动申请并续期 HTTPS，证书保存在独立卷。首次签发可能需要等待，执行 `sudo iaudit probe` 检查，失败时查看日志及 DNS、端口。生产环境建议另加访问控制、限流与监控。
 5. 登录 `https://你的域名`，进入「Agent 管理 → 添加节点」获得 10 分钟内有效的一次性配对码。
+
+### Cloudflare CDN 高位 HTTPS 端口
+
+工作区 v0.12.0 已提供主控安装与维护入口；真实 Cloudflare 专用域名的集成验收仍未完成，状态见 [路线图](docs/ROADMAP.md#p1-主控可选-cloudflare-cdn-高位-https-端口)。
+
+首次安装向导默认选择 `direct`，发布主机 `80/443`，由 Caddy ACME 自动签发、续期；也可选择 `cloudflare`，仅发布一个主机高位 HTTPS 回源端口（默认 `8443`）到 Caddy 容器 `443`，即 `8443:443`，不绑定主机 `80/443`。该端口是审计主控的 HTTPS 回源入口，与被控 Incus 管理端口无关。向导检查所选主机端口能否绑定；新旧配置共用的旧端口，仅在确认属于当前正在运行的本 Compose 项目 `frontend` 的实际监听时才豁免，否则仍检查端口冲突。冲突时停止保存配置；不会接管其他服务或修改已有站点。防火墙/安全组放行及 Cloudflare 配置由用户完成，安装器只给出提示，不自动核验或修改这些配置。
+
+向导要求输入**已上传到主控宿主机**的 PEM 证书和未加密私钥的绝对路径，支持 Cloudflare Origin CA 或其他受信任 CA 证书。安装器校验文件格式、证书/私钥匹配、SAN 域名覆盖及有效期，不验证签发 CA 是否受 Cloudflare 信任；`summary` 明确提示证书签发信任及 Full (strict) 回源结果需在 Cloudflare 确认。文件导入 `/etc/incus-audits/tls/bundle-*/`（目录 `0700`、证书与私钥 `0600`），供 Caddy 只读使用。无需 Cloudflare API token，不代建证书或操作 Cloudflare。Origin CA 用于 Cloudflare 到源站的 TLS，不能作为浏览器或 Agent 直连源站的公信证书。此模式由管理员手动更新证书，通过 `sudo iaudit config` 重新导入并重建服务，不使用 ACME 自动续期。
+
+向导分别保存主机回源端口和对外端口，并提供两种公网入口：
+
+| 入口选择 | 公开 URL 示例 | 主机回源端口与用户操作 |
+|---|---|---|
+| 对外标准 HTTPS `443` | `https://audit.example.com` | 回源端口可选 `1024..65535`，默认 `8443`；用户手工为该主控域名创建 Origin Rule，将 Destination port（目标端口）设为所选回源端口，保留原 Host 和 SNI。公网 `443` 由 Cloudflare 提供，不要求主机绑定 `443` |
+| 对外 URL 带端口 | `https://audit.example.com:8443` | 仅可选高位 HTTPS 端口 `2053/2083/2087/2096/8443`，默认 `8443`；外部端口与主机回源端口必须同值，用户需核查没有将目标端口改为其他值的规则 |
+
+向导/`summary` 提示用户启用域名的橙云代理、将 SSL/TLS 设为 **Full (strict)**、为本域名开启 Always Use HTTPS、绕过缓存（至少 `/api/v1/*`），并避免对 Agent 接口启用交互式浏览器验证。这些提示不代表相应 Cloudflare 配置已验证。
+
+向导、配置摘要（`summary`）和网络 `probe` 共用同一 `public_url` 计算：标准 `443` 不附加回源端口，带端口入口保留对外端口。摘要将其显示为“网站及 Agent 配对地址”；该地址目前不会自动写入网页 Agent 安装命令。`sudo iaudit config` 可修改域名、入口模式、回源/对外端口及导入证书，自动选用对应入口覆盖文件并重建 API、前端。已配对 Agent 的地址不会自动更新或重新绑定；公开 URL 变化时，用户须在对应被控逐台自行迁移地址或重新配对，并核对恢复上报。
+
+`sudo iaudit probe` 先检查数据库与内部 API；网络部分在 `cloudflare` 模式下先检查本机回源：校验证书文件，通过 `127.0.0.1:回源端口` 建立 TLS，以配置域名为 SNI，使用已导入证书作为信任锚校验证书和主机名，并要求 `GET /` 返回 HTTP `200`。以导入证书作为本机信任锚不证明其签发 CA 被 Cloudflare 信任，仍需用户在 Cloudflare 确认 Full (strict) 回源结果。本机回源检查不验证公网防火墙，也不单独检查本机仪表板 API。随后通过 `public_url` 检查公网 HTTPS：首页须返回 `200` 且包含 `Incus Audits` 页面标识，未登录 `/api/v1/dashboard` 须返回 `401`，还会向 `/api/v1/login` POST JSON `[]`，要求返回 `400` 且 JSON `error` 为“请求参数不正确”，以确认请求经内部反代令牌校验后到达参数校验；这不提供账号或密码，不进行账号登录尝试。以上公网请求均不接受重定向。公网检查失败会报告“公网入口尚未通过”，提示核查 DNS、CDN 回源端口、Full (strict)、缓存及验证规则；本机通过不等于公网就绪。公网检查不强制检查真实 Cloudflare 响应标识，也不读取 CF 控制台配置，检查通过仅说明该 URL 的网页、API 代理链与未登录认证响应符合预期，不能证明已经过 Cloudflare 或其配置正确。
+
+验证进度：真实本机 **Caddy 2.10.2** 已完成回环 TLS、域名 SNI、普通域名及 `域名:8443` Host 场景，并通过实际 Controller 的测试账号登录。该受控登录验证与日常 `probe` 的无账号参数校验请求不同。**Compose 2.39.4** 的配置合并、端口映射及只读挂载验证已通过；尚未实跑 Linux Docker 发布模式，真实 Cloudflare 专用域名集成验收也未完成。这几层验证分别记录，不相互替代。
+
+### 手工 Docker Compose 主控入口
+
+基础 `compose.yaml` 不发布任何主机端口。手工部署须在基础文件后通过 `-f` **二选一**加入入口覆盖：`compose.https.yaml` 发布默认 `80/443` 并使用 Caddy ACME；`compose.cloudflare.yaml` 仅发布 `${IA_ORIGIN_PORT}:443`，使用已导入的证书。只运行基础文件不会开放主控入口，不要同时选择两个覆盖文件。安装器及 `iaudit` 按保存的模式自动选择；未设置模式的旧配置默认使用 `direct`。
+
+以下命令在安装目录 `/opt/incus-audits` 执行，前提是已通过向导准备相应模式的 `/etc/incus-audits/compose.env`、配置和证书；按模式只执行其中一条：
+
+```bash
+# 默认 direct 入口
+sudo docker compose --env-file /etc/incus-audits/compose.env -f compose.yaml -f compose.https.yaml up -d --build --wait
+# cloudflare 高位 HTTPS 回源入口
+sudo docker compose --env-file /etc/incus-audits/compose.env -f compose.yaml -f compose.cloudflare.yaml up -d --build --wait
+```
+
+官方参考：[代理支持的网络端口](https://developers.cloudflare.com/fundamentals/reference/network-ports/)、[Origin Rules 设置（Destination port）](https://developers.cloudflare.com/rules/origin-rules/features/)、[Origin CA 证书](https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/)。Cloudflare 端配置均由用户操作。
 
 ### 被控
 
@@ -132,10 +172,10 @@ sudo iaudit auto-ban-enable  # 再单独授权自动快照+封禁，输入 ENABL
 |---|---|
 | `iaudit status` / `logs` | 查看状态 / 主控最近日志（被控不保存 Agent 日志） |
 | `iaudit start` / `stop` / `restart` | 启动、停止、重启本项目，不删除数据卷 |
-| `iaudit probe` | 主控检查数据库、API 和 HTTPS；被控检查实例与套接字可见性 |
+| `iaudit probe` | 主控检查数据库、内部 API 和公网 HTTPS；Cloudflare 模式先做本机回源 TLS/HTTP 检查，详见上文检查边界。被控检查实例与套接字可见性 |
 | `iaudit update` | 从上述 root 管理的源码目录快进更新并重建，主控先做本地备份。离线安装可用新版源码执行 `sudo bash install.sh --upgrade controller`（或 `native` / `docker`） |
 | `sudo iaudit passwd [用户名]` | 用主控宿主机 root 权限重置指定管理员，不需要旧密码或网页登录。API 容器及数据库须在运行；不重启服务，只有该账号的旧会话失效。不指定用户名时操作 `incus`。回车可生成 16 位随机密码（只显示一次） |
-| `iaudit config` | 主控再次进入配置向导；空输入保留，`d` 禁用并删除所选集成配置（AI 的开关及提示词也移除，不同于网页停用保留配置）。重建 API 和前端时需重新登录 |
+| `iaudit config` | 主控再次进入配置向导，可改域名、入口模式、回源/对外端口及导入证书，自动选择入口覆盖文件；已配对 Agent 自行迁移。空输入保留，`d` 禁用并删除所选集成配置（AI 的开关及提示词也移除，不同于网页停用保留配置）。重建 API 和前端时需重新登录 |
 | `iaudit backup` / `iaudit dav` | 主控手动生成本地备份 / 上传 WebDAV |
 | `iaudit control-enable` / `iaudit control-disable` | 仅被控本机：授权（输入 `ENABLE`）/ 停止人工封禁解封权限，重启 Agent；停止授权不自动解封 |
 | `iaudit auto-ban-enable` / `iaudit auto-ban-disable` | 仅被控本机：独立授权/撤销自动封禁；须先授权人工控制，不额外授予 Docker capabilities |
@@ -149,6 +189,10 @@ sudo iaudit auto-ban-enable  # 再单独授权自动快照+封禁，输入 ENABL
 - **从旧版升级**：原管理员用户名为 `incus`，原密码不变；升级后用用户名和密码登录。配置里的初始密码哈希只用于初始化空库，之后改密或重启都不会用它覆盖数据库里的账号。
 - **管理多个账号**：全权管理员打开「系统设置 → 管理员账号」，可新增、删除、编辑密码和权限。普通账号默认仅查看全部节点的监控数据，可选授予节点管理、告警确认、AI 审计与证据、封禁与策略、备份、数据库盘点与清理、系统设置。外部集成配置和账号管理仅全权管理员可用；目前不支持按节点授权。Agent 和 Telegram 的既有授权不变。
 - **防止锁死**：最后一个全权账号不能删除或降权。要替换它，先创建/提升另一账号并验证可登录。账号删除、密码或权限变更后，对应的旧会话失效。忘记密码时，在主控运行 `sudo iaudit passwd <用户名>`；如沿用默认账号，执行 `sudo iaudit passwd incus`。
+
+### 统一操作记录（v0.12）
+
+全权管理员在「系统设置 → 最近操作 → 统一操作记录」可查最近 100 条网页操作与相关 Agent 作业回执，保留 90 天。排队、已下发、已领取与实际成功分别显示，缺少回执时不会把请求当成成功。节点重新绑定、采集周期或节点策略等设置变更后，旧操作表单不能继续提交；关闭并刷新，核对状态后重新确认。升级须同时更新 API 和前端，Agent 上报协议不变。
 
 ## 审计与外部服务
 

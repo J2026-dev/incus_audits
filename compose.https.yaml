@@ -1,0 +1,6 @@
+# Default direct HTTPS ingress; selected by the installer and iaudit.
+services:
+  frontend:
+    ports:
+      - "80:80"
+      - "443:443"

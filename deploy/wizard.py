@@ -11,6 +11,7 @@ import tempfile
 import warnings
 from audit import administrators, auth, integrations
 from audit.integrations import https, user_id
+from deploy import network
 
 
 def domain(value):
@@ -82,8 +83,8 @@ def reset_password(folder, username=administrators.DEFAULT_USERNAME):
         raise SystemExit(str(exc)) from None
     # Execute in the existing API container. The password is never put in
     # argv, the environment, a Compose file, or the legacy bootstrap config.
-    command = ['docker', 'compose', '--env-file', str(folder / 'compose.env'), '-f', 'compose.yaml',
-               'exec', '--user', '0', '-T', 'api', 'python', '/app/controller.py', '--reset-admin-password', username]
+    command = network.compose_args(folder) + [
+        'exec', '--user', '0', '-T', 'api', 'python', '/app/controller.py', '--reset-admin-password', username]
     password = prompt_password()
     try:
         subprocess.run(command, input=(password + '\n').encode('utf8'), check=True)
@@ -142,15 +143,58 @@ def update_password(folder, migrate=False):
         save(path, json.dumps(settings), 10001)
 
 
+def ingress(folder, values):
+    previous_public_port = values.get('IA_PUBLIC_PORT', '443')
+    print('网站入口：1 直接访问（80/443，自动 HTTPS） / 2 Cloudflare CDN（自定义高位 HTTPS 回源）')
+    def choice(value):
+        if value not in ('1', '2'):
+            raise ValueError('请选择 1 或 2')
+        return value
+    selected = ask('选择入口', choice, default='2' if network.mode(values) == 'cloudflare' else '1')
+    values['IA_WEB_MODE'] = 'direct' if selected == '1' else 'cloudflare'
+    values['IA_PUBLIC_PORT'] = '443'
+    if selected == '1':
+        return None
+    values['IA_ORIGIN_PORT'] = ask('源站 HTTPS 端口（只发布此端口）', network.port,
+                                    default=values.get('IA_ORIGIN_PORT', '8443'))
+    print('对外地址：1 标准 HTTPS 地址（自行设置 Origin Rule 回源端口） / 2 地址带端口（需为 Cloudflare 支持的 HTTPS 端口）')
+    route = ask('选择对外访问方式', choice, default='1' if previous_public_port == '443' else '2')
+    if route == '2':
+        def supported(value):
+            value = network.port(value)
+            if int(value) not in network.CF_HTTPS_PORTS:
+                raise ValueError('带端口访问仅支持 2053 / 2083 / 2087 / 2096 / 8443')
+            return value
+        values['IA_ORIGIN_PORT'] = ask('Cloudflare 对外及回源 HTTPS 端口', supported,
+                                        default=values['IA_ORIGIN_PORT'] if int(values['IA_ORIGIN_PORT']) in network.CF_HTTPS_PORTS else '8443')
+        values['IA_PUBLIC_PORT'] = values['IA_ORIGIN_PORT']
+    print('在 Cloudflare → SSL/TLS → Origin Server 创建覆盖审计域名的 Origin CA 证书。')
+    print('将 PEM 证书和未加密私钥保存到本机文件；也可使用其他受信任 CA 证书。证书由管理员更新。')
+    current = None
+    if values.get('IA_TLS_BUNDLE'):
+        bundle = network.certificate_bundle(values)
+        current = folder / 'tls' / bundle
+    while True:
+        cert_path = ask('本机 PEM 证书路径', current=str(current / 'origin.crt') if current else None)
+        key_path = ask('本机 PEM 私钥路径', current=str(current / 'origin.key') if current else None)
+        try:
+            return network.certificate_files(cert_path, key_path, values['AUDIT_DOMAIN'])
+        except ValueError as exc:
+            print(exc)
+
+
 def configure(folder):
     env = folder / 'compose.env'
     file = folder / 'config.json'
     existing = file.exists()
     settings = json.loads(file.read_text(encoding='utf8')) if existing else {}
     settings.update(integrations.load(folder / 'integrations' / 'settings.json', settings))
-    values = dict(line.split('=',1) for line in env.read_text().splitlines()) if env.exists() else {}
-    print('主控设置 · 请先将域名的 A/AAAA 解析指向此机器，放行 TCP 80 和 443。')
+    values = network.read_env(folder)
+    previous = dict(values) if (folder / 'mode').exists() else None
+    print('主控设置 · 先选择域名和网站入口，再按提示准备 DNS、端口和证书。')
     values['AUDIT_DOMAIN'] = ask('审计域名（例如 audit.example.com）', domain, current=values.get('AUDIT_DOMAIN'))
+    certificates = ingress(folder, values)
+    network.check_ports(values, previous)
     values.setdefault('PG_ROOT_PASSWORD',secrets.token_hex(32))
     values.setdefault('PG_APP_PASSWORD',secrets.token_hex(32))
     proxy_token(values)
@@ -179,9 +223,26 @@ def configure(folder):
                 settings[key] = ask(prompt,check,key.endswith(('PASSWORD','TOKEN','KEY')),settings.get(key))
             if label == 'AI':
                 settings['AI_ENABLED'] = True
+    if certificates:
+        tls = folder / 'tls'
+        if tls.is_symlink():
+            raise SystemExit('回源证书目录不能是符号链接')
+        tls.mkdir(mode=0o700, exist_ok=True)
+        tls.chmod(0o700)
+        old = tls / network.certificate_bundle(values) if values.get('IA_TLS_BUNDLE') else None
+        unchanged = (old and all((old / name).is_file() and (old / name).read_text(encoding='utf8') == body
+                                for name, body in zip(('origin.crt', 'origin.key'), certificates)))
+        if not unchanged:
+            bundle = 'bundle-' + secrets.token_hex(16)
+            directory = tls / bundle
+            directory.mkdir(mode=0o700)
+            save(directory / 'origin.crt', certificates[0])
+            save(directory / 'origin.key', certificates[1])
+            values['IA_TLS_BUNDLE'] = bundle
     save(env,''.join(f'{k}={v}\n' for k,v in values.items()))
     split_settings(folder, settings)
     save(file,json.dumps(settings),10001)
+    network.summary(values)
 
 
 if __name__ == '__main__':

@@ -107,7 +107,7 @@ const actionPermissions = {
   backup: "backup", remoteBackup: "backup", refreshRemoteBackup: "backup", restoreGuide: "backup",
   purge: "data", policyPage: "settings",
   loadAI: SUPERUSER, integration: SUPERUSER, disableIntegration: SUPERUSER,
-  administrators: SUPERUSER, createAdministrator: SUPERUSER, editAdministrator: SUPERUSER, deleteAdministrator: SUPERUSER,
+  operations: SUPERUSER, administrators: SUPERUSER, createAdministrator: SUPERUSER, editAdministrator: SUPERUSER, deleteAdministrator: SUPERUSER,
 };
 const formPermissions = {
   pair: "nodes", rebind: "nodes", rename: "nodes", interval: "nodes", revoke: "nodes",
@@ -197,6 +197,32 @@ function failure(e) {
     $("#modal .error").hidden = false;
     $("#modal .error").scrollIntoView({block:"nearest"});
   } else toast(e.message);
+}
+// The revision belongs to the displayed form, not a submit-time dashboard read.
+async function postNodeAction(f, route, payload, revision = f.nodeRevision) {
+  let conflict;
+  if (typeof revision !== "string" || !revision) {
+    conflict = Error("主控未提供节点版本，本次操作未提交。");
+  } else {
+    try {
+      return await api(route, {...payload, node_revision: revision});
+    } catch (err) {
+      if (err.status !== 409) throw err;
+      conflict = err;
+    }
+  }
+  if (modal.open && f.isConnected) {
+    // Keep the stale confirmation visible but prevent another submission.
+    f.inert = true;
+    const reopen = document.createElement("button");
+    reopen.type = "button";
+    reopen.textContent = "关闭并刷新";
+    reopen.onclick = () => modal.close();
+    $("#modal .error").after(reopen);
+    reopen.focus({preventScroll: true});
+  }
+  const message = conflict.status === 409 ? "节点状态已变更或操作发生冲突，本次请求未执行。" : conflict.message;
+  throw Object.assign(Error(message + "请刷新并检查最新状态，再重新打开表单确认。", {cause: conflict}), {status: conflict.status});
 }
 async function refresh() {
   const id = ++seq;
@@ -814,7 +840,9 @@ function editMaintenance(n, r = null) {
       <div class="row annotation-heading"><button type="submit" class="primary">保存暂停</button><button type="submit" value="clear" formnovalidate ${admin || adminUnknown ? "" : 'disabled title="此范围没有活动的管理员暂停"'}>清除管理员暂停</button></div>
       <small>清除只移除此范围的管理员暂停，不移除解封保护。${adminUnknown ? "当前主控未单列管理员暂停；如有重叠，仍可单独清除。" : ""}</small>
     </form>`);
-  $("#maintenance-form").annotationIdentity = identity;
+  const f = $("#maintenance-form");
+  f.annotationIdentity = identity;
+  f.nodeRevision = n.revision;
 }
 function editInstanceMeta(n, r) {
   const identity = instanceAnnotationIdentity(n, r), reason = annotationReason(Object.hasOwn(r, "meta"), identity);
@@ -827,7 +855,9 @@ function editInstanceMeta(n, r) {
     <small>仅保存在主控，不发送给 Agent、AI 或通知服务。标签不是处置豁免。全部留空并保存即可清除。</small>
     <div class="row"><button type="submit" class="primary">保存标签与备注</button></div>
   </form>`);
-  $("#instance-meta-form").annotationIdentity = identity;
+  const f = $("#instance-meta-form");
+  f.annotationIdentity = identity;
+  f.nodeRevision = n.revision;
 }
 // Match the backend's printable-text rule, with Unicode code points as the length unit.
 const validAnnotationText = (text, max) => [...text].length <= max && !/[\p{C}\p{Z}]/u.test(text.replaceAll(" ", ""));
@@ -861,7 +891,7 @@ async function submitAnnotation(f, submitter) {
     const r = identity.target === null ? null : n.instances.find(r => target(r) === identity.target && uuidForAnnotation(r.uuid) === identity.uuid);
     if (identity.target !== null && (!r || !instanceAnnotationIdentity(n, r))) throw Error("实例已不存在、身份已变更或不唯一，请重新选择。");
     if (!Object.hasOwn(r || n, maintenance ? "maintenance" : "meta")) throw Error("当前主控未提供此功能。");
-    await api(maintenance ? "maintenance" : "instance-meta", payload);
+    await postNodeAction(f, maintenance ? "maintenance" : "instance-meta", payload);
     if (!state || !f.isConnected) return;
     modal.close();
     await refresh();
@@ -966,7 +996,9 @@ async function confirmControl(identity) {
     <p>${identity.action === "ban" ? "封禁可能影响容器业务。" : "仅请求解除由 Agent 管理的封禁。"} 请求由 Agent 异步处理，以后续状态为准。</p>
     <form id="container-control-form"><label>请输入完整的项目/名称确认<input name="confirm" required autocomplete="off" spellcheck="false" placeholder="${esc(identity.target)}"></label>
     <button class="${identity.action === "ban" ? "danger" : "primary"}">确认${label}</button></form>`);
-  $("#container-control-form").controlRequest = identity;
+  const f = $("#container-control-form");
+  f.controlRequest = identity;
+  f.nodeRevision = current.revision;
 }
 async function submitControl(f, button, confirmation) {
   const identity = f.controlRequest;
@@ -984,7 +1016,7 @@ async function submitControl(f, button, confirmation) {
     // Until a fresh dashboard is received, don't allow controls on the stale snapshot.
     dashboardReady = false;
     render();
-    await api("control", { ...identity, confirm: confirmation });
+    await postNodeAction(f, "control", { ...identity, confirm: confirmation });
     if (f.isConnected) modal.close();
     await refresh();
     toast("控制请求已提交，等待 Agent 确认。请查看最新处置状态。");
@@ -1273,6 +1305,7 @@ function confirmRemoteBackup(n, r) {
       <button type="submit" class="${running ? "danger" : "primary"}">提交备份请求</button></form>`);
   const f = $("#remote-backup-form");
   f.backupIntent = {identity, running};
+  f.nodeRevision = n.revision;
   f.elements.confirm.focus();
 }
 function findRemoteBackupInstance(dashboard, identity) {
@@ -1332,13 +1365,13 @@ async function submitRemoteBackup(f) {
     }
     validate();
     posted = true;
-    const summary = await api("backup/request", {...identity, confirm: identity.target, allow_stop: running});
+    const summary = await postNodeAction(f, "backup/request", {...identity, confirm: identity.target, allow_stop: running});
     if (!active()) return;
     r.remote_backup = summary;
     openUpdatedBackupDetail(fresh, n, i);
     toast("主控已返回请求状态；请查看最近记录。");
   } catch (err) {
-    if (active()) failure(posted ? Error(`未能确认请求结果：${err.message}。请关闭窗口并刷新备份状态后再决定是否重试。`) : err);
+    if (active()) failure(posted && !f.inert && err.status !== 403 ? Error(`未能确认请求结果：${err.message}。请关闭窗口并刷新备份状态后再决定是否重试。`) : err);
   } finally {
     b.disabled = posted;
     b.textContent = posted ? "请查看备份状态" : "提交备份请求";
@@ -1658,6 +1691,7 @@ function editAbusePolicy(n) {
     <label id="abuse-confirm">请输入完整节点名称 <strong>${esc(n.name)}</strong> 确认启用<input name="confirm" autocomplete="off" spellcheck="false" placeholder="${esc(n.name)}"></label><button type="submit" class="primary">保存策略</button></form>`);
   const f = $("#abuse-policy-form"), enabled = f.elements.enabled, confirm = f.elements.confirm, b = f.querySelector('button[type="submit"]');
   f.abuseNode = { id: n.id, name: n.name };
+  f.nodeRevision = n.revision;
   function sync() {
     $("#abuse-confirm").hidden = !enabled.checked;
     confirm.required = enabled.checked;
@@ -1693,7 +1727,7 @@ async function submitAbusePolicy(f) {
   controls.forEach(x => x.disabled = true);
   b.textContent = "保存中…";
   try {
-    await api("abuse/policy", {id, policy, confirm});
+    await postNodeAction(f, "abuse/policy", {id, policy, confirm});
     if (f.isConnected) modal.close();
     toast("策略已保存 · 观察窗口已重置");
     await refresh();
@@ -1796,7 +1830,8 @@ function inspectionReason(n, r, dashboard = state) {
 }
 function targets() {
   return state.nodes.flatMap(n => n.online ? n.instances.filter(r => r.status === "Running").map(r => ({
-    id: n.id, target: target(r), uuid: r.uuid, label: n.name + " · " + target(r), reason: inspectionReason(n, r),
+    id: n.id, target: target(r), uuid: r.uuid, revision: n.revision,
+    label: n.name + " · " + target(r), reason: inspectionReason(n, r),
   })) : []);
 }
 const processPrivacy = "进程审计仅向配置的模型发送进程名、可执行文件 basename、PID、已脱敏的端口与连接统计和规则标记；不发送原始参数、路径、IP、环境变量或业务文件。";
@@ -1870,7 +1905,7 @@ async function submitReview(f) {
       const reason = inspectionReason(n, r, fresh);
       if (reason) throw Error(reason + " 请尝试 sudo iaudit update / sudo iaudit inspection-enable 后重新上报。");
       paint("正在创建进程取证请求", "等待 Agent 确认…", "waiting");
-      job = await api("inspection", { id: t.id, target: t.target, uuid: t.uuid });
+      job = await postNodeAction(f, "inspection", { id: t.id, target: t.target, uuid: t.uuid }, t.revision);
       if (!active()) return;
       if (typeof job.id !== "string" || !job.id) throw Error("主控未返回有效的取证请求 ID。" );
       const jobId = job.id, started = Date.now();
@@ -1907,8 +1942,7 @@ async function submitReview(f) {
   } catch (err) {
     if (!active()) return;
     paint(analyzing ? "报告生成请求失败" : "采集流程未完成", analyzing ? "若主控已保存证据或失败报告，可关闭后前往 AI 审计查看。" : "未提交 AI 审计；没有自动改用指标快照。", "failure");
-    error.textContent = err.message;
-    error.hidden = false;
+    failure(err);
   } finally {
     f.busy = false;
     inputs.forEach(x => x.disabled = false);
@@ -2350,7 +2384,74 @@ function settings() {
     (full ? `<section class="card row administrator-toolbar"><div><h2>管理员账号</h2><small>添加、删除管理员，或编辑权限和重置密码。</small></div><div class="spacer"></div>${btn("管理账号", "administrators", "", "primary")}</section>` : "") +
     (hasPermission("settings") ? systemSettings(c) : "") +
     (full ? integrationSettings(c) : "") + dataSettings(c) +
-    `<section class="card">${head("最近操作")}${state.logs.map((r) => `<div class="line row"><small>${date(r.ts)}</small>${esc(r.action)}</div>`).join("") || empty("暂无操作记录")}</section>`;
+    `<section class="card"><div class="row operations-toolbar"><h2>最近操作</h2><div class="spacer"></div>${btn("统一操作记录", "operations")}</div>${state.logs.map((r) => `<div class="line row"><small>${date(r.ts)}</small>${esc(r.action)}</div>`).join("") || empty("暂无操作记录")}</section>`;
+}
+
+
+const operationActions = new Map([
+  ["rebind", "重新绑定节点"], ["pair", "生成配对码"], ["pair/cancel", "取消配对码"],
+  ["node/rename", "重命名节点"], ["node/interval", "修改采集周期"], ["node/revoke", "撤销节点"],
+  ["maintenance", "修改维护暂停"], ["instance-meta", "编辑实例标签与备注"], ["abuse/policy", "修改自动处置策略"],
+  ["control/ban", "请求封禁"], ["control/unban", "请求解封"], ["backup/request", "请求容器备份"],
+  ["inspection", "请求进程取证"], ["ack", "确认事件"], ["settings", "修改系统设置"],
+  ["purge", "清理数据"], ["integrations", "操作外部服务配置"],
+  ["administrators/create", "添加管理员"], ["administrators/update", "修改管理员"], ["administrators/delete", "删除管理员"],
+  ["audit", "请求 AI 审计"], ["backup", "备份主控"], ["root/passwd", "重置主控管理员密码"],
+]);
+const operationOutcomes = new Map([
+  ["applied", ["已应用", ""]], ["queued", ["已排队", "warn"]],
+  ["failed", ["请求失败", "red"]], ["rejected", ["已拒绝", "red"]],
+]);
+const operationJobStatuses = new Map([
+  ["pending", ["待下发", "warn"]], ["delivered", ["已交付 · 等待回执", "warn"]],
+  ["sent", ["已交付 · 等待回执", "warn"]], ["claimed", ["已领取", "warn"]],
+  ["succeeded", ["执行成功", ""]], ["failed", ["执行失败", "red"]],
+  ["expired", ["已过期", "warn"]], ["cancelled", ["已取消", "gray"]],
+  ["uncertain", ["结果不确定", "warn"]], ["unknown", ["未知状态", "warn"]],
+]);
+const operationValue = value => value == null || value === "" ? "—" : esc(value);
+const operationTime = value => value === 0 ? "—" : Number.isFinite(value) ? esc(date(value)) : operationValue(value);
+const operationBadge = (labels, value) => value == null || value === "" ? "—" : tag(...(labels.get(value) || [value, "gray"]));
+function operationTable(records) {
+  if (!records.length) return empty("暂无统一操作记录");
+  return `<div class="scroll" tabindex="0" role="region" aria-label="操作记录表格，可横向滚动"><table class="operations-table">
+    <thead><tr><th scope="col">提交时间 / 记录</th><th scope="col">操作者</th><th scope="col">操作</th><th scope="col">节点 / 目标</th><th scope="col">请求结果</th><th scope="col">Agent 作业现态</th><th scope="col">完成时间</th></tr></thead>
+    <tbody>${records.map(r => {
+      const action = operationActions.get(r.action);
+      const jobHint = r.status === "expired" ? "过期不代表未执行，请核对实际结果。" :
+        ["uncertain", "unknown"].includes(r.status) ? "请在节点上人工核对。" : "";
+      return `<tr><td>${operationTime(r.ts)}${r.id != null ? `<small>记录 #${esc(r.id)}</small>` : ""}</td>
+        <td>${operationValue(r.actor)}</td><td>${action ? `${esc(action)}<small>${esc(r.action)}</small>` : operationValue(r.action)}</td>
+        <td>${operationValue(r.node_name || (r.node == null ? null : "#" + r.node))}${r.target != null ? `<small>目标：${operationValue(r.target)}</small>` : ""}</td>
+        <td>${operationBadge(operationOutcomes, r.outcome)}</td>
+        <td>${operationBadge(operationJobStatuses, r.status)}${jobHint ? `<small>${esc(jobHint)}</small>` : ""}${r.job != null ? `<small>作业：${operationValue(r.job)}</small>` : ""}</td>
+        <td>${operationTime(r.finished)}</td></tr>`;
+    }).join("")}</tbody></table></div>`;
+}
+async function loadOperations() {
+  if (!hasPermission(SUPERUSER)) return;
+  if (!$("#operation-records")) {
+    showDetail("统一操作记录", "请求结果与 Agent 作业现态独立显示；排队、下发或领取不代表执行成功。",
+      `${btn(icon("refresh", 15) + " 刷新记录", "operations")}<div id="operation-records"></div>`, {readOnly: true});
+  }
+  const panel = $("#operation-records"), button = $("#modal [data-action=operations]");
+  const active = () => modal.open && panel.isConnected && hasPermission(SUPERUSER);
+  button.disabled = true;
+  $("#modal .error").hidden = true;
+  panel.innerHTML = '<p role="status">正在读取操作记录…</p>';
+  try {
+    const reply = await api("operations");
+    if (!active()) return;
+    if (!Array.isArray(reply?.operations)) throw Error("主控未返回有效的操作记录列表。");
+    panel.innerHTML = operationTable(reply.operations);
+  } catch (err) {
+    if (active()) {
+      panel.replaceChildren();
+      failure(err);
+    }
+  } finally {
+    button.disabled = false;
+  }
 }
 
 const lastSuperuser = (listing, account) => account?.superuser === true &&
@@ -2442,10 +2543,11 @@ async function submitAdministrator(f) {
     f.busy = submit.disabled = back.disabled = false;
   }
 }
-function form(name, title, body, submit) {
+function form(name, title, body, submit, nodeSnapshot) {
   show(
     `<h2>${title}</h2><form id="${name}">${body}<button class="primary">${submit}</button></form>`,
   );
+  if (nodeSnapshot) $(`#${name}`).nodeRevision = nodeSnapshot.revision;
 }
 function theme(dark) {
   document.documentElement.dataset.theme = dark ? "dark" : "light";
@@ -2479,8 +2581,9 @@ modal.onclose = () => {
   if (modal.open) return; // Ignore a queued close event after another detail has opened.
   modal.removeAttribute("data-backdrop-dismiss");
   detailBackdropDown = false;
+  const staleForm = $("#modal form[inert]");
   $("#modal").replaceChildren();
-  if (state && (page === "agents" || page === "nodes")) refresh();
+  if (state && (staleForm || page === "agents" || page === "nodes")) refresh();
 };
 document.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-action]");
@@ -2495,6 +2598,9 @@ document.addEventListener("click", async (e) => {
       case "logout":
         await api("logout", {});
         location.reload();
+        return;
+      case "operations":
+        await loadOperations();
         return;
       case "administrators":
         await loadAdministrators();
@@ -2614,10 +2720,10 @@ document.addEventListener("click", async (e) => {
         return;
       }
       case "rename":
-        form("rename", "重命名节点", `<input type="hidden" name="id" value="${n.id}"><label>新名称<input name="name" value="${esc(n.name)}" maxlength="48" required></label><small>不改变历史记录和令牌。尚未使用的重新绑定码会失效。</small>`, "保存名称");
+        form("rename", "重命名节点", `<input type="hidden" name="id" value="${n.id}"><label>新名称<input name="name" value="${esc(n.name)}" maxlength="48" required></label><small>不改变历史记录和令牌。尚未使用的重新绑定码会失效。</small>`, "保存名称", n);
         return;
       case "rebind":
-        form("rebind", "重新绑定", `<input type="hidden" name="id" value="${n.id}"><p>保留节点 ID、周期及历史记录；宿主机资源趋势将在新码兑换后从新时间线开始显示。旧令牌失效，当前快照重置。仅为同一宿主机使用；替换机器请添加新节点。</p><label>输入 ${esc(n.name)} 确认<input name="confirm" required></label>`, "生成重新绑定码");
+        form("rebind", "重新绑定", `<input type="hidden" name="id" value="${n.id}"><p>保留节点 ID、周期及历史记录；宿主机资源趋势将在新码兑换后从新时间线开始显示。旧令牌失效，当前快照重置。仅为同一宿主机使用；替换机器请添加新节点。</p><label>输入 ${esc(n.name)} 确认<input name="confirm" required></label>`, "生成重新绑定码", n);
         return;
       case "cancelPair":
         await api("pair/cancel", state.pending[+id]);
@@ -2636,7 +2742,7 @@ document.addEventListener("click", async (e) => {
           "interval",
           "采集周期 · " + esc(n.name),
           `<input type="hidden" name="id" value="${n.id}"><label>秒（5–300）<input name="interval" type="number" min="5" max="300" value="${n.interval}" required></label><p>下次上报后生效。</p>`,
-          "保存",
+          "保存", n,
         );
         return;
       case "revoke":
@@ -2644,7 +2750,7 @@ document.addEventListener("click", async (e) => {
           "revoke",
           "撤销节点",
           `<input type="hidden" name="id" value="${n.id}"><label>令牌立即失效。请输入 ${esc(n.name)} 确认<input name="confirm" required></label>`,
-          "确认撤销",
+          "确认撤销", n,
         );
         return;
       case "restoreGuide":
@@ -2686,7 +2792,7 @@ document.addEventListener("click", async (e) => {
 document.addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target, formId = f.getAttribute("id");
-  if (formId !== "sign" && !state) return;
+  if (f.inert || (formId !== "sign" && !state)) return;
   if (!hasPermission(formPermissions[formId])) return failure(permissionDenied());
   if (formId === "administrator-form") return submitAdministrator(f);
   if (formId === "remote-backup-form") return submitRemoteBackup(f);
@@ -2699,6 +2805,7 @@ document.addEventListener("submit", async (e) => {
   if (formId === "review") return submitReview(f);
   if (formId === "container-control-form") return submitControl(f, b, d.confirm);
   if (formId === "abuse-policy-form") return submitAbusePolicy(f);
+  if (b.disabled) return;
   b.disabled = true;
   b.textContent = "处理中…";
   try {
@@ -2709,12 +2816,14 @@ document.addEventListener("submit", async (e) => {
         $("#error").textContent = "";
         break;
       case "rename":
-        await api("node", {id: +d.id, name: d.name});
+        await postNodeAction(f, "node", {id: +d.id, name: d.name});
         break;
       case "rebind":
       case "pair": {
         const rebound = formId === "rebind";
-        const res = await api(formId, rebound ? {id: +d.id, confirm: d.confirm} : d);
+        const res = rebound
+          ? await postNodeAction(f, "rebind", {id: +d.id, confirm: d.confirm})
+          : await api("pair", d);
         show(`<h2>${esc(rebound ? d.confirm : d.name)} · 配对码已生成</h2>
           <p>10 分钟内仅可使用一次。${rebound ? "在已安装 Agent 的原被控执行下方命令；若为重装系统，请使用完整安装命令。" : "在被控端以 root 执行安装命令。"}</p>
           ${commandBox(rebound ? "sudo iaudit rebind" : agentCommand(), "pair-install")}
@@ -2729,10 +2838,10 @@ document.addEventListener("submit", async (e) => {
         );
         break;
       case "interval":
-        await api("node", { id: +d.id, interval: +d.interval });
+        await postNodeAction(f, "node", { id: +d.id, interval: +d.interval });
         break;
       case "revoke":
-        await api("node", { id: +d.id, confirm: d.confirm });
+        await postNodeAction(f, "node", { id: +d.id, confirm: d.confirm });
         break;
       case "purge":
         await api("purge", {...f.preview, confirm:d.confirm});
@@ -2743,7 +2852,7 @@ document.addEventListener("submit", async (e) => {
     if (formId !== "sign") toast("操作完成");
   } catch (err) {
     if (formId === "sign") $("#error").textContent = err.message;
-    else failure(err);
+    else if (modal.open && f.isConnected) failure(err);
   } finally {
     b.disabled = false;
     b.textContent = old;

@@ -1,0 +1,41 @@
+{
+    auto_https disable_redirects
+    servers {
+        timeouts {
+            read_header 10s
+            read_body 60s
+            idle 60s
+        }
+    }
+}
+
+https://{$AUDIT_DOMAIN} {
+    tls /run/origin-tls/{$IA_TLS_BUNDLE}/origin.crt /run/origin-tls/{$IA_TLS_BUNDLE}/origin.key
+    encode zstd gzip
+    header {
+        -Server
+        Strict-Transport-Security "max-age=31536000"
+        X-Content-Type-Options nosniff
+        Referrer-Policy no-referrer
+        Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    }
+    handle /api/v1/* {
+        # 8 MiB report ceiling; controller applies smaller per-route limits.
+        request_body {
+            max_size 8388608
+        }
+        reverse_proxy api:9786 {
+            # Preserve Host (including its port). Never forward a client-
+            # supplied scheme or alternate Forwarded authority. Keep 9786
+            # unpublished; set TRUSTED_PROXY_CIDRS at the API for exact peers.
+            header_up X-Forwarded-Proto {scheme}
+            header_up X-IA-Proxy-Token {env.IA_PROXY_TOKEN}
+            header_up -Forwarded
+        }
+    }
+    handle {
+        root * /srv
+        header Cache-Control no-cache
+        file_server
+    }
+}

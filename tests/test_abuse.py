@@ -699,13 +699,17 @@ class AbuseAPI(unittest.TestCase):
                     finally: conn.close()
                 try:
                     p=abuse.default_policy() | {'enabled':True}
-                    request=dict(id=1,policy=p,confirm='node')
+                    with s.connect(api.path) as db:
+                        revision = db.execute('SELECT management_revision FROM nodes WHERE id=1').fetchone()[0]
+                    request=dict(id=1,policy=p,confirm='node',node_revision=revision)
                     post('abuse/policy',request,401,admin=True)
                     post('login',{'username': 'incus', 'password':'test'},200,admin=True)
                     post('abuse/policy',request,401,agent=True)
                     post('abuse/policy',request,401,admin=True,csrf=False)
                     post('abuse/policy',request,400 if demo else 200,admin=True)
-                    post('control',dict(id=1,target='p/ct',uuid=str(uuid4()),action='auto_ban',confirm='p/ct'),400,admin=True)
+                    with s.connect(api.path) as db:
+                        revision = db.execute('SELECT management_revision FROM nodes WHERE id=1').fetchone()[0]
+                    post('control',dict(id=1,node_revision=revision,target='p/ct',uuid=str(uuid4()),action='auto_ban',confirm='p/ct'),400,admin=True)
                 finally:
                     api.shutdown(); thread.join(timeout=5)
 

@@ -1391,3 +1391,10 @@ dialog:has(.detail-scroll) {
 .administrator-permissions legend { padding: 0 4px; color: var(--dim); }
 #modal .administrator-checkbox { display: flex; align-items: center; gap: 8px; }
 #modal .administrator-checkbox input { flex: none; width: auto; margin: 0; }
+
+/* Unified operation history. */
+.operations-toolbar { flex-wrap: wrap; }
+.operations-table { min-width: 720px; white-space: normal; }
+.operations-table td { vertical-align: top; overflow-wrap: anywhere; }
+.operations-table .badge { white-space: normal; }
+#modal form[inert] { opacity: .55; }

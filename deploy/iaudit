@@ -33,6 +33,11 @@ agent_compose() {
         dc+=(-f compose.agent.inspection.yaml)
     fi
 }
+controller_compose() {
+    local ingress
+    ingress=$(python3 -B -m deploy.network compose-file "$conf") || return 1
+    dc=(docker compose --env-file "$conf/compose.env" -f compose.yaml -f "$ingress")
+}
 # Serialize local permission changes with manual and remote backup maintenance.
 # This does not lock external Incus writers; the operator must pause those.
 maintenance_lock() {
@@ -81,7 +86,7 @@ case $cmd in
         exit;;
 esac
 case $mode in
-    controller) dc=(docker compose --env-file "$conf/compose.env" -f compose.yaml) ;;
+    controller) controller_compose ;;
     docker) agent_compose;;
     native) ;;
     *) echo '无效安装模式'; exit 1 ;;
@@ -292,11 +297,7 @@ case $cmd in
         if [[ $mode == controller ]]; then
             "${dc[@]}" exec -T api python -c 'import urllib.request;print(urllib.request.urlopen("http://127.0.0.1:9786/healthz").status)'
             "${dc[@]}" exec -T postgres pg_isready -U postgres -d incusaudits
-            domain=$(sed -n 's/^AUDIT_DOMAIN=//p' "$conf/compose.env")
-            python3 - "$domain" <<'PY'
-import sys,urllib.request
-print('HTTPS',urllib.request.urlopen('https://'+sys.argv[1]+'/',timeout=12).status)
-PY
+            python3 -B -m deploy.network probe "$conf"
         else
             host=$(python3 -B agent.py --probe)
             actual=$host
@@ -329,7 +330,9 @@ PY
                 echo '管理员密码已更新。';;
             config)
                 python3 -B -m deploy.wizard "$conf"
-                "${dc[@]}" up -d --force-recreate --wait --no-deps api frontend;;
+                controller_compose
+                "${dc[@]}" up -d --force-recreate --wait --no-deps api frontend
+                python3 -B -m deploy.network summary "$conf";;
             backup)
                 dest=/var/backups/incus-audits
                 install -m 700 -d "$dest"

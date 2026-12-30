@@ -36,7 +36,8 @@ def smoke():
             call('login', {'username': 'incus', 'password': password})
             code = call('pair', {'name': 'smoke'})['code']
             key = agent.post(origin, '/api/v1/enroll', code, {})['token']
-            call('node', {'id': 1, 'interval': 5})
+            revision = call('dashboard')['nodes'][0]['revision']
+            call('node', {'id': 1, 'interval': 5, 'node_revision': revision})
             call('settings', {'disk': 1})
             sampler = agent.Sampler()
             for i in range(2):
@@ -57,7 +58,7 @@ def smoke():
             if board['events']:
                 call('ack', {'id': board['events'][0]['id']})
                 assert call('dashboard')['events'][0]['ack']
-            call('node', {'id': 1, 'confirm': 'smoke'})
+            call('node', {'id': 1, 'confirm': 'smoke', 'node_revision': node['revision']})
             assert not call('dashboard')['nodes']
             print('PASS: paired, sampled twice, reported, checked events, revoked')
         finally:

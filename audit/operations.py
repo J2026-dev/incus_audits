@@ -1,0 +1,215 @@
+"""Minimal administrative operation history, independent of the work queues.
+
+Call record() with the authenticated username (or 'root') and, optionally,
+known display identifiers, never raw request values or exception messages.
+The caller owns authorization and the transaction. Call maintain() in the
+same write transaction just before the normal job-table maintenance.
+"""
+import re
+
+
+LIMIT = 100
+RETENTION = 90 * 86400
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS operations (
+    id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, actor TEXT NOT NULL,
+    action TEXT NOT NULL, node INTEGER, node_name TEXT, target TEXT, job TEXT,
+    outcome TEXT NOT NULL CHECK (outcome IN ('applied','queued','failed','rejected')),
+    job_status TEXT, job_finished INTEGER
+);
+CREATE INDEX IF NOT EXISTS operations_latest ON operations(ts DESC,id DESC);
+CREATE INDEX IF NOT EXISTS operations_job ON operations(job) WHERE job IS NOT NULL;
+'''
+
+# Browser mutations only. In particular, agent callbacks, reads, and sign-in
+# attempts do not provide action names or an authenticated audit actor here.
+_JOB_ACTIONS = {
+    'commands': ('control', 'control/ban', 'control/unban'),
+    'inspection_jobs': ('inspection',),
+    'remote_backup_jobs': ('backup/request',),
+}
+_ACTION_TABLE = {action: table for table, actions in _JOB_ACTIONS.items() for action in actions}
+ACTIONS = frozenset({
+    'administrators', 'administrators/create', 'administrators/update', 'administrators/delete',
+    'integrations', 'pair', 'rebind', 'pair/cancel', 'node', 'node/rename', 'node/interval',
+    'node/revoke', 'ack', 'settings', 'audit', 'backup', 'maintenance', 'instance-meta',
+    'abuse/policy', 'purge', 'root/passwd',
+}).union(_ACTION_TABLE)
+_OUTCOMES = frozenset({'applied', 'queued', 'failed', 'rejected'})
+_TERMINAL = ('succeeded', 'failed', 'cancelled', 'expired', 'uncertain')
+_RESULT_STATES = {
+    'commands': ('succeeded', 'failed'),
+    # Identity/state changes can still invalidate a successful inspection.
+    'inspection_jobs': ('failed',),
+    'remote_backup_jobs': ('succeeded', 'failed', 'uncertain'),
+}
+_ACTOR = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,31}')
+_JOB_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+_NIL_JOB = '00000000-0000-0000-0000-000000000000'
+
+
+def _label(value, limit):
+    if isinstance(value, str) and 0 < len(value) <= limit and value.isprintable() and value.strip() == value:
+        return value
+    return None
+
+
+def _node_id(value):
+    return value if type(value) is int and 0 < value <= 2**53 else None
+
+
+def _job_id(value):
+    if isinstance(value, str) and len(value) == 36:
+        value = value.lower()
+        if _JOB_ID.fullmatch(value) and value != _NIL_JOB:
+            return value
+    return None
+
+
+def record(db, ts, actor, action, *, node=None, node_name=None, target=None, job=None, outcome='applied'):
+    """Append one operation. Actions use route names relative to /api/v1/."""
+    if not isinstance(actor, str) or not _ACTOR.fullmatch(actor):
+        raise ValueError('Invalid operation actor')
+    if not isinstance(action, str):
+        raise ValueError('Invalid operation action')
+    action = action.removeprefix('/api/v1/')
+    if action not in ACTIONS:
+        raise ValueError('Invalid operation action')
+    if not isinstance(outcome, str) or outcome not in _OUTCOMES:
+        raise ValueError('Invalid operation outcome')
+    if type(ts) is not int or not 0 <= ts < 2**63:
+        raise ValueError('Invalid operation timestamp')
+    job = _job_id(job) if outcome == 'queued' and action in _ACTION_TABLE else None
+    db.execute('INSERT INTO operations(ts,actor,action,node,node_name,target,job,outcome) VALUES(?,?,?,?,?,?,?,?)',
+               (ts, actor, action, _node_id(node), _label(node_name, 48), _label(target, 257), job, outcome))
+
+
+def _placeholders(values):
+    return ','.join('?' for _ in values)
+
+
+def _job_match(table):
+    # Only internally enumerated tables/actions are used in SQL. Job UUIDs are
+    # scoped to a table and, if recorded, to the node, target and command kind.
+    actions = _placeholders(_JOB_ACTIONS[table])
+    match = (f"o.job IS NOT NULL AND j.id=o.job AND o.outcome='queued' AND o.action IN ({actions}) "
+             'AND (o.node IS NULL OR j.node=o.node) AND (o.target IS NULL OR j.target=o.target)')
+    if table == 'commands':
+        match += " AND j.action IN ('ban','unban') AND (o.action='control' OR o.action='control/' || j.action)"
+    return match
+
+
+def _live_status(row, table, ts):
+    status = row['status']
+    if status == 'pending':
+        if row['expires'] <= ts:
+            # No result was recorded by expiry. A sent command might still
+            # acknowledge within its grace window; a future read can change.
+            return 'expired', row['expires']
+        return ('sent' if row['delivered'] is not None else 'pending'), None
+    if status == 'claimed' and table == 'remote_backup_jobs' and row['claimed'] is not None:
+        from .remote_backup import RESULT_SECONDS
+        deadline = row['claimed'] + RESULT_SECONDS
+        return ('uncertain', deadline) if deadline <= ts else ('claimed', None)
+    if status in _TERMINAL and row['finished'] is not None:
+        return status, row['finished']
+    return 'unknown', None
+
+
+def listing(db, ts):
+    """Return the newest retained operations; status/finished describe jobs only."""
+    items = {}
+    for row in db.execute('SELECT id,ts,actor,action,node,node_name,target,job,outcome,job_status,job_finished '
+                          'FROM operations WHERE ts>? ORDER BY ts DESC,id DESC LIMIT ?', (ts - RETENTION, LIMIT)):
+        item = dict(row)
+        cached_status, cached_finished = item.pop('job_status'), item.pop('job_finished')
+        if item['outcome'] == 'queued':
+            item.update(status=cached_status or 'unknown', finished=cached_finished)
+        else:
+            item.update(status=None, finished=None)
+        items[item['id']] = item
+
+    for table, actions in _JOB_ACTIONS.items():
+        ids = [item['id'] for item in items.values() if item['job'] and item['action'] in actions]
+        if not ids:
+            continue
+        placeholders = _placeholders(ids)
+        delivery = ('j.claimed, NULL AS delivered' if table == 'remote_backup_jobs'
+                    else 'NULL AS claimed, j.delivered')
+        for row in db.execute(f'SELECT o.id,j.status,j.expires,j.finished,{delivery} FROM operations o '
+                              f'JOIN {table} j ON {_job_match(table)} WHERE o.id IN ({placeholders})', (*actions, *ids)):
+            status, finished = _live_status(row, table, ts)
+            items[row['id']].update(status=status, finished=finished)
+    return {'operations': list(items.values())}
+
+
+def _preserve(db, ts, table, condition, params, *, expire_pending=False):
+    status = "CASE WHEN j.status='pending' THEN 'expired' ELSE j.status END" if expire_pending else 'j.status'
+    finished = "CASE WHEN j.status='pending' THEN j.expires ELSE j.finished END" if expire_pending else 'j.finished'
+    # The predicate only selects known finish times. Only changed entries are
+    # written, including when several audit requests reference the same job.
+    db.execute(f'''UPDATE operations AS o SET job_status={status},job_finished={finished}
+                   FROM {table} j WHERE {_job_match(table)} AND o.ts>? AND ({condition})
+                   AND (o.job_status IS NULL OR o.job_status<>{status}
+                        OR o.job_finished IS NULL OR o.job_finished<>{finished})''',
+               (*_JOB_ACTIONS[table], ts - RETENTION, *params))
+
+
+def preserve_node(db, ts, node):
+    """Save observed terminal results before rebind/enroll/revoke clears a node.
+
+    Pass the node ID and call in the same write transaction, immediately before
+    deleting its jobs. Missing and in-flight jobs do not acquire a result.
+    """
+    if _node_id(node) is None:
+        return
+    condition = f'j.node=? AND j.finished IS NOT NULL AND j.status IN ({_placeholders(_TERMINAL)})'
+    for table in _JOB_ACTIONS:
+        _preserve(db, ts, table, condition, (node, *_TERMINAL))
+
+
+def preserve_result(db, ts, action, job):
+    """Save an immutable result after the authenticated agent handler accepts it.
+
+    Pass the enqueue action (control, inspection, or backup/request) and the
+    result's job UUID in the same transaction. Repeated calls don't rewrite
+    known results. Successful inspections are deferred until job cleanup.
+    """
+    action = action.removeprefix('/api/v1/') if isinstance(action, str) else None
+    table = _ACTION_TABLE.get(action)
+    job = _job_id(job)
+    if table is None or job is None:
+        return
+    states = _RESULT_STATES[table]
+    condition = f'j.id=? AND j.finished IS NOT NULL AND j.status IN ({_placeholders(states)})'
+    params = (job, *states)
+    if action in ('control/ban', 'control/unban'):
+        condition += ' AND j.action=?'
+        params += (action.split('/')[1],)
+    _preserve(db, ts, table, condition, params)
+
+
+def snapshot_jobs(db, ts):
+    """Copy only statuses that normal cleanup is about to discard.
+
+    Run immediately before that cleanup, in the same write transaction. This
+    avoids freezing mutable results early (e.g. inspection success can still
+    be cancelled). No job row or dispatch state is copied or modified.
+    """
+    from . import control, inspection, remote_backup
+
+    for table, retention, comparison in (
+        ('commands', control.RETENTION, '<'),
+        ('inspection_jobs', inspection.RETENTION, '<='),
+        ('remote_backup_jobs', remote_backup.HISTORY_SECONDS, '<'),
+    ):
+        cutoff = ts - retention
+        _preserve(db, ts, table, f"(j.status IN ({_placeholders(_TERMINAL)}) AND j.finished{comparison}?) "
+                  f"OR (j.status='pending' AND j.expires<=? AND j.expires{comparison}?)",
+                  (*_TERMINAL, cutoff, ts, cutoff), expire_pending=True)
+
+
+def maintain(db, ts):
+    """Prune the 90-day window and snapshot jobs before their normal cleanup."""
+    db.execute('DELETE FROM operations WHERE ts<=?', (ts - RETENTION,))
+    snapshot_jobs(db, ts)

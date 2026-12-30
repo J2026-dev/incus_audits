@@ -496,15 +496,17 @@ class Contract(unittest.TestCase):
                 trends = req('/api/v1/host-history',200,dict(node=1,hours=1))
                 self.assertEqual(trends['samples'], 1)
                 req('/api/v1/host-history',400,dict(node=9,hours=1))
-                meta = dict(node=1,target='default/ct',uuid=ident,tags=['test'],note='test admin note')
+                meta = dict(node=1,target='default/ct',uuid=ident,tags=['test'],note='test admin note',
+                            node_revision=state['nodes'][0]['revision'])
                 req('/api/v1/instance-meta',400,dict(meta,uuid=str(uuid4())))
                 req('/api/v1/instance-meta',200,meta)
-                hold = dict(node=1,target=None,uuid=None,minutes=20,reason='test hold')
+                hold = dict(node=1,target=None,uuid=None,minutes=20,reason='test hold',
+                            node_revision=req('/api/v1/dashboard',200)['nodes'][0]['revision'])
                 req('/api/v1/maintenance',200,hold)
                 node = req('/api/v1/dashboard',200)['nodes'][0]
                 self.assertEqual(node['maintenance']['reason'],hold['reason'])
                 self.assertEqual(node['instances'][0]['meta']['tags'],['test'])
-                req('/api/v1/maintenance',200,dict(hold,minutes=0,reason=''))
+                req('/api/v1/maintenance',200,dict(hold,minutes=0,reason='',node_revision=node['revision']))
                 self.assertIsNone(req('/api/v1/dashboard',200)['nodes'][0]['maintenance'])
                 self.assertEqual(req('/api/v1/pool-history',200,dict(node=1,pool='p1',hours=1))['pressure'], 'unknown')
                 req('/api/v1/purge',400,{'confirm':'wrong'})

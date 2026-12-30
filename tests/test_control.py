@@ -296,6 +296,7 @@ class API(unittest.TestCase):
                 request('login', 200, {'username': 'incus', 'password': 'test'}, admin=True)
                 tokens = [request('enroll', 200, {}, token=request('pair', 200, {'name': name}, admin=True)['code'])['token']
                           for name in ('one', 'two')]
+                cmd['node_revision'] = request('dashboard', 200, admin=True)['nodes'][-1]['revision']
                 old = dict(report, instances=[dict(project='p', name='ct', status='Running')])
                 self.assertEqual(request('report', 200, old, token=tokens[0]), {'interval': 15})
                 request('control', 400, cmd, admin=True)

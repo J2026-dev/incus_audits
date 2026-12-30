@@ -106,6 +106,7 @@ class Transport(unittest.TestCase):
         self.request('backup/claim', 401, {'ready': True}, admin)
         self.request('backup/claim', 200, {'ready': True}, bearer)
         self.request('backup/request', 401, data, admin | {'Origin': 'https://example.invalid'})
+        data['node_revision'] = self.request('dashboard', 200, headers=admin)[0]['nodes'][0]['revision']
         pending, _ = self.request('backup/request', 200, data, admin)
         response, _ = self.request('backup/claim', 200, {'ready': True}, bearer)
         self.assertEqual(response['job']['id'], pending['id'])
@@ -116,6 +117,59 @@ class Transport(unittest.TestCase):
         self.request('backup/request', 400, data, admin)
         self.request('backup/claim', 401, {'ready': True}, bearer)
         self.request('backup/result', 401, result, bearer)
+
+    def test_operations_authorization_privacy_and_node_revision(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        admin = ADMIN | {'Cookie': self.login().split(';')[0]}
+        self.request('operations', 401)
+        secret = 'not-for-operation-history'
+        self.request('administrators', 200, dict(action='create', username='reader', superuser=False,
+                                                 permissions=[], password=secret), admin)
+        _, cookie = self.request('login', 200, dict(username='reader', password=secret), ADMIN)
+        self.request('operations', 403, headers=ADMIN | {'Cookie': cookie.split(';')[0]})
+        code, _ = self.request('pair', 200, dict(name='testnode'), admin)
+        bearer = {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + code['code']}
+        token, _ = self.request('enroll', 200, {}, bearer)
+        board, _ = self.request('dashboard', 200, headers=admin)
+        ident, revision = board['nodes'][0]['id'], board['nodes'][0]['revision']
+        self.request('node', 409, dict(id=ident, interval=5), admin)
+        writers = Barrier(2)
+
+        def update(cadence):
+            writers.wait(timeout=5)
+            conn = http.client.HTTPConnection('127.0.0.1', self.api.server_port, timeout=10)
+            try:
+                conn.request('POST', '/api/v1/node', json.dumps(dict(id=ident, interval=cadence, node_revision=revision)), admin)
+                response = conn.getresponse()
+                response.read()
+                return response.status
+            finally:
+                conn.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(list(pool.map(update, (6, 7))), [200, 409])
+        board, _ = self.request('dashboard', 200, headers=admin)
+        current = board['nodes'][0]['revision']
+        self.assertNotEqual(current, revision)
+        self.request('node', 409, dict(id=ident, confirm='testnode', node_revision=revision), admin)
+        rebind, _ = self.request('rebind', 200, dict(id=ident, confirm='testnode', node_revision=current), admin)
+        board, _ = self.request('dashboard', 200, headers=admin)
+        issued = board['nodes'][0]['revision']
+        self.assertNotEqual(issued, current)
+        self.request('enroll', 200, {}, bearer | {'Authorization': 'Bearer ' + rebind['code']})
+        self.request('report', 401, dict(instances=[], sampled=store.now()),
+                     bearer | {'Authorization': 'Bearer ' + token['token']})
+        self.request('node', 409, dict(id=ident, interval=11, node_revision=issued), admin)
+        board, _ = self.request('dashboard', 200, headers=admin)
+        self.assertNotIn(board['nodes'][0]['revision'], (issued, current, revision))
+        log, _ = self.request('operations', 200, headers=admin)
+        entries = log['operations']
+        self.assertEqual(sum(x['outcome'] == 'applied' and x['action'] == 'node/interval' for x in entries), 1)
+        self.assertTrue(any(x['outcome'] == 'rejected' and x['action'] == 'node/revoke' for x in entries))
+        self.assertTrue(any(x['actor'] == 'incus' and x['node'] == ident and x['node_name'] == 'testnode' for x in entries))
+        for credential in (secret, code['code'], rebind['code'], token['token'], revision):
+            self.assertNotIn(credential, json.dumps(log))
 
     def test_https_proxy_session_cookie_and_matching_origin(self):
         # Simulate the private TLS-terminating proxy over local HTTP; no external

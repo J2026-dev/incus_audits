@@ -65,10 +65,11 @@ class Wizard(unittest.TestCase):
         for reset in (False, True):
             with (self.subTest(reset=reset), tempfile.TemporaryDirectory() as temp,
                   patch.object(wizard, 'save', side_effect=save) as saved,
-                  patch.object(wizard.subprocess, 'run') as run):
+                  patch.object(wizard.subprocess, 'run') as run,
+                  patch.object(wizard.network, 'check_ports')):
                 folder = Path(temp)
                 tty, logs = StringIO(), StringIO()
-                with (patch('builtins.input', side_effect=['audit.example.com', '', '', '', '']),
+                with (patch('builtins.input', side_effect=['audit.example.com', '', '', '', '', '']),
                       patch.object(wizard, 'getpass', side_effect=['', '']) as prompt,
                       patch('builtins.open', return_value=nullcontext(tty)) as opened,
                       redirect_stdout(logs), redirect_stderr(logs)):
@@ -104,7 +105,7 @@ class Wizard(unittest.TestCase):
                       patch.object(wizard.subprocess, 'run') as run):
                     wizard.reset_password(folder, *supplied)
                 run.assert_called_once_with(
-                    ['docker', 'compose', '--env-file', str(folder / 'compose.env'), '-f', 'compose.yaml',
+                    ['docker', 'compose', '--env-file', str(folder / 'compose.env'), '-f', 'compose.yaml', '-f', 'compose.https.yaml',
                      'exec', '--user', '0', '-T', 'api', 'python', '/app/controller.py',
                      '--reset-admin-password', expected],
                     input=(password + '\n').encode('utf8'), check=True)
@@ -155,8 +156,8 @@ class Wizard(unittest.TestCase):
             sample='not-secret-just-testing'
             def save(path,content,owner=0):
                 path.write_text(content,encoding='utf8')
-            with patch.object(wizard,'save',side_effect=save),patch('builtins.print'):
-                with patch('builtins.input',side_effect=['audit.example.com','bad/name',' Custom-Admin ','y','https://dav.example.com/dav','tester','','']),patch.object(wizard,'getpass',side_effect=[sample,sample,sample]):
+            with patch.object(wizard,'save',side_effect=save),patch('builtins.print'),patch.object(wizard.network,'check_ports'):
+                with patch('builtins.input',side_effect=['audit.example.com','','bad/name',' Custom-Admin ','y','https://dav.example.com/dav','tester','','']),patch.object(wizard,'getpass',side_effect=[sample,sample,sample]):
                     wizard.configure(directory)
                 env=(directory/'compose.env').read_text()
                 self.assertNotIn(sample,env)
@@ -164,7 +165,7 @@ class Wizard(unittest.TestCase):
                 path = directory / 'config.json'
                 initial = json.loads(path.read_text())
                 self.assertEqual(initial['ADMIN_USERNAME'], 'custom-admin')
-                with (patch('builtins.input', side_effect=['', 'd', '', '']),
+                with (patch('builtins.input', side_effect=['', '', 'd', '', '']),
                       patch.object(wizard, 'getpass') as prompt):
                     wizard.configure(directory)
                 prompt.assert_not_called()
@@ -178,7 +179,7 @@ class Wizard(unittest.TestCase):
                 # A legacy hash-only configuration must not prompt for a username.
                 del cfg['ADMIN_USERNAME']
                 path.write_text(json.dumps(cfg))
-                with (patch('builtins.input', side_effect=['', '', '', '']),
+                with (patch('builtins.input', side_effect=['', '', '', '', '']),
                       patch.object(wizard, 'getpass') as prompt):
                     wizard.configure(directory)
                 prompt.assert_not_called()

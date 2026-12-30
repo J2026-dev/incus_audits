@@ -25,6 +25,7 @@ export async function api(name, data) {
     const json = isJSON ? await response.json().catch(() => null) : null;
     const fallback = response.status === 403 ? "当前账号没有此操作的权限。" :
       response.status === 401 ? (name === "login" ? "用户名或密码错误。" : "会话已失效，请重新登录。") :
+      response.status === 409 ? "请求发生冲突。" :
       isJSON ? "操作失败" : "主控 API 不可用，请检查反向代理";
     throw Object.assign(Error(json?.error || fallback), {status: response.status});
   }

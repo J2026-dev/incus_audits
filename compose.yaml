@@ -61,9 +61,6 @@ services:
     environment:
       AUDIT_DOMAIN: ${AUDIT_DOMAIN:?missing domain}
       IA_PROXY_TOKEN: ${IA_PROXY_TOKEN:?missing internal proxy credential; run install upgrade}
-    ports:
-      - "80:80"
-      - "443:443"
     volumes:
       - ./frontend:/srv:ro
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro

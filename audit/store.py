@@ -1,6 +1,6 @@
 """Metric storage, enrollment, rollups and incident lifecycle."""
 from .database import connect, initialize
-from . import administrators, control, inspection, abuse, host_history, pool_history, maintenance, instance_meta, backup_projection, remote_backup
+from . import administrators, control, inspection, abuse, host_history, pool_history, maintenance, instance_meta, backup_projection, remote_backup, operations
 import hashlib
 import ipaddress
 import json
@@ -13,7 +13,7 @@ SCHEMA = '''
 CREATE TABLE IF NOT EXISTS pairing(hash TEXT PRIMARY KEY, name TEXT UNIQUE, expires INTEGER);
 CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY, name TEXT UNIQUE, hash TEXT UNIQUE,
  created INTEGER, seen INTEGER, sampled INTEGER, interval INTEGER DEFAULT 15, version TEXT, arch TEXT,
- snapshot TEXT DEFAULT '[]', host_epoch TEXT, pool_sampled INTEGER, coverage_since INTEGER);
+ snapshot TEXT DEFAULT '[]', host_epoch TEXT, pool_sampled INTEGER, coverage_since INTEGER, management_revision TEXT);
 CREATE TABLE IF NOT EXISTS host_snapshot(node INTEGER PRIMARY KEY, sampled INTEGER, metrics TEXT);
 CREATE TABLE IF NOT EXISTS samples(ts INTEGER, node INTEGER, target TEXT, metrics TEXT);
 CREATE INDEX IF NOT EXISTS samples_time ON samples(ts);
@@ -88,17 +88,19 @@ def now():
 
 def init(path):
     initialize(path, SCHEMA + abuse.SCHEMA + host_history.SCHEMA + pool_history.SCHEMA
-               + maintenance.SCHEMA + instance_meta.SCHEMA + backup_projection.SCHEMA + remote_backup.SCHEMA + administrators.SCHEMA)
+               + maintenance.SCHEMA + instance_meta.SCHEMA + backup_projection.SCHEMA + remote_backup.SCHEMA + administrators.SCHEMA + operations.SCHEMA)
     with connect(path, True) as db:
         # Upgrade existing installations and restored pre-policy snapshots in place.
         for table, column, dtype in [('nodes', 'host_epoch', 'TEXT'), ('nodes', 'pool_sampled', 'BIGINT'), ('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
                                      ('reports', 'node', 'BIGINT'), ('reports', 'evidence', 'TEXT'),
-                                     ('nodes', 'coverage_since', 'BIGINT'),
+                                     ('nodes', 'coverage_since', 'BIGINT'), ('nodes', 'management_revision', 'TEXT'),
                                      ('abuse_observations', 'cadence', 'BIGINT'),
                                      ('abuse_observations', 'prior_sampled', 'BIGINT')]:
             columns = db.execute(f'SELECT * FROM {table} LIMIT 0').description
             if column not in {c[0] for c in columns}:
                 db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {dtype}')
+        for row in db.execute('SELECT id FROM nodes WHERE management_revision IS NULL').fetchall():
+            rotate_node_revision(db, row['id'])
         for row in db.execute('SELECT id,body FROM outbox WHERE kind IS NULL').fetchall():
             match = re.match(r'^[^#]+ #([0-9]{1,18}) · ', row['body'])
             if match:
@@ -150,11 +152,17 @@ def rebind(db, data):
     node = db.execute('SELECT name FROM nodes WHERE id=?', (ident,)).fetchone()
     require(node and node[0] == data.get('confirm'), '请输入完整节点名称确认重新绑定')
     remote_backup.require_no_claim(db, ident)
+    operations.preserve_node(db, now(), ident)
     remote_backup.clear_node(db, ident)
     abuse.clear_node(db, ident)
     control.clear_node(db, ident)
     inspection.clear_node(db, ident)
+    rotate_node_revision(db, ident)
     return pairing_code(db, node[0])
+
+
+def rotate_node_revision(db, ident):
+    db.execute('UPDATE nodes SET management_revision=? WHERE id=?', (secrets.token_hex(16), ident))
 
 
 def pairing_code(db, name):
@@ -174,6 +182,7 @@ def enroll(db, code):
     existing = db.execute('SELECT id FROM nodes WHERE name=?', (row[0],)).fetchone()
     if existing:
         remote_backup.require_no_claim(db, existing[0])
+        operations.preserve_node(db, now(), existing[0])
         remote_backup.clear_node(db, existing[0])
         abuse.clear_node(db, existing[0])
         control.clear_node(db, existing[0])
@@ -186,9 +195,11 @@ def enroll(db, code):
         backup_projection.clear(db, existing[0])
         instance_meta.maintain(db)
         # A new history epoch avoids joining a replacement host to previous data.
+        rotate_node_revision(db, existing[0])
         log(db, '重新绑定，旧令牌已失效 · ' + row[0])
     else:
-        db.execute('INSERT INTO nodes(name,hash,created) VALUES(?,?,?)', (row[0], digest(token), now()))
+        db.execute('INSERT INTO nodes(name,hash,created,management_revision) VALUES(?,?,?,?)',
+                   (row[0], digest(token), now(), secrets.token_hex(16)))
     log(db, '节点配对 · ' + row[0])
     return token
 
@@ -219,6 +230,7 @@ def update_node(db, data):
     else:
         require(data.get('confirm') == row[0], '请输入完整节点名称确认撤销')
         remote_backup.require_no_claim(db, ident)
+        operations.preserve_node(db, now(), ident)
         remote_backup.clear_node(db, ident)
         db.execute('DELETE FROM host_snapshot WHERE node=?', (ident,))
         pool_history.clear_node(db, ident)
@@ -625,6 +637,7 @@ def expire_outbox(db, ts):
 
 def maintain(db):
     ts, cfg = now(), settings(db)
+    operations.maintain(db, ts)
     control.maintain(db, ts)
     inspection.maintain(db, ts)
     remote_backup.maintain(db, ts)
@@ -652,7 +665,7 @@ def records(db, sql, params=()):
 
 def dashboard(db):
     ts = now()
-    nodes = records(db, 'SELECT n.id,n.name,n.seen,n.sampled,n.interval,n.version,n.arch,n.snapshot,h.metrics '
+    nodes = records(db, 'SELECT n.id,n.name,n.seen,n.sampled,n.interval,n.version,n.arch,n.snapshot,h.metrics,n.management_revision AS revision '
                         'FROM nodes n LEFT JOIN host_snapshot h ON h.node=n.id AND n.sampled=h.sampled ORDER BY n.id DESC')
     for node in nodes:
         node.update(online=online(node, ts), instances=json.loads(node.pop('snapshot')),

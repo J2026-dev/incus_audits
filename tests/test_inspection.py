@@ -500,7 +500,9 @@ class API(unittest.TestCase):
                 post('login', 200, dict(username='incus', password='test'))
                 post('report', 200, payload, agent=True)
                 create = dict(id=1, target='p/ct', uuid=uid)
-                post('inspection', 400, create)
+                with s.connect(api.path) as db:
+                    revision = db.execute('SELECT management_revision FROM nodes WHERE id=1').fetchone()[0]
+                post('inspection', 400, dict(create, node_revision=revision))
                 # Even a job pre-seeded into a demo DB must not be dispatched or accepted.
                 with s.connect(api.path, True) as db:
                     job = i.enqueue(db, create)
@@ -559,7 +561,9 @@ class API(unittest.TestCase):
                 request('inspection', 401, create, token=tokens[0])
                 request('inspection', 401, create, admin=True, audit=False)
                 request('inspection', 401, create, admin=True, cross=True)
-                job = request('inspection', 200, create, admin=True)
+                nodes = request('dashboard', 200, admin=True)['nodes']
+                revision = next(node['revision'] for node in nodes if node['id'] == 1)
+                job = request('inspection', 200, dict(create, node_revision=revision), admin=True)
                 request('inspection/status', 401, dict(id=job['id']), token=tokens[0])
                 request('inspection/status', 401, dict(id=job['id']), admin=True, audit=False)
                 self.assertEqual(request('inspection/status', 200, dict(id=job['id']), admin=True), job)

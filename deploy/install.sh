@@ -77,15 +77,6 @@ install -d -m 700 "$conf"
 # Only a fresh install can bootstrap flock in prepare_environment before locking.
 if [[ $role == agent && $agent_locked == no ]]; then lock_agent_install; fi
 if [[ $mode == controller ]]; then
-    if [[ ! -e $conf/mode ]]; then
-        python3 - <<'PY'
-import socket
-for port in (80,443):
-    with socket.socket() as sock:
-        try: sock.bind(('0.0.0.0',port))
-        except OSError: raise SystemExit(f'TCP {port} 已占用，未修改当前 Web 服务。')
-PY
-    fi
     install -d -m 700 -o 10001 -g 10001 "$conf/integrations"
     if [[ $upgrade == no ]]; then
         python3 -B -m deploy.wizard "$conf"
@@ -100,14 +91,14 @@ if [[ $src != "$base" ]]; then
     install -d -m 755 "$base" "$base/deploy"
     install -m 755 install.sh "$base/"
     install -m 755 deploy/{install.sh,prerequisites.sh,iaudit} "$base/deploy/"
-    install -m 644 deploy/{wizard.py,Dockerfile,agent.Dockerfile} "$base/deploy/"
+    install -m 644 deploy/{wizard.py,network.py,Dockerfile,agent.Dockerfile} "$base/deploy/"
     install -m 644 .dockerignore backup_status.py compose*.yaml "$base/"
     if [[ $mode == controller ]]; then
         install -d -m 755 "$base/audit" "$base/frontend"
         install -m 644 controller.py "$base/"
         install -m 644 audit/*.py "$base/audit/"
         install -m 644 frontend/{index.html,style.css,app.js,api.js} "$base/frontend/"
-        install -m 644 deploy/{Caddyfile,init-db.sh} "$base/deploy/"
+        install -m 644 deploy/{Caddyfile,Caddyfile.cloudflare,init-db.sh} "$base/deploy/"
     else
         install -m 644 agent.py agent_inspection.py agent_storage.py agent_storage_meta.py agent_backup.py agent_backup_cli.py remote_backup_worker.py "$base/"
         install -m 644 deploy/incus-audits-agent.service deploy/incus-audits-{storage-meta,remote-backup}.{service,timer} "$base/deploy/"
@@ -194,6 +185,6 @@ if [[ $offer_remote_backup == yes && -t 0 && -t 1 ]]; then
     fi
 fi
 if [[ $mode == controller ]]; then
-    echo "访问 https://$(sed -n 's/^AUDIT_DOMAIN=//p' "$conf/compose.env") · 首次签发需要 DNS 和公网端口正常。"
+    python3 -B -m deploy.network summary "$conf"
 fi
 echo '安装完成。输入 sudo iaudit 查看维护菜单。'
