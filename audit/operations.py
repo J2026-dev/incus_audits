@@ -35,7 +35,7 @@ ACTIONS = frozenset({
     'administrators', 'administrators/create', 'administrators/update', 'administrators/delete',
     'integrations', 'pair', 'rebind', 'pair/cancel', 'node', 'node/rename', 'node/interval',
     'node/revoke', 'node/order', 'ack', 'settings', 'audit', 'backup', 'maintenance', 'instance-meta',
-    'tg/ack', 'tg/mute', 'tg/unmute', 'telegram/schedule', 'abuse/policy', 'purge', 'root/passwd', 'backup/schedule', 'data/clean', 'data/policy',
+    'tg/ack', 'tg/mute', 'tg/unmute', 'telegram/schedule', 'abuse/policy', 'purge', 'root/passwd', 'backup/schedule', 'data/clean', 'data/policy', 'data/downsample/save',
 }).union(_ACTION_TABLE)
 _OUTCOMES = frozenset({'applied', 'queued', 'failed', 'rejected'})
 _TERMINAL = ('succeeded', 'failed', 'cancelled', 'expired', 'uncertain')

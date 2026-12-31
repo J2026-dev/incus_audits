@@ -69,7 +69,8 @@ function dashboard() {
 // This also distinguishes the raw weighted mean (33.33) from bucket mean (25).
 function history(query, mode = 'normal', marker = null) {
   const hours = query.hours, retention = 24;
-  const end = NOW, start = end - Math.min(hours, retention) * 3600, step = 60;
+  const end = mode === 'rollup' ? NOW - 60 : NOW; // Allow a fragment to straddle the left edge.
+  const start = end - Math.min(hours, retention) * 3600, step = mode === 'rollup' ? 3600 : 60;
   const first = Math.floor((start + 300) / step) * step;
   const raw = [
     {ts: first + 5, cpu: 0, memory_pct: 20, disk_pct: 40, rx_rate: 0, tx_rate: 1024, running: 0, instances: 2},
@@ -110,6 +111,8 @@ function history(query, mode = 'normal', marker = null) {
   const data = {node: query.node, hours, start, end, step, retention, interval: 15,
     expected: (end - start) / 15, samples: raw.length, rows, summary,
     first_sample: raw[0]?.ts ?? null, last_sample: raw.at(-1)?.ts ?? null};
+  if (mode !== 'legacy') Object.assign(data, {rollup_samples: mode === 'rollup' ? 2 : 0,
+    rollup_step: mode === 'rollup' ? 3600 : 0, partial_rollup: mode === 'rollup'});
   if (mode === 'legacy') {
     delete data.summary;
     delete data.first_sample;
@@ -159,10 +162,15 @@ async function harness(browser, width = 1440) {
           contentType: name.endsWith('.js') ? 'application/javascript' : name.endsWith('.css') ? 'text/css' : 'text/html'});
       }
       const endpoint = url.pathname.slice('/api/v1/'.length);
-      // Deny by default; POST is allowed only for this existing read-only API.
+      // Deny by default; POST is allowed only for the read-only history fixtures.
       if (endpoint === 'dashboard' && req.method() === 'GET' && !url.search) {
         return await route.fulfill({status: h.auth ? 200 : 401, contentType: 'application/json',
           body: JSON.stringify(h.auth ? h.dash : {error: 'Synthetic unauthenticated session'})});
+      }
+      if (endpoint === 'network' && h.network && req.method() === 'POST' && !url.search) {
+        entry.query = req.postDataJSON();
+        assert.deepEqual(entry.query, {id: 10, target: 'default/synthetic-container', hours: h.network.hours});
+        return await route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify(h.network)});
       }
       if (endpoint !== 'host-history' || req.method() !== 'POST' || url.search) {
         h.violations.push({kind: 'non-readonly-api-blocked', ...entry});
@@ -454,7 +462,7 @@ async function main() {
       await h.open();
       await expect(h.result.locator('.host-history-retention')).toHaveCount(0);
       await h.page.locator('#host-history-range').selectOption('72');
-      await expect(h.result.locator('.host-history-retention')).toContainText('所选 72 小时 超过明细保留范围，仅查询最近 24 小时');
+      await expect(h.result.locator('.host-history-retention')).toContainText('所选 72 小时 超过历史保留范围，仅查询最近 24 小时');
       assert.deepEqual(h.historyRequests().at(-1).query, {node: 10, hours: 72});
       await h.page.locator('#host-history-range').selectOption('6');
       await h.ready();
@@ -570,6 +578,57 @@ async function main() {
         await noOverflow(h.page);
       }, width);
     }
+
+    await test('18-rollup-weighting-and-boundary', async h => {
+      await h.open('rollup');
+      const summary = h.result.locator('.host-history-summary');
+      await expect(summary).toContainText('每桶 1 小时');
+      await expect(summary).toContainText('历史保留 24 小时（含原始采样和汇总）');
+      await expect(summary).toContainText('已计入 2 条低精度汇总样本，最长汇总周期 60 分钟');
+      await expect(summary).toContainText('均值按各指标的有效样本数加权');
+      await expect(summary).toContainText('汇总片段跨越查询起点');
+      await expect(summary).not.toContainText('对端 IP');
+      await expect(h.cards.first()).toContainText('有效采样加权平均');
+      await expect(h.cpu()).toHaveText('33.33%');
+      await expect(h.cards.first().locator('.host-history-extrema b')).toHaveText(['0%', '100%']);
+      await noOverflow(h.page);
+      await h.refresh({mode: 'legacy'});
+      await expect(summary).not.toContainText('低精度汇总样本');
+      await expect(summary).not.toContainText('汇总片段跨越查询起点');
+    }, 390);
+
+    await test('19-only-skipped-fragment', async h => {
+      const data = history({node: 10, hours: 24}, 'empty');
+      h.enqueue({body: {...data, partial_rollup: true}});
+      await h.open();
+      await expect(h.result).toContainText('部分汇总已略过');
+      await expect(h.result).toContainText('所选时段没有可计入的宿主机采样');
+      await expect(h.result).not.toContainText('低精度汇总样本');
+      await expect(h.cards).toHaveCount(0);
+    });
+
+    await test('20-instance-network-rollup-notices', async h => {
+      await h.open();
+      h.network = {hours: 1, retention: 24, step: 900, rollup_step: 300, rollup_samples: 7,
+        partial_rollup: true, rows: [{ts: NOW - 900, samples: 7}]};
+      await h.page.locator('button[data-action=detail]').first().click();
+      const panel = h.page.locator('#network');
+      await expect(panel).toContainText('每 15 分钟一行');
+      await expect(panel).toContainText('已计入 7 条低精度汇总样本，最长汇总周期 5 分钟');
+      await expect(panel).toContainText('较早的对端 IP 仅保留有限摘要');
+      await expect(panel).toContainText('汇总片段跨越查询起点');
+      h.network = {hours: 168, retention: 24, step: 3600, rows: [], rollup_samples: 0,
+        rollup_step: 0, partial_rollup: true};
+      await h.page.locator('#history-range').selectOption('168');
+      await expect(panel).toContainText('所选时段没有可计入的网络采样');
+      await expect(panel).toContainText('部分汇总已略过');
+      await expect(panel).not.toContainText('低精度汇总样本');
+      h.network = {hours: 24, retention: 24, step: 900, rows: []};
+      await h.page.locator('#history-range').selectOption('24');
+      await expect(panel).toContainText('所选时段还没有采样');
+      await expect(panel).not.toContainText('有限摘要');
+      await expect(panel).not.toContainText('部分汇总已略过');
+    });
   } finally {
     await browser.close();
     report.finished = new Date().toISOString();

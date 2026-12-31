@@ -89,12 +89,12 @@ def now():
 
 
 def init(path):
-    from . import data_cleanup, data_retention, notify
+    from . import data_cleanup, data_retention, downsample, notify
 
     initialize(path, SCHEMA + abuse.SCHEMA + host_history.SCHEMA + pool_history.SCHEMA
                + maintenance.SCHEMA + instance_meta.SCHEMA + backup_projection.SCHEMA + remote_backup.SCHEMA
                + remote_restore.SCHEMA + backup_schedules.SCHEMA + administrators.SCHEMA + operations.SCHEMA
-               + data_retention.SCHEMA + data_cleanup.SCHEMA + notify.TG_CAPACITY_SCHEMA)
+               + data_retention.SCHEMA + data_cleanup.SCHEMA + downsample.SCHEMA + notify.TG_CAPACITY_SCHEMA)
     with connect(path, True) as db:
         # Upgrade existing installations and restored pre-policy snapshots in place.
         for table, column, dtype in [('nodes', 'host_epoch', 'TEXT'), ('nodes', 'pool_sampled', 'BIGINT'), ('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
@@ -213,6 +213,7 @@ def enroll(db, code):
         inspection.clear_node(db, existing[0])
         db.execute("UPDATE nodes SET hash=?,created=?,seen=NULL,sampled=NULL,snapshot='[]',arch=NULL,version=NULL,host_epoch=NULL,pool_sampled=NULL,coverage_since=NULL WHERE id=?",
                    (digest(token), now(), existing[0]))
+        db.execute('DELETE FROM downsample_runs WHERE node=?', (existing[0],))
         db.execute('DELETE FROM data_inventory_state WHERE node=?', (existing[0],))
         db.execute('DELETE FROM host_snapshot WHERE node=?', (existing[0],))
         pool_history.clear_node(db, existing[0])
@@ -269,6 +270,8 @@ def update_node(db, data):
         db.execute('DELETE FROM nodes WHERE id=?', (ident,))
         db.execute('DELETE FROM node_retention WHERE node=?', (ident,))
         db.execute('DELETE FROM data_retention_runs WHERE scope_node=?', (ident,))
+        db.execute('DELETE FROM downsample_policy WHERE scope_node=?', (ident,))
+        db.execute('DELETE FROM downsample_runs WHERE node=?', (ident,))
         db.execute('DELETE FROM data_inventory_state WHERE node=?', (ident,))
         maintenance.clear_node(db, ident)
         backup_projection.clear(db, ident)
@@ -787,68 +790,67 @@ def network(db, data):
     ident, target = number(data['id']), text(data['target'], 257)
     hours = number(data['hours'])
     require(hours in (1, 24, 168, 336))
-    node = db.execute('SELECT snapshot FROM nodes WHERE id=?', (ident,)).fetchone()
+    from . import rollups
+    node = db.execute('SELECT snapshot,host_epoch FROM nodes WHERE id=?', (ident,)).fetchone()
     require(node, '节点已撤销')
     snapshot = next((r for r in json.loads(node[0]) if r['project'] + '/' + r['name'] == target), {})
-    if not snapshot:
-        require(db.execute('SELECT 1 FROM samples WHERE node=? AND target=? LIMIT 1', (ident, target)).fetchone() or
-                db.execute('SELECT 1 FROM events WHERE node=? AND target=? LIMIT 1', (ident, target)).fetchone(), '实例不存在')
-    from . import data_retention
-    retention = data_retention.effective(db, ident)['raw_hours']
-    step = {1: 60, 24: 900, 168: 3600, 336: 7200}[hours]
-    start = now() - min(hours, retention) * 3600
-    query = 'SELECT ts,metrics FROM samples WHERE node=? AND target=? AND ts>=? ORDER BY ts DESC'
-    rows = getattr(db, 'stream', db.execute)(query, (ident, target, start))
+    epoch = node['host_epoch']
+    start, end, retention = rollups.instance_window(db, ident, hours * 3600, now())
+    base = {1: 60, 24: 900, 168: 3600, 336: 7200}[hours]
+    rows = rollups.instance_rows(db, ident, epoch, target, start, end, newest=True)
     buckets, peaks = {}, {'src': {}, 'dst': {}}
     stats = {'src': {}, 'dst': {}}
     limited = {'src': False, 'dst': False}
-    recorded = False
+    recorded = partial = False
+    packed_count = packed_step = 0
     # For an existing instance, only serve history belonging to its UUID.
-    # For a removed target, use the most recent observed identity.
+    # A removed target follows the latest observation (last_ts), not the
+    # latest fragment start: older policy changes can leave nested summaries.
     history_uuid = snapshot.get('uuid')
     identity_selected = bool(snapshot)
     for row in rows:
-        t = row['ts'] // step * step
         m = json.loads(row['metrics'])
         if not identity_selected:
+            if row['last_ts'] >= end:
+                continue
             history_uuid = m.get('uuid')
             identity_selected = True
         if m.get('uuid') != history_uuid:
             continue
+        if row['ts'] < start or row['last_ts'] >= end:
+            partial = True
+            continue
+        compact = bool(row['step'])
+        if compact:
+            packed_count += m['count']
+            packed_step = max(packed_step, row['step'])
+        t = row['ts'] // base * base
         b = buckets.setdefault(t, dict(ts=t, samples=0, deltas=0))
-        b['samples'] += 1
-        if 'rx_bytes' in m and 'tx_bytes' in m:
-            b['traffic'] = b.get('traffic', 0) + m['rx_bytes'] + m['tx_bytes']
-            b['deltas'] += 1
-        if 'rx_rate' in m and 'tx_rate' in m:
-            b['speed'] = max(b.get('speed', 0), m['rx_rate'] + m['tx_rate'])
-        for key in ('cpu', 'disk', 'memory', 'processes', 'tcp', 'udp', 'syn', 'time_wait', 'new_tcp', 'src_count', 'dst_count'):
-            if key in m:
-                b[key] = max(b.get(key, 0), m[key])
-                if key in ('tcp', 'src_count', 'dst_count'):
-                    b[key + '_min'] = min(b.get(key + '_min', m[key]), m[key])
-        scan = m.get('subnet_scan')
-        if scan is not None:
-            b['subnet_scan_samples'] = b.get('subnet_scan_samples', 0) + 1
-            # Keep one real group observation (not a sum of unrelated groups
-            # or overlapping windows) with its original state counts/port.
-            if 'subnet_scan' not in b or subnet_scan_rank(scan) > subnet_scan_rank(b['subnet_scan']):
-                b['subnet_scan'] = scan
+        rollups.add_network(b, m, compact)
         for key, group in peaks.items():
             if key not in m:
                 continue
             recorded = True
-            if m.get(key + '_count', 0) > len(m[key]):
+            if m.get(key + '_limited') or m.get(key + '_count', 0) > len(m[key]):
                 limited[key] = True
-            for ip, count in m[key].items():
+            for ip, entry in m[key].items():
                 if len(group) >= 1024 and ip not in group:
                     limited[key] = True
                     continue
+                count, observations, first, last = entry if compact else (entry, 1, row['ts'], row['ts'])
                 group[ip] = max(group.get(ip, 0), count)
-                sample = stats[key].setdefault(ip, {'observations': 0, 'last': row['ts']})
-                sample['observations'] += 1
-                sample['first'] = row['ts']
-    return dict(rows=list(buckets.values()), step=step, retention=retention,
+                sample = stats[key].get(ip)
+                if sample is None:
+                    stats[key][ip] = dict(observations=observations, first=first, last=last)
+                else:
+                    sample['observations'] += observations
+                    sample['first'] = min(sample['first'], first)
+                    sample['last'] = max(sample['last'], last)
+    if not identity_selected:
+        require(rollups.archived_target(db, ident, epoch, target, end - retention * 3600, start), '实例不存在')
+    step = max(base, packed_step)  # Supported UTC steps divide the next larger step.
+    return dict(rows=rollups.network_chart(buckets, base, step), step=step, retention=retention,
+                rollup_samples=packed_count, rollup_step=packed_step, partial_rollup=partial,
                 instance_ips=snapshot.get('ips') or [],
                 current={k: snapshot[k] for k in peaks if k in snapshot},
                 counts={k: snapshot.get(k + '_count') for k in peaks},

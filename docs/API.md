@@ -50,7 +50,7 @@
 | `audit` | `/audit`、`/inspection`、`/inspection/status`、`/audit/evidence` |
 | `control` | `/control`、`/abuse/policy` |
 | `backup` | `/backup`、`/backup/request`、`/backup/history` |
-| `data` | `/data/inventory`、`/data/preview`、`/data/clean`、`/data/retention`、`/data/policy`，以及兼容 `/storage`、`/purge`；日志模式和全局策略写入另需全权 |
+| `data` | `/data/inventory`、`/data/preview`、`/data/clean`、`/data/retention`、`/data/policy`、`/data/downsample` 及其预览和保存接口，以及兼容 `/storage`、`/purge`；日志模式和全局策略写入另需全权 |
 | `settings` | `/settings`（含兼容的全局 `raw_hours`、`trend_days`、`event_days`、告警及数据库备份调度，不接受 `logs_days`、`operations_days`、`cleanup_minute`） |
 | 仅全权账号 | GET/POST `/administrators`、GET/POST `/integrations`、POST `/system/health`、POST `/telegram/schedule`、POST `/telegram/notifications` |
 
@@ -78,7 +78,7 @@
 
 ## 数据与清理（v1.0）
 
-均为同源 `POST /api/v1/data/...`，使用管理端 Cookie、`Content-Type: application/json` 和 `X-Audit: 1`；不是 Agent Bearer 协议。需要 `data` 权限，本节另注明的操作仅全权账号。演示模式可读，不执行 `clean` 或 `policy` 写入。
+均为同源 `POST /api/v1/data/...`，使用管理端 Cookie、`Content-Type: application/json` 和 `X-Audit: 1`；不是 Agent Bearer 协议。需要 `data` 权限，本节另注明的操作仅全权账号。演示模式可读，不执行 `clean`、`policy` 或降采样策略写入。
 
 | 路径 | 请求与响应 |
 | --- | --- |
@@ -87,12 +87,17 @@
 | `/data/clean` | `{mode,node,start,before,counts,token,confirm:"清除历史"}` → `{deleted}`（同样按表计数）。传回预览的有效范围及完整计数和凭证，不传 `first,last,skipped`；仅当预览的 `start=0` 才可省略 `start`。`before` 不接受 `null`。`logs` 仅全权账号。 |
 | `/data/retention` | `{}` → `{global,nodes,cadence_seconds}`。`global` 包含五项保留期及 `cleanup_minute`；`nodes` 仅列现存节点的覆盖项 `{node,raw_hours,trend_days,event_days,cleanup_minute}`；`cadence_seconds` 是维护循环检查间隔 30 秒，不是执行时限。 |
 | `/data/policy` | `action:"global"`（仅全权）提交五项全局保留期；`action:"node"` 提交 `node,node_revision,raw_hours,trend_days,event_days`；两者均可选整数 `cleanup_minute`。`action:"inherit"` 只提交 `node,node_revision` 和通用字段以删除该节点覆盖。三者均需 `confirm:"保存清理策略"`，成功返回与 `/data/retention` 同结构。节点写入核对并更新节点版本，缺失、过时或已撤销返回 409。 |
+| `/data/downsample` | `{}` → `{global,nodes,runs,cadence_seconds}`。策略字段为 `after_hours`（0 关闭，1–335 小时）和 `bucket_minutes`（5、15、60）；`nodes` 只含有单独配置的节点，另带 `node`。`runs` 含 `node,updated,status,through_ts,raw_rows,rollup_rows,saved_bytes`，分别为节点、最近执行秒、`idle/running/error`、已检查的时间边界（可空）、累计替换行、累计汇总行及累计节省的指标 JSON 字节。 |
+| `/data/downsample/preview` | `{node:0,action:"set",after_hours:6,bucket_minutes:15}` 或 `{node:1,action:"inherit"}`。`node=0` 仅限设置全局；正整数设置节点或继承。返回 `node,after_hours,bucket_minutes,affected_nodes,inactive_nodes,eligible_rows,truncated,token`。全局范围不含已覆盖的节点；`inactive_nodes` 为阈值不低于总保留期的节点数。候选数不是实际会替换的行数，`truncated=true` 表示只显示下限。 |
+| `/data/downsample/save` | 原预览请求加 `token`、`confirm:"保存降采样策略"`；节点写入还须传当前 `node_revision`。仅全权账号可写全局。返回值同 `/data/downsample`。预览 300 秒有效，绑定请求、节点代际、版本、策略和有效保留范围，不锁定持续变化的采样数；失效后重新预览。 |
+
+`/network`、`/host-history` 同时返回 `rollup_samples,rollup_step,partial_rollup`，分别表示汇总覆盖的有效范围内原始报告数、最大汇总间隔秒数（无汇总为 0）和是否跳过跨窗口起点的汇总。图表使用响应中的 `step`。旧对端仅为受限摘要，不能把观测次数当连接总数。[统计口径和恢复边界](DATA_MANAGEMENT.md#自动历史降采样)。
 
 ### 时间范围与确认
 
 - `mode` 为 `history`、`orphans` 或 `logs`；`node=0` 表示全部，正整数指定节点，`logs` 只接受 `0`。`start` 是非负 UTC Unix 整数秒，省略为 `0`（显式 `null` 无效）。`before` 必须传入；预览可用 `null` 让主控固定当前秒，否则为正整数。有效范围满足 `start < before <= 主控当前秒 + 1`。
-- `history` 匹配 `[start,before)`：`samples/host_samples/pool_samples` 的 `ts`、`hourly.hour` 的完整 UTC 小时桶（整个桶在范围内）、`events.ended`、`reports.ts`、`abuse_cases.finished`；活动事件不匹配。自动处置记录必须为可清理的终态，创建和结束均不能在最近 24 小时预算保护内，仍关联待确认命令、迟到确认宽限或待处理/运行 AI 复核的记录保留。全部历史可含已撤销节点。
-- `orphans` 也接受 `start`，逐节点以 `[start,min(before,该节点被接受的完整盘点采样秒))` 匹配 `samples.ts`、`events.ended`、`reports.ts`。返回的 `before` 保持请求截止（`null` 则返回预览确定的当前秒），不替换为最早盘点时间。只处理绑定到当前宿主代际且不在视图中的非空 `project/name`；重绑前和没有可信代际的旧记录保留（可用 `history` 按时间清理）；同名旧 UUID 保留，采样和事件还保留已改名但明确 UUID 仍在视图中的记录；报告没有通用 UUID，只按 target 匹配。跳过无法核实的节点；视图中缺席不证明宿主永久删除。盘点最多 200 节点、候选快照合计至多 16 Mi 字符。
+- `history` 匹配 `[start,before)`：`samples/host_samples/pool_samples` 的 `ts`、`history_rollups` 的完整区间（`first_ts >= start` 且 `last_ts < before`）、`hourly.hour` 的完整 UTC 小时桶（整个桶在范围内）、`events.ended`、`reports.ts`、`abuse_cases.finished`；活动事件不匹配。自动处置记录必须为可清理的终态，创建和结束均不能在最近 24 小时预算保护内，仍关联待确认命令、迟到确认宽限或待处理/运行 AI 复核的记录保留。全部历史可含已撤销节点。
+- `orphans` 也接受 `start`，逐节点以 `[start,min(before,该节点被接受的完整盘点采样秒))` 匹配 `samples.ts`、完整落入该区间的实例 `history_rollups`、`events.ended`、`reports.ts`。返回的 `before` 保持请求截止（`null` 则返回预览确定的当前秒），不替换为最早盘点时间。只处理绑定到当前宿主代际且不在视图中的非空 `project/name`；重绑前和没有可信代际的旧记录保留（可用 `history` 按时间清理）；同名旧 UUID 保留，采样和事件还保留已改名但明确 UUID 仍在视图中的记录；报告没有通用 UUID，只按 target 匹配。跳过无法核实的节点；视图中缺席不证明宿主永久删除。盘点最多 200 节点、候选快照合计至多 16 Mi 字符。
 - `logs` 也接受 `start`，按 `[start,before)` 匹配主控 `logs.ts` 与 `operations.ts`。
 - 确认事务重新核验账号、签名、计数及候选内容，结果变化或超限不提交。`token` 有效 300 秒、进程重启失效；8 秒是内部工作预算，不是 HTTP 响应时限。超时或失败后先核实状态，再重新预览，不自动重试。新 `clean` 不重置观察、取消待下发任务、移除取证队列或触发宿主操作；旧 `/purge` 保留其原有副作用。成功写入清理日志和统一操作记录。
 

@@ -108,6 +108,8 @@ def maintain(db, ts, cfg):
     for table, field, policy, unit in (
         ('samples', 'ts', 'raw_hours', 3600),
         ('host_samples', 'ts', 'raw_hours', 3600),
+        # A single expired sample expires the whole rollup, even if its tail is newer.
+        ('history_rollups', 'first_ts', 'raw_hours', 3600),
         ('pool_samples', 'ts', 'raw_hours', 3600),
         ('pool_series', 'last_seen', 'raw_hours', 3600),
         ('hourly', 'hour', 'trend_days', 86400),

@@ -18,7 +18,7 @@ from audit import data_inventory as inv, store as s
 
 NOW = 1800000000
 SECRET = 'private-token-config-metrics-秘密'
-REQUIRED = {'samples', 'host_samples', 'pool_samples', 'hourly', 'events', 'reports',
+REQUIRED = {'samples', 'host_samples', 'history_rollups', 'pool_samples', 'hourly', 'events', 'reports',
             'abuse_cases', 'logs', 'operations', 'nodes', 'host_snapshot'}
 
 
@@ -33,6 +33,9 @@ class InventoryCases:
                                       (77, 'p/已撤销', 'old'), (None, None, 'legacy')):
             db.execute('INSERT INTO samples(ts,node,target,metrics) VALUES(?,?,?,?)', (NOW, node, target, metrics))
         db.execute('INSERT INTO host_samples VALUES(?,?,?,?)', (1, 'epoch', NOW, '{"cpu":1}'))
+        for node, target in ((1, ''), (77, 'p/已撤销')):
+            db.execute('INSERT INTO history_rollups VALUES(?,?,?,?,?,?,?)',
+                       (node, 'private-epoch', target, NOW - 200, NOW - 10, 300, json.dumps({'uuid': SECRET})))
         db.execute('INSERT INTO pool_samples VALUES(?,?,?,?,?,?,?,?)',
                    (2, 'epoch', '存储池', 'series', NOW, 'ok', 0, 100))
         db.execute('INSERT INTO pool_series VALUES(?,?,?,?,?,?,?,?)',
@@ -120,6 +123,8 @@ class InventoryCases:
         nodes = {row['node']: row for row in result['nodes']}
         self.assertEqual(list(nodes), [1, 2, 3, 77])
         self.assertEqual(nodes[1]['name'], '甲节点')
+        self.assertEqual([next(r['rows'] for r in n['tables'] if r['table'] == 'history_rollups')
+                          for n in nodes.values()], [1, 0, 0, 1])
         self.assertIsNone(nodes[77]['name'])
         self.assertEqual(nodes[3]['rows'], 1)  # Its nodes snapshot still exists.
         for node in nodes.values():
@@ -127,7 +132,8 @@ class InventoryCases:
         self.assertEqual(result['unassigned']['rows'], 7)  # Five control logs and two NULL owners.
         encoded = json.dumps(result, ensure_ascii=False)
         for private in (SECRET, 'p/实例', '已撤销', 'old-host', 'private_inventory_fixture',
-                        'pairing', 'outbox', 'commands', 'administrators'):
+                        'pairing', 'outbox', 'commands', 'administrators', 'private-epoch',
+                        'downsample_policy', 'downsample_runs'):
             self.assertNotIn(private, encoded)
         self.assert_totals(result)
 

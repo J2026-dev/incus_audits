@@ -61,7 +61,7 @@ class Cleanup(unittest.TestCase):
 
     def test_orphans_only_absent_targets_and_not_node_aggregates(self):
         preview = self.preview('orphans')
-        self.assertEqual(preview['counts'], dict(samples=1, events=1, reports=0))
+        self.assertEqual(preview['counts'], dict(samples=1, history_rollups=0, events=1, reports=0))
         self.delete(preview)
         with s.connect(self.path) as db:
             self.assertEqual(db.execute('SELECT target FROM samples WHERE node=1').fetchone()[0], 'p/present')
@@ -175,8 +175,8 @@ class Cleanup(unittest.TestCase):
             self.assertTrue(old_epoch)
             self.assertTrue(new_epoch)
             self.assertNotEqual(old_epoch, new_epoch)
-            counts = dict(samples=1, events=1, reports=1)
-            for table in counts:
+            counts = dict(samples=1, history_rollups=0, events=1, reports=1)
+            for table in ('samples', 'events', 'reports'):
                 with self.subTest(table=table, phase='before'):
                     self.assertCountEqual(epochs(table), [old_epoch, new_epoch, None])
 
@@ -184,7 +184,7 @@ class Cleanup(unittest.TestCase):
             self.assertEqual(preview['skipped'], [])
             self.assertEqual(preview['counts'], counts)
             self.assertEqual(self.delete(preview)['deleted'], counts)
-            for table in counts:
+            for table in ('samples', 'events', 'reports'):
                 with self.subTest(table=table, phase='after'):
                     self.assertCountEqual(epochs(table), [old_epoch, None])
             with s.connect(self.path) as db:
@@ -233,6 +233,69 @@ class Cleanup(unittest.TestCase):
                        (json.dumps(dict(uuid=uuid)), 'p/removed'))
             db.execute('UPDATE events SET uuid=? WHERE node=1 AND target=?', (uuid, 'p/removed'))
         self.assertEqual(sum(self.preview('orphans')['counts'].values()), 0)
+
+    def rollup(self, db, target, first, last, *, node=1, epoch='epoch-one', **metrics):
+        db.execute('INSERT INTO history_rollups(node,host_epoch,target,first_ts,last_ts,step,metrics) '
+                   'VALUES(?,?,?,?,?,300,?)', (node, epoch, target, first, last, json.dumps(metrics)))
+
+    def test_rollups_require_full_span_and_signed_contents(self):
+        start, before = self.ts - 500, self.ts - 400
+        with s.connect(self.path, True) as db:
+            self.rollup(db, '', start, start + 10)
+            self.rollup(db, 'p/c', start + 20, before - 1)
+            self.rollup(db, 'p/left', start - 1, start)
+            self.rollup(db, 'p/right', start + 10, before)
+            self.rollup(db, 'p/revoked', start, start, node=2)
+        scope = dict(mode='history', node=1, start=start, before=before)
+        with s.connect(self.path) as db:
+            preview = cleanup.preview(db, scope)
+            self.assertEqual(preview['counts']['history_rollups'], 2)
+            self.assertEqual((preview['first'], preview['last']), (start, before - 1))
+            self.assertEqual(cleanup.preview(db, dict(scope, node=0))['counts']['history_rollups'], 3)
+        with patch.object(cleanup, 'MAX_ROWS', 1), self.assertRaisesRegex(ValueError, '安全预算'):
+            self.delete(preview)
+        with s.connect(self.path, True) as db:
+            db.execute('UPDATE history_rollups SET metrics=? WHERE target=?', ('{"cpu":5}', 'p/c'))
+        with self.assertRaisesRegex(ValueError, '重新预览'):
+            self.delete(preview)
+        self.assertEqual(self.count('history_rollups'), 5)
+        with s.connect(self.path) as db:
+            preview = cleanup.preview(db, scope)
+        self.assertEqual(self.delete(preview)['deleted'], preview['counts'])
+        with s.connect(self.path) as db:
+            self.assertCountEqual([r[0] for r in db.execute('SELECT target FROM history_rollups')],
+                                  ['p/left', 'p/right', 'p/revoked'])
+
+    def test_orphan_rollups_require_current_epoch_absence_and_complete_earlier_span(self):
+        uuid = '91a6be27-b58c-4f64-95c4-1fc4f0767858'
+        start, sampled = self.ts - 100, self.ts - 5
+        with s.connect(self.path, True) as db:
+            db.execute('UPDATE nodes SET sampled=?,snapshot=? WHERE id=1',
+                       (sampled, json.dumps([dict(project='p', name='present', uuid=uuid)])))
+            cleanup.capture(db, 1, sampled, True)
+            self.rollup(db, '', start, sampled - 1)
+            self.rollup(db, 'p/present', start, sampled - 1, uuid='old')
+            self.rollup(db, 'p/renamed', start, sampled - 1, uuid=uuid.upper())
+            self.rollup(db, 'p/old', start, sampled - 1, epoch='previous')
+            self.rollup(db, 'p/late', start, sampled)
+            self.rollup(db, 'p/left', start - 1, start)
+            self.rollup(db, 'p/gone', start, sampled - 1)
+        scope = dict(mode='orphans', node=1, start=start, before=self.ts)
+        with s.connect(self.path) as db:
+            preview = cleanup.preview(db, scope)
+            self.assertEqual(preview['counts']['history_rollups'], 1)
+            self.assertEqual((preview['first'], preview['last']), (start, sampled - 1))
+            self.assertEqual(cleanup.preview(db, dict(scope, before=sampled - 1))['counts']['history_rollups'], 0)
+        with s.connect(self.path, True) as db:
+            cleanup.capture(db, 1, sampled, False)
+        with self.assertRaisesRegex(ValueError, '重新预览'):
+            self.delete(preview)
+        with s.connect(self.path, True) as db:
+            cleanup.capture(db, 1, sampled, True)
+        self.delete(preview)
+        with s.connect(self.path) as db:
+            self.assertCountEqual([r[0] for r in db.execute('SELECT target FROM history_rollups')],
+                                  ['', 'p/present', 'p/renamed', 'p/old', 'p/late', 'p/left'])
 
     def test_whole_hour_only(self):
         hour = self.ts - self.ts % 3600 - 3600

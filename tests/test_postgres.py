@@ -31,10 +31,10 @@ from backup_status import TIMELINE_PHASES
 EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations',
              'backup_latest', 'maintenance_holds', 'remote_backup_workers', 'remote_backup_jobs',
              'remote_restore_workers', 'remote_restore_jobs', 'backup_schedules', 'backup_schedule_slots',
-             'data_inventory_state', 'data_retention_runs', 'tg_capacity_breaches')
+             'data_inventory_state', 'data_retention_runs', 'tg_capacity_breaches', 'downsample_runs')
 TABLES = ('pairing', 'nodes', 'host_snapshot', 'host_samples', 'pool_samples', 'pool_series', 'samples', 'hourly', 'events',
           'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases', 'abuse_admissions', 'tg_capacity_breaches', 'remote_backup_workers', 'remote_backup_jobs', 'remote_restore_workers', 'remote_restore_jobs', 'backup_schedule_slots', 'backup_schedules', 'administrators', 'operations',
-          'data_inventory_state', 'node_retention', 'data_retention_runs')
+          'data_inventory_state', 'node_retention', 'data_retention_runs', 'downsample_runs', 'downsample_policy', 'history_rollups')
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy' / 'iaudit'
 
 
@@ -271,6 +271,34 @@ class PostgreSQL(unittest.TestCase):
         for name in ('ia_test', 'ia_restore'):
             with self.psycopg.connect(dbname=name, connect_timeout=8) as conn:
                 conn.execute('DROP TABLE IF EXISTS ' + ', '.join('public.' + t for t in TABLES))
+
+    def test_downsample_round_trip(self):
+        from test_downsample import verify_round_trip
+        verify_round_trip(self, None, self.ts)
+
+    def test_downsample_worker_read_snapshot_protected_against_cleanup(self):
+        from audit import downsample as ds
+        from test_downsample import observations, save, RULE
+        observations(None, self.ts)
+        with s.connect(None, True) as db:
+            save(db, RULE)
+        with s.connect(None) as db:
+            source = ds._current(db, 1)
+            first = ds._prepare(db, source, self.ts)
+            with s.connect(None, True) as writer:
+                writer.execute('DELETE FROM samples WHERE ts=?', (self.ts-10800,))
+        with self.assertRaisesRegex(ValueError, '行数不匹配'):
+            with s.connect(None, True) as db:
+                ds._commit(db, first, self.ts)
+        with s.connect(None) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM host_samples').fetchone()[0], 37)
+            self.assertEqual(db.execute('SELECT count(*) FROM history_rollups').fetchone()[0], 0)
+        ds.maintain(None, self.ts)
+        with s.connect(None, True) as db:
+            ds._record_failure(db, source, self.ts)
+            run, = ds.listing(db, {})['runs']
+            self.assertEqual((run['raw_rows'], run['rollup_rows'], run['status']), (71, 4, 'idle'))
+            self.assertEqual(run['through_ts'], self.ts-7200)
 
     def test_shared_node_order_and_fleet_budget_persist(self):
         with s.connect(None, True) as db:
@@ -656,18 +684,21 @@ class PostgreSQL(unittest.TestCase):
                            (old, 1, target, json.dumps({'uuid': ident}), epoch))
                 db.execute('INSERT INTO events(node,target,ended,uuid,host_epoch) VALUES(?,?,?,?,?)',
                            (1, target, old, ident, epoch))
+                db.execute('INSERT INTO history_rollups VALUES(1,?,?,?,?,300,?)',
+                           (epoch, target, old-60, old, json.dumps({'uuid': ident, 'count': 2, 'stats': {}})))
             # A valid complete list only justifies deleting data before its sample time.
             db.execute("INSERT INTO samples(ts,node,target,metrics,host_epoch) "
                        "VALUES(?,1,'p/newer-than-inventory','{}',?)", (sampled, epoch))
         self.ts += 5
         preview = self.cleanup_preview(mode='orphans')
         self.assertEqual(preview['skipped'], [])
-        self.assertEqual(preview['counts'], {'samples': 1, 'events': 1, 'reports': 0})
+        self.assertEqual(preview['counts'], {'samples': 1, 'history_rollups': 1, 'events': 1, 'reports': 0})
         self.assertEqual(self.cleanup_confirm(self.cleanup_payload(preview))['deleted'], preview['counts'])
         with s.connect(None) as db:
             self.assertEqual([r[0] for r in db.execute("SELECT target FROM samples WHERE target<>'p/ct' ORDER BY ts")],
                              ['p/old-name', 'p/newer-than-inventory'])
             self.assertEqual([r[0] for r in db.execute('SELECT target FROM events')], ['p/old-name'])
+            self.assertEqual([r[0] for r in db.execute('SELECT target FROM history_rollups')], ['p/old-name'])
 
     def test_data_cleanup_orphans_only_delete_current_host_epoch_after_rebind(self):
         self.seed_control()
@@ -701,7 +732,7 @@ class PostgreSQL(unittest.TestCase):
         self.report(token=replacement, inventory_complete=True)
         preview = self.cleanup_preview(mode='orphans')
         self.assertEqual(preview['skipped'], [])
-        self.assertEqual(preview['counts'], {'samples': 1, 'events': 1, 'reports': 1})
+        self.assertEqual(preview['counts'], {'samples': 1, 'history_rollups': 0, 'events': 1, 'reports': 1})
         self.assertEqual(self.cleanup_confirm(self.cleanup_payload(preview))['deleted'], preview['counts'])
         with s.connect(None) as db:
             for table in ('samples', 'events', 'reports'):
@@ -1310,6 +1341,10 @@ class PostgreSQL(unittest.TestCase):
             data_retention.configure(db, dict(action='node', node=1, confirm=data_retention.CONFIRM,
                                               raw_hours=48, trend_days=14, event_days=45, cleanup_minute=60))
             saved_retention = data_retention.listing(db, {})
+            db.execute('INSERT INTO downsample_policy VALUES(0,6,15)')
+            db.execute("INSERT INTO downsample_runs(node,updated,status) VALUES(1,?,'running')", (self.ts,))
+            db.execute("INSERT INTO history_rollups VALUES(1,'archived','',?,?,900,?)",
+                       (self.ts-3600, self.ts-3500, json.dumps({'count': 7, 'stats': {}})))
             # Ledger-only reservations cannot be recovered by replaying case history.
             archived_id = str(uuid4())
             db.execute('INSERT INTO abuse_admissions VALUES(?,?)', (archived_id, self.ts))
@@ -1352,6 +1387,7 @@ class PostgreSQL(unittest.TestCase):
                 db.execute('DROP TABLE remote_backup_jobs,remote_backup_workers')
                 db.execute('DROP TABLE remote_restore_jobs,remote_restore_workers,backup_schedule_slots,backup_schedules')
                 db.execute('DROP TABLE data_inventory_state,data_retention_runs,node_retention')
+                db.execute('DROP TABLE downsample_policy,downsample_runs,history_rollups')
             subprocess.run([*raw_dump, '-f', str(archives['legacy'])], check=True, timeout=60)
 
             restore_args = disposable_db_args(deploy_args('pg_restore', '--clean'), 'ia_restore')
@@ -1359,7 +1395,8 @@ class PostgreSQL(unittest.TestCase):
             for kind, archive in archives.items():
                 with self.subTest(archive=kind):
                     cleanup_sql = deploy_cleanup_sql(archive)
-                    self.assertEqual('DROP TABLE IF EXISTS public.node_retention;' in cleanup_sql, kind == 'legacy')
+                    for table in ('node_retention', 'downsample_policy', 'history_rollups'):
+                        self.assertEqual(f'DROP TABLE IF EXISTS public.{table};' in cleanup_sql, kind == 'legacy')
                     self.assertEqual('DROP TABLE IF EXISTS public.abuse_admissions;' in cleanup_sql,
                                      kind in ('pre_budget', 'legacy'))
                     self.assertEqual('DROP TABLE IF EXISTS public.abuse_cases;' in cleanup_sql, kind == 'legacy')
@@ -1401,6 +1438,9 @@ class PostgreSQL(unittest.TestCase):
                         s.init(None)  # exactly what a restarted controller does
                         self.assertEqual(self.tasks(), [])
                         with s.connect(None) as db:
+                            for table in ('downsample_policy', 'history_rollups'):
+                                self.assertEqual(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], int(kind != 'legacy'))
+                            self.assertEqual(db.execute('SELECT count(*) FROM downsample_runs').fetchone()[0], 0)
                             expected_retention = saved_retention | {'nodes': []} if kind == 'legacy' else saved_retention
                             self.assertEqual(data_retention.listing(db, {}), expected_retention)
                             expected_budget = {'legacy': set(), 'pre_budget': {case_id}}.get(kind, {archived_id})

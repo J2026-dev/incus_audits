@@ -19,6 +19,7 @@ TABLES = {
     'host_snapshot': 'node',
     'samples': 'node',
     'host_samples': 'node',
+    'history_rollups': 'node',
     'pool_samples': 'node',
     'pool_series': 'node',
     'hourly': 'node',

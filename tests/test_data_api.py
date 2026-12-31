@@ -105,3 +105,38 @@ class DataAPI(unittest.TestCase):
         self.request('data/clean', self.preview(full), 400, full)
         with s.connect(self.path) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM samples').fetchone()[0], 1)
+
+    def test_downsample_authorization_confirmation_demo_and_node_revision(self):
+        full = self.login('incus')
+        data = self.login('data-manager')
+        limited = self.login('settings-only')
+        route = 'data/downsample'
+        save, preview = route + '/save', route + '/preview'
+        rule = dict(node=0, action='set', after_hours=4, bucket_minutes=15)
+        write = dict(rule, confirm='保存降采样策略')
+        self.request(route, {}, 401)
+        for path, body in ((route, {}), (preview, rule), (save, write)):
+            self.request(path, body, 403, limited)
+        self.assertEqual(self.request(route, {}, 200, data)[0]['global']['after_hours'], 0)
+        plan = self.request(preview, rule, 200, data)[0]
+        self.assertEqual(plan['affected_nodes'], 1)
+        self.request(save, write, 400, full)
+        write['token'] = plan['token']
+        self.request(save, dict(write, after_hours=3), 400, full)
+        self.request(save, write, 403, data)
+        self.request(save, write, 401, full, Origin='https://cross-origin.invalid')
+        self.request(save, rule, 400, full)
+        self.assertEqual(self.request(save, write, 200, full)[0]['global']['after_hours'], 4)
+        self.request(save, dict(write, node=1), 409, data)
+        override = dict(write, node=1, node_revision=self.revision, after_hours=0)
+        override['token'] = self.request(preview, dict(rule, node=1, after_hours=0), 200, data)[0]['token']
+        self.server.demo = True
+        self.request(save, override, 400, data)
+        self.request(preview, dict(node=1, action='inherit'), 200, data)
+        self.server.demo = False
+        self.assertEqual(self.request(save, override, 200, data)[0]['nodes'][0]['after_hours'], 0)
+        self.request(save, override, 409, data)
+        with s.connect(self.path) as db:
+            events = s.records(db, "SELECT actor,node FROM operations WHERE action='data/downsample/save' "
+                                   "AND outcome='applied' ORDER BY id")
+            self.assertEqual(events, [dict(actor='incus', node=None), dict(actor='data-manager', node=1)])

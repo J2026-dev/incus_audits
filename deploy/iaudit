@@ -437,7 +437,7 @@ PY
                     --exclude-table-data=public.remote_restore_workers --exclude-table-data=public.remote_restore_jobs \
                     --exclude-table-data=public.backup_schedules --exclude-table-data=public.backup_schedule_slots \
                     --exclude-table-data=public.data_inventory_state --exclude-table-data=public.data_retention_runs \
-                    --exclude-table-data=public.tg_capacity_breaches \
+                    --exclude-table-data=public.downsample_runs --exclude-table-data=public.tg_capacity_breaches \
                     --exclude-table=public.administrators > "$path"
                 "${dc[@]}" exec -T postgres pg_restore --list < "$path" >/dev/null
                 echo "备份已验证：$path";;
@@ -455,7 +455,7 @@ PY
                 # controller dump before interpreting missing data as a legacy schema.
                 # Only fixed SQL literals may enter the cleanup statement.
                 if ! legacy_cleanup_sql=$(awk '
-                    BEGIN { split("node_retention abuse_admissions abuse_cases", optional) }
+                    BEGIN { split("node_retention history_rollups downsample_policy abuse_admissions abuse_cases", optional) }
                     /^[[:space:]]*(;|$)/ { next }
                     $1 !~ /^[0-9]+;$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || NF < 4 { exit 1 }
                     # A schema-only or unrecognized entry is not evidence of an old dump.
@@ -471,6 +471,8 @@ PY
                         if (data["nodes"] != 1) exit 1
                         for (name in seen) if (!data[name]) exit 1
                         if (!data["node_retention"]) printf "DROP TABLE IF EXISTS public.node_retention; "
+                        if (!data["history_rollups"]) printf "DROP TABLE IF EXISTS public.history_rollups; "
+                        if (!data["downsample_policy"]) printf "DROP TABLE IF EXISTS public.downsample_policy; "
                         if (!data["abuse_admissions"]) printf "DROP TABLE IF EXISTS public.abuse_admissions; "
                         # Startup reconciles admissions from cases. A pre-control archive
                         # must not inherit the destination history as a new budget.
@@ -490,7 +492,7 @@ PY
                 "${dc[@]}" exec -T postgres pg_restore -U postgres --role=auditor --no-owner --no-acl --clean --if-exists --single-transaction --exit-on-error -d incusaudits < "$file"
                 # Reset live state and disarm policies in one statement, even if the dump predates them.
                 # Keep archived history; the API recreates the dropped tables on startup.
-                "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d incusaudits -c 'DO $$ BEGIN DROP TABLE IF EXISTS public.commands, public.inspection_jobs, public.abuse_observations, public.backup_latest, public.maintenance_holds, public.remote_backup_jobs, public.remote_backup_workers, public.remote_restore_jobs, public.remote_restore_workers, public.backup_schedule_slots, public.backup_schedules, public.data_inventory_state, public.data_retention_runs, public.tg_capacity_breaches; '"${legacy_cleanup_sql}"'IF to_regclass($rel$public.abuse_policies$rel$) IS NOT NULL THEN UPDATE public.abuse_policies SET enabled=0; END IF; END; $$;' >/dev/null
+                "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d incusaudits -c 'DO $$ BEGIN DROP TABLE IF EXISTS public.commands, public.inspection_jobs, public.abuse_observations, public.backup_latest, public.maintenance_holds, public.remote_backup_jobs, public.remote_backup_workers, public.remote_restore_jobs, public.remote_restore_workers, public.backup_schedule_slots, public.backup_schedules, public.data_inventory_state, public.data_retention_runs, public.downsample_runs, public.tg_capacity_breaches; '"${legacy_cleanup_sql}"'IF to_regclass($rel$public.abuse_policies$rel$) IS NOT NULL THEN UPDATE public.abuse_policies SET enabled=0; END IF; END; $$;' >/dev/null
                 "${dc[@]}" start api
                 trap - EXIT
                 echo '恢复完成。自动封禁策略已停用，请核对后按需重新启用。';;

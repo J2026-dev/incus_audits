@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import integrations, inspection, process_analysis, backup_schedules, operations, store as s
 from .database import dump_postgres
-from . import notify, pool_history, webdav_check
+from . import notify, pool_history, webdav_check, downsample, rollups
 
 LEVELS = {'process': 0, 'snapshot': 0, 'hour': 3600, 'day': 86400}
 TG_DIGEST_WINDOWS = {'tg_digest_daily': 1, 'tg_digest_weekly': 7}
@@ -149,6 +149,7 @@ AI_SAFETY_PROMPT = (
     '合法 CDN 网站、对象存储或服务分发可连接多个地址及 ASN。若有 dst_cdn_context，仅代表当前已记录的部分去向 IP 与公开 CDN 网段或 ASN 参考的匿名匹配，未匹配不等于非 CDN。公共 CDN 网段不代表特定服务、域名、流量内容或无风险，不得把大量 Web IP 直接定性为扫描。'
     'subnet_scan 与 subnet_scan_peak 为当前或历史最强的一个匿名 IPv4 /24 同目的端口滑动窗口观察，非扫描速率；destinations、syn_sent、established、syn_only 都是不同目的 IP 数，可能重叠（syn_only 不与 established 重叠），不能加和重叠窗口。需考虑正常服务发现、健康检查、连接失败等解释；禁止将其作为自动封禁依据。'
     'CPU 为单核百分比，容量与流量为字节，rate 为字节/秒，TCP 为已建立套接字数（同容器回环连接两端可能各计一次，不等于去重会话）；UDP 为套接字数，listen_count 为不同 TCP 监听端口数。'
+    'rollup_samples 指历史汇总覆盖的原始样本数，mean_max_count 按原始有效样本统计均值、峰值、数量；partial_rollup 表示窗口边界有不完整汇总被排除，不能推断桶内瞬时时序。'
     'window_seconds=0 表示最近已采样指标而非零秒观测；短期关注突增，全天关注持续性与周期。系统不保存原始逐连接端点配对、认证日志或流量载荷；不得建议从本系统查询未采集的记录。'
     '最后给出所需证据及不影响业务的人工排查建议，不建议主动扫描外网、直接停止业务或自动封禁。'
 )
@@ -272,7 +273,8 @@ def cdn_context(row, geo):
 def evidence(db, node_id, target, level, geo=None):
     s.require(level in LEVELS)
     node = db.execute('SELECT * FROM nodes WHERE id=?', (s.number(node_id),)).fetchone()
-    s.require(node and s.online(node, s.now()), '请先等待节点上线')
+    current = s.now()
+    s.require(node and s.online(node, current), '请先等待节点上线')
     row = next((r for r in json.loads(node['snapshot']) if r['project'] + '/' + r['name'] == target), None)
     s.require(row and row['status'] == 'Running', '仅支持运行中的容器')
     metrics = {k: row[k] for k in s.METRICS if row.get(k) is not None}
@@ -287,25 +289,40 @@ def evidence(db, node_id, target, level, geo=None):
     if window:
         buckets, peak = {}, None
         skipped_identity = 0
-        for sample in db.execute('SELECT ts,metrics FROM samples WHERE node=? AND target=? AND ts>=? ORDER BY ts',
-                                  (node_id, target, s.now() - window)):
+        start, end, _ = rollups.instance_window(db, node_id, window, current)
+        payload['window_seconds'] = end - start
+        packed = 0
+        for sample in rollups.instance_rows(db, node_id, node['host_epoch'], target, start, end):
             ts, raw = sample['ts'], sample['metrics']
             observation = json.loads(raw)
-            if observation.get('uuid') != row.get('uuid'):
-                skipped_identity += 1
-                continue  # Do not mix another instance or unidentifiable legacy samples into this audit.
+            compact = bool(sample['step'])
+            same_identity = observation.get('uuid') == row.get('uuid')
+            if ts < start or sample['last_ts'] >= end:
+                if same_identity:
+                    payload['partial_rollup'] = True
+                continue
+            if not same_identity:
+                skipped_identity += observation['count'] if compact else 1
+                continue
+            # Age >= 1h means the hourly view is always raw. All chosen steps
+            # divide the day view's UTC hour exactly, including after rule changes.
             bucket = buckets.setdefault(ts // (300 if level == 'hour' else 3600), {})
             if observation.get('subnet_scan') is not None:
                 scan = s.clean_subnet_scan(observation['subnet_scan'])
                 if peak is None or s.subnet_scan_rank(scan) > s.subnet_scan_rank(peak):
                     peak = scan
-            for k, v in observation.items():
-                if k not in s.METRICS or type(v) not in (float, int):
+            if compact:
+                packed += observation['count']
+            for k, v in (observation['stats'] if compact else observation).items():
+                if k not in s.METRICS or not compact and type(v) not in (float, int):
                     continue
+                count, total, high = (v[0], v[1], v[3]) if compact else (1, v, v)
                 acc = bucket.setdefault(k, [0, 0, 0])
-                acc[0] += v
-                acc[1] += 1
-                acc[2] = max(acc[2], v)
+                acc[0] += total
+                acc[1] += count
+                acc[2] = max(acc[2], high)
+        if packed:
+            payload['rollup_samples'] = packed
         if skipped_identity:
             payload['identity_excluded_samples'] = skipped_identity
         if peak is not None:
@@ -833,7 +850,7 @@ class Services:
                                        'remote_backup_jobs', 'remote_backup_workers',
                                        'remote_restore_jobs', 'remote_restore_workers',
                                        'backup_schedules', 'backup_schedule_slots', 'data_inventory_state',
-                                       'data_retention_runs', 'tg_capacity_breaches'):
+                                       'data_retention_runs', 'downsample_runs', 'tg_capacity_breaches'):
                             if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                                 dest.execute('DELETE FROM ' + table)
                         if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='abuse_policies'").fetchone():
@@ -1009,6 +1026,9 @@ class Services:
             with s.connect(self.path, True) as db:
                 s.put(db, 'attempt', s.now())
             threading.Thread(target=self.scheduled_backup, daemon=True).start()
+
+        # Separate transactions keep slow compression or a failed page out of live alert handling.
+        downsample.maintain(self.path, ts)
 
     def scheduled_backup(self):
         try:

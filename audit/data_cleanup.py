@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS data_inventory_state(
  node INTEGER PRIMARY KEY, sampled BIGINT NOT NULL, complete INTEGER NOT NULL
 );
 '''
+ORPHAN_TABLES = ('samples', 'history_rollups', 'events', 'reports')
 MAX_ROWS = 100000
 MAX_BYTES = 64 * 1024 * 1024
 MAX_NODES = 200
@@ -142,17 +143,19 @@ def _scopes(db, request, deadline):
     inventories, skipped = _inventories(db, node, deadline)
     for row, targets, identities in inventories:
         anchors.append([row['id'], row['management_revision'], row['host_epoch'], targets, identities])
-        for table, field in (('samples', 'ts'), ('events', 'ended'), ('reports', 'ts')):
+        for table in ORPHAN_TABLES:
+            field = storage.HISTORY[table]
             # Name reuse is deliberately conservative: don't delete an old UUID
             # under a currently present target name. Node aggregates aren't orphan data.
             # Rebind retains the node ID. Never let a new host classify the old
             # host's history, or guess a generation for pre-1.0 rows.
-            where = f'node=? AND host_epoch=? AND {field}>=? AND {field}<? AND target<>?'
-            args = [row['id'], row['host_epoch'], start, min(before, row['sampled']), '']
+            window, bounds = storage.window(table, start, min(before, row['sampled']))
+            where = f'node=? AND host_epoch=? AND {window} AND target<>?'
+            args = [row['id'], row['host_epoch'], *bounds, '']
             if targets:
                 where += ' AND target NOT IN (' + ','.join('?' for _ in targets) + ')'
                 args.extend(targets)
-            if identities and table in ('samples', 'events'):
+            if identities and table in ('samples', 'history_rollups', 'events'):
                 # Retain histories bound to a still-present UUID after a rename.
                 identity = 'uuid' if table == 'events' else (
                     "CAST(metrics AS JSONB)->>'uuid'" if isinstance(db, Postgres) else
@@ -168,12 +171,13 @@ def _measure(db, request, deadline):
     scopes, anchors, skipped = _scopes(db, request, deadline)
     counts = ({t: 0 for t in storage.HISTORY} if request['mode'] == 'history' else
               {t: 0 for t in ('logs', 'operations')} if request['mode'] == 'logs' else
-              {t: 0 for t in ('samples', 'events', 'reports')})
+              {t: 0 for t in ORPHAN_TABLES})
     times, rows, total_bytes, checksum = [], 0, 0, 0
     for table, field, where, args in scopes:
         check_deadline(db, deadline)
         # Unordered multiset checksum avoids an unbounded ORDER BY sort or a
         # Python row buffer. Equal counts with changed contents don't pass confirmation.
+        last_field = storage.last_field(table, field)
         sql = f'SELECT * FROM {table} WHERE {where}'
         if isinstance(db, Postgres):
             iterator = db.stream(sql, args)
@@ -192,9 +196,10 @@ def _measure(db, request, deadline):
                 value = row[field]
                 if value is not None:
                     if not times:
-                        times = [value, value]
+                        times = [value, row[last_field]]
                     else:
-                        times[0] = min(times[0], value); times[1] = max(times[1], value)
+                        times[0] = min(times[0], value)
+                        times[1] = max(times[1], row[last_field])
         finally:
             iterator.close()
     fingerprint = hashlib.sha256(json.dumps([request, counts, anchors, checksum], sort_keys=True,
@@ -203,13 +208,13 @@ def _measure(db, request, deadline):
                 last=times[1] if times else None, skipped=skipped), scopes, fingerprint
 
 
-def _token(fingerprint):
+def preview_token(fingerprint):
     payload = json.dumps(dict(v=1, expires=s.now() + TOKEN_TTL, fingerprint=fingerprint),
                          separators=(',', ':')).encode()
     return base64.urlsafe_b64encode(payload).decode() + '.' + hmac.new(_KEY, payload, 'sha256').hexdigest()
 
 
-def _read_token(token):
+def read_preview_token(token):
     try:
         s.require(isinstance(token, str) and len(token) <= 512)
         encoded, signature = token.split('.')
@@ -227,7 +232,7 @@ def preview(db, data):
     request = _request(data)
     with budget(db) as deadline:
         result, _, fingerprint = _measure(db, request, deadline)
-    return dict(result, token=_token(fingerprint))
+    return dict(result, token=preview_token(fingerprint))
 
 
 def clean(db, data):
@@ -237,12 +242,12 @@ def clean(db, data):
     request = _request({k: data[k] for k in ('mode', 'node', 'before', 'start') if k in data})
     s.require(data['before'] is not None, '必须先预览清理范围')
     s.require(type(data['counts']) is dict)
-    expected = _read_token(data['token'])
+    expected = read_preview_token(data['token'])
     for count in data['counts'].values():
         s.number(count)
     with budget(db) as deadline:
         result, scopes, fingerprint = _measure(db, request, deadline)
-        s.require(fingerprint == expected == _read_token(data['token']),
+        s.require(fingerprint == expected == read_preview_token(data['token']),
                   '清理预览已过期或数据已变化，请重新预览后确认')
         s.require(data['counts'] == result['counts'], '历史数据已变化，请重新预览')
         deleted = dict.fromkeys(result['counts'], 0)

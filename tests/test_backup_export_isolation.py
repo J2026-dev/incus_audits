@@ -17,7 +17,7 @@ from audit.database import initialize
 TRANSIENT = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations',
              'backup_latest', 'maintenance_holds', 'remote_backup_jobs', 'remote_backup_workers',
              'remote_restore_jobs', 'remote_restore_workers', 'backup_schedules', 'backup_schedule_slots',
-             'tg_capacity_breaches')
+             'tg_capacity_breaches', 'downsample_runs')
 DAV = dict(DAV_URL='https://dav.invalid/private-backup', DAV_USER='export-private-user',
            DAV_PASSWORD='export-private-password')
 INTEGRATIONS = dict(AI_BASE_URL='https://ai.invalid/v1', AI_MODEL='test-model',
@@ -43,6 +43,12 @@ class BackupExportIsolation(unittest.TestCase):
                         password_hash=self.marker('password_hash'), revision='revision', superuser=1, permissions='[]')
             self.insert(db, 'pairing', hash=self.marker('pairing'), name='unclaimed-node', expires=self.ts + 600)
             self.insert(db, 'outbox', ts=self.ts, body=self.marker('outbox'), kind='disk')
+            self.insert(db, 'downsample_runs', node=1, updated=self.ts, status='idle',
+                        signature=self.marker('downsample_progress'))
+            self.insert(db, 'downsample_policy', scope_node=0, after_hours=6, bucket_minutes=5)
+            self.insert(db, 'downsample_policy', scope_node=1, after_hours=12, bucket_minutes=15)
+            self.insert(db, 'history_rollups', node=1, host_epoch='epoch', target='p/ct',
+                        first_ts=self.ts - 200, last_ts=self.ts - 100, step=300, metrics=json.dumps({'uuid': UUID}))
             self.insert(db, 'tg_capacity_breaches', node=1, epoch='epoch', pool='pool',
                         series=self.marker('capacity_breach'))
             self.insert(db, 'commands', id=self.marker('command'), node=1, target='p/ct', uuid=UUID,
@@ -156,7 +162,7 @@ class BackupExportIsolation(unittest.TestCase):
         for table in TRANSIENT:
             self.assertTrue(before[table], table)
             self.assertEqual(exported[table], [], table)
-        for table in ('nodes', 'abuse_cases', 'reports', 'operations'):
+        for table in ('nodes', 'abuse_cases', 'reports', 'operations', 'downsample_policy', 'history_rollups'):
             self.assertEqual(exported[table], before[table], table)
         with s.connect(target) as db:
             self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0], 'ok')

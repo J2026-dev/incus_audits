@@ -88,7 +88,7 @@ const fields = {
   src_count: "不同来源 IP (个)",
   dst_count: "不同去向 IP (个)",
   mbps: "上下行合计 (Mbps)",
-  raw_hours: "实例与宿主机采样明细保留 (1–336 小时)",
+  raw_hours: "实例与宿主机历史保留，含汇总 (1–336 小时)",
   trend_days: "趋势保留 (7–365 天)",
   event_days: "事件与报告 (1–365 天)",
   backup_hours: "自动备份 (小时，0 关闭)",
@@ -324,7 +324,7 @@ function render() {
     date(state.ts).split(" ").pop();
   $("#health").innerHTML = '<span class="dot">审计服务正常</span>';
   $("#policy").textContent =
-    `原始 ${state.settings.raw_hours}h · 趋势 ${state.settings.trend_days}d · v${state.version}`;
+    `历史 ${state.settings.raw_hours}h · 趋势 ${state.settings.trend_days}d · v${state.version}`;
   // Dashboard polling recreates markup, not the selected history request.
   if (page !== "nodes" || !node()) resetHostHistory();
   else if (hostHistoryRequest && !hostHistoryCurrent(hostHistoryRequest)) hostHistoryRequest = null;
@@ -536,6 +536,18 @@ const hostHistoryMetrics = [
   {key:"instances", coverage:"instances", label:"全部实例", kind:"count"},
 ];
 const historyNumber = n => Number.isFinite(n) && n >= 0 ? n : null;
+function historyRollupNotice(data, network = false) {
+  const count = historyNumber(data.rollup_samples), step = historyNumber(data.rollup_step);
+  let notice = "";
+  if (count > 0) {
+    const period = step > 0 ? `，最长汇总周期 ${unit(step / 60, " 分钟")}` : "";
+    const detail = network ? "较早的对端 IP 仅保留有限摘要，地址列表与观察次数可能不完整。" : "均值按各指标的有效样本数加权。";
+    notice = `<small>已计入 ${unit(count)} 条低精度汇总样本${period}。${detail}</small>`;
+  }
+  if (data.partial_rollup === true)
+    notice += "<small><strong>部分汇总已略过：</strong>汇总片段跨越查询起点，无法单独统计窗口内的采样。</small>";
+  return notice;
+}
 function historyValue(row, metric) {
   const count = historyNumber(row.coverage?.[metric.coverage]);
   const value = historyNumber(row[metric.key]);
@@ -575,7 +587,8 @@ function hostHistoryChart(data, rows, metric, cap) {
   const average = stats ? stats.mean : count ? valid.reduce((sum, v) => sum + v.value * v.count, 0) / count : null;
   const total = historyNumber(data.samples);
   const missing = total == null ? null : Math.max(0, total - count);
-  const heading = `<div class="host-history-metric"><b>${metric.label}</b><small>${stats ? "有效原始采样平均" : "有效采样加权平均（分桶近似）"}</small><strong>${historyFormat(metric, average)}</strong>
+  const averageLabel = historyNumber(data.rollup_samples) > 0 ? "有效采样加权平均" : "有效原始采样平均";
+  const heading = `<div class="host-history-metric"><b>${metric.label}</b><small>${stats ? averageLabel : "有效采样加权平均（分桶近似）"}</small><strong>${historyFormat(metric, average)}</strong>
     <small>指标覆盖 ${unit(count)} / ${unit(total)} 条实际记录 · 缺测 ${unit(missing)} 条</small></div>
     <div class="host-history-extrema"><span>采样最低<b>${stats ? historyFormat(metric, stats.min) : "—"}</b></span><span>采样最高<b>${stats ? historyFormat(metric, stats.max) : "—"}</b></span></div>
     <small class="host-history-observed">${stats?.count ? `有效观测 ${date(stats.first)} 至 ${date(stats.last)}` : stats ? "该指标没有有效观测" : "旧主控未提供原始采样极值与观测时间"}</small>`;
@@ -623,13 +636,17 @@ function hostHistoryResult() {
   // Shared scales for related metrics make the small charts comparable.
   caps.rate = historyCeiling(caps.rate);
   caps.count = historyCeiling(caps.count);
+  const noSamples = () => data.partial_rollup === true
+    ? empty("所选时段没有可计入的宿主机采样", "缺失数据不补零。")
+    : empty("所选时段暂无宿主机采样", "可能尚未上报、超出保留范围或节点已重新绑定；缺失数据不补零。");
   return `<div class="host-history-summary" role="status"><b>${date(data.start)} 至 ${date(data.end)}（不含）</b>
       <small>实际记录 ${unit(samples)} 条 · 当前采样周期 ${unit(interval, " 秒")} · 按当前周期估算约 ${unit(expected)} 次（非采样可靠率，历史周期可能不同）</small>
-      <small>每桶 ${duration} · 明细保留 ${unit(retention, " 小时")} · 重新绑定后从新时间线开始显示。</small>
+      <small>每桶 ${duration} · 历史保留 ${unit(retention, " 小时")}（含原始采样和汇总） · 重新绑定后从新时间线开始显示。</small>
+      ${historyRollupNotice(data)}
       ${observed ? `<small>实际首末报告 ${date(first)} 至 ${date(last)}；两者之间不代表持续采样。</small>` : ""}
-      ${retention != null && request.hours > retention ? `<small class="host-history-retention">所选 ${unit(request.hours, " 小时")} 超过明细保留范围，仅查询最近 ${unit(retention, " 小时")}；不会补回已清理或升级前的数据。</small>` : ""}</div>
-    ${samples === 0 ? empty("所选时段暂无宿主机采样", "可能尚未上报、超出保留范围或节点已重新绑定；缺失数据不补零。") : `<div class="host-history-charts">${hostHistoryMetrics.map(m => hostHistoryChart(data, rows, m, caps[m.kind])).join("")}</div>
-      <small class="host-history-note"><i></i>阴影 / 断线 = 整桶没有该指标有效数据，不作插值；桶内少量采样不代表整桶完整覆盖。曲线点为桶内平均值，采样最高/最低取自有效原始记录，不是曲线极值，也不代表采样间隔内的真实瞬时峰值。缺测数只计算已接收报告中缺失的指标，不包括未收到的报告。实例数为上报数量，磁盘为宿主机所测锚点文件系统（非存储池合计），速率为默认路由所选网卡的字节/秒（非全部网卡或容器流量合计）。</small>`}
+      ${retention != null && request.hours > retention ? `<small class="host-history-retention">所选 ${unit(request.hours, " 小时")} 超过历史保留范围，仅查询最近 ${unit(retention, " 小时")}；不会补回已清理或升级前的数据。</small>` : ""}</div>
+    ${samples === 0 ? noSamples() : `<div class="host-history-charts">${hostHistoryMetrics.map(m => hostHistoryChart(data, rows, m, caps[m.kind])).join("")}</div>
+      <small class="host-history-note"><i></i>阴影 / 断线 = 整桶没有该指标有效数据，不作插值；桶内少量采样不代表整桶完整覆盖。曲线点为桶内平均值，采样最高/最低取自有效采样，不是曲线极值，也不代表采样间隔内的真实瞬时峰值。缺测数只计算已接收报告中缺失的指标，不包括未收到的报告。实例数为上报数量，磁盘为宿主机所测锚点文件系统（非存储池合计），速率为默认路由所选网卡的字节/秒（非全部网卡或容器流量合计）。</small>`}
     <small>仅展开、切换节点或时段、节点绑定/配置版本变更、点击刷新历史时读取；普通实时快照更新不会重复查询历史。</small>`;
 }
 
@@ -1255,7 +1272,7 @@ function instances() {
     : empty("没有匹配的容器");
 }
 function historyTable(result) {
-  if (!result.rows.length) return empty("所选时段还没有采样");
+  if (!result.rows.length) return empty(result.partial_rollup === true ? "所选时段没有可计入的网络采样" : "所选时段还没有采样");
   const span = (b, k) => `${unit(b[k + "_min"])} / ${unit(b[k])}`;
   const rows = result.rows.map((b) => `<tr>
     <td>${new Date(b.ts * 1000).toLocaleString("zh-CN", {month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hour12:false})}</td>
@@ -1420,7 +1437,8 @@ function profile(n, r, archived = false) {
     try {
       const data = await api("network", { id:n.id, target:target(r), hours:+range.value });
       if (request !== sequence || !panel.isConnected) return;
-      panel.innerHTML = `<small>每 ${data.step / 60} 分钟一行 · 明细保留 ${data.retention} 小时 · * 部分采样缺少流量增量</small>
+      panel.innerHTML = `<small>每 ${data.step / 60} 分钟一行 · 历史保留 ${data.retention} 小时（含原始采样和汇总） · * 部分采样缺少流量增量</small>
+        ${historyRollupNotice(data, true)}
         ${historyTable(data)}
         ${instanceAddressPanel(data)}
         <div class="row"><b>连接分布</b><div class="spacer"></div><select aria-label="统计窗口" id="peer-range" ${archived ? "disabled" : ""}><option value="now">${n.online ? "当前快照" : "离线快照"}</option><option value="period">所选历史时段</option></select></div>
@@ -2914,6 +2932,7 @@ const operationActions = new Map([
   ["backup/scheduled", "计划自动触发容器备份"], ["backup/schedule", "配置计划备份"], ["restore/request", "请求恢复到新实例"],
   ["inspection", "请求进程取证"], ["ack", "确认事件"], ["settings", "修改系统设置"],
   ["purge", "清理数据"], ["integrations", "操作外部服务配置"],
+  ["data/clean", "清理主控历史"], ["data/policy", "修改数据保留策略"], ["data/downsample/save", "修改历史降采样策略"],
   ["administrators/create", "添加管理员"], ["administrators/update", "修改管理员"], ["administrators/delete", "删除管理员"],
   ["audit", "请求 AI 审计"], ["backup", "备份主控"], ["root/passwd", "重置主控管理员密码"],
 ]);

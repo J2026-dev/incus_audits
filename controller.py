@@ -17,7 +17,7 @@ import time
 from urllib.parse import urlsplit
 
 from audit import remote_backup, remote_restore, backup_schedules, risk_audit
-from audit import data_cleanup, data_inventory, data_retention
+from audit import data_cleanup, data_inventory, data_retention, downsample
 from audit import store as s
 from audit.services import (Services, configure_telegram_digest, configure_telegram_notifications,
                             report_telegram_capacity, take_telegram_preferences)
@@ -52,6 +52,7 @@ WEB_PERMISSIONS = {
     'system/health': 'superuser', 'storage': 'data', 'purge': 'data',
     'data/inventory': 'data', 'data/preview': 'data', 'data/clean': 'data',
     'data/retention': 'data', 'data/policy': 'data',
+    'data/downsample': 'data', 'data/downsample/preview': 'data', 'data/downsample/save': 'data',
     'abuse/coverage': None, 'host-history': None, 'pool-history': None, 'network': None,
 }
 
@@ -459,6 +460,11 @@ class Handler(BaseHTTPRequestHandler):
             with s.connect(app.path) as db:
                 result = storage.preview(db, data)
             return self.send(result)
+        if route in ('data/downsample', 'data/downsample/preview'):
+            with s.connect(app.path) as db:
+                self.session(db, permission)
+                result = downsample.listing(db, data) if route == 'data/downsample' else downsample.preview(db, data)
+            return self.send(result)
         if route in ('data/inventory', 'data/preview', 'data/retention'):
             with s.connect(app.path) as db:
                 self.session(db, 'superuser' if route == 'data/preview' and data.get('mode') == 'logs' else permission)
@@ -520,9 +526,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.begin_operation(self.session(db, permission), route, data)
                 if route == 'data/clean' and data.get('mode') == 'logs':
                     self.session(db, 'superuser')
-                if route == 'data/policy':
-                    s.require(not app.demo, '演示模式不保存清理策略')
-                    if data.get('action') == 'global':
+                if route in ('data/policy', 'data/downsample/save'):
+                    s.require(not app.demo, '演示模式不保存数据策略')
+                    global_policy = data.get('action') == 'global' if route == 'data/policy' else data.get('node') == 0
+                    if global_policy:
                         self.session(db, 'superuser')
                     else:
                         node = self.operation_node(db, data.get('node'))
@@ -596,9 +603,9 @@ class Handler(BaseHTTPRequestHandler):
                 elif route == 'data/clean':
                     s.require(not app.demo, '演示模式不清理历史')
                     result = data_cleanup.clean(db, data)
-                elif route == 'data/policy':
-                    result = data_retention.configure(db, data)
-                    if data.get('action') != 'global':
+                elif route in ('data/policy', 'data/downsample/save'):
+                    result = (data_retention if route == 'data/policy' else downsample).configure(db, data)
+                    if not global_policy:
                         s.rotate_node_revision(db, node['id'])
                 else:
                     return self.send({}, 404)

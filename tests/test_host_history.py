@@ -55,9 +55,105 @@ class HostHistory(unittest.TestCase):
         self.assert_empty(data)
         self.assertEqual(set(data), {'node', 'hours', 'start', 'end', 'step', 'retention',
                                     'rows', 'samples', 'interval', 'expected',
-                                    'summary', 'first_sample', 'last_sample'})
+                                    'summary', 'first_sample', 'last_sample',
+                                    'rollup_samples', 'rollup_step', 'partial_rollup'})
+        self.assertEqual((data['rollup_samples'], data['rollup_step']), (0, 0))
+        self.assertIs(data['partial_rollup'], False)
         self.assertFalse(self.rows(data))
         json.dumps(data, allow_nan=False)
+
+    def rollup(self, db, first, last, step, count, stats, *, epoch='current', node=1, target=''):
+        db.execute("""INSERT INTO history_rollups(node,host_epoch,target,first_ts,last_ts,step,metrics)
+                      VALUES(?,?,?,?,?,?,?)""",
+                   (node, epoch, target, first, last, step, json.dumps(dict(count=count, stats=stats))))
+
+    def test_mixed_fragments_weighted_by_valid_samples_and_rebucketed(self):
+        t = self.ts  # UTC hour boundary
+        with s.connect(self.path, True) as db:
+            db.execute("UPDATE nodes SET host_epoch='current' WHERE id=1")
+        for offset, cpu in ((10, 50), (800, 0), (905, 25)):
+            self.ts = t + offset
+            self.push(dict(cpu=cpu))
+        self.ts = t + 3600
+        with s.connect(self.path, True) as db:
+            # Two disjoint fragments in one 5-minute bucket, plus a coarser
+            # fragment and raw samples on both sides of the fragments.
+            self.rollup(db, t+30, t+60, 300, 3, dict(cpu=[2, 100, 0, 100, t+30, t+45, 100],
+                         rx_rate=[1, 0.0001, 0.0001, 0.0001, t+45, t+45, 0.0001]))
+            self.rollup(db, t+110, t+120, 300, 2, dict(cpu=[1, 10, 10, 10, t+120, t+120, 10]))
+            self.rollup(db, t+320, t+730, 900, 3, dict(cpu=[3, 70, 10, 30, t+320, t+730, 30],
+                         rx_rate=[2, 0.0006, 0.0002, 0.0004, t+320, t+510, 0.0004]))
+        data = self.query()
+        self.assertEqual((data['samples'], data['rollup_samples'], data['rollup_step']), (11, 8, 900))
+        self.assertIs(data['partial_rollup'], False)
+        self.assertEqual((data['first_sample'], data['last_sample']), (t+10, t+905))
+        self.assertEqual(data['summary']['cpu'], dict(count=9, mean=28.333, min=0, max=100,
+                                                     first=t+10, last=t+905))
+        self.assertEqual(data['summary']['rx_rate'], dict(count=3, mean=0, min=0.0001, max=0.0004,
+                                                         first=t+45, last=t+510))
+        self.assertEqual(data['step'], 900)
+        self.assertEqual([r['ts'] for r in data['rows']], list(range(t, t+3601, 900)))
+        self.assertEqual([(r['samples'], r['coverage']['cpu'], r['cpu']) for r in data['rows']],
+                         [(10, 8, 28.75), (1, 1, 25)] + [(0, 0, None)] * 3)
+        self.assertEqual(data['rows'][0]['coverage']['running'], 2)
+        self.assertEqual(data['rows'][0]['running'], 0)
+        self.assertIsNone(data['rows'][0]['tx_rate'])
+        self.assertNotIn('current', json.dumps(data, allow_nan=False))
+
+    def test_partial_rollup_boundary_and_retention(self):
+        start = self.ts + 120
+        self.ts = start + 3599
+        with s.connect(self.path, True) as db:
+            db.execute("UPDATE nodes SET host_epoch='current' WHERE id=1")
+            s.configure(db, {'raw_hours': 1})
+            self.rollup(db, start-100, start-80, 3600, 2, {})  # entirely outside
+            self.rollup(db, self.ts-10, self.ts+1, 300, 2, {})  # includes a future sample
+        self.assertIs(self.query()['partial_rollup'], False)
+        with s.connect(self.path, True) as db:
+            self.rollup(db, start-50, start, 3600, 2, dict(cpu=[2, 200, 100, 100, start-50, start, 100]))
+        data = self.query()
+        self.assert_empty(data)
+        self.assertIs(data['partial_rollup'], True)  # last_ts == start is an overlap
+        self.assertEqual((data['rollup_samples'], data['rollup_step'], data['step']), (0, 0, 60))
+        with s.connect(self.path, True) as db:
+            self.rollup(db, start+5, start+30, 300, 2, dict(cpu=[1, 0, 0, 0, start+5, start+5, 0]))
+        for hours, step in ((1, 300), (6, 300), (336, 7200)):
+            with self.subTest(hours=hours):
+                data = self.query(hours)
+                self.assertEqual((data['start'], data['end']), (start, self.ts+1))
+                self.assertIs(data['partial_rollup'], True)
+                self.assertEqual((data['samples'], data['rollup_samples']), (2, 2))
+                self.assertEqual((data['rollup_step'], data['step']), (300, step))
+                self.assertEqual(data['summary']['cpu']['max'], 0)
+                self.assertEqual((data['first_sample'], data['last_sample']), (start+5, start+30))
+
+    def test_rollup_only_inclusive_edges_and_exact_identity(self):
+        start = self.ts - 3599
+        with s.connect(self.path, True) as db:
+            db.execute("UPDATE nodes SET host_epoch='current' WHERE id=1")
+            for scope in (dict(epoch='previous'), dict(epoch=''), dict(node=2), dict(target='p/vm')):
+                self.rollup(db, start-1, start, 3600, 2, {}, **scope)
+                self.rollup(db, start+30, start+40, 3600, 2, {}, **scope)
+            self.rollup(db, start, start+15, 900, 2, {})
+            self.rollup(db, self.ts, self.ts, 3600, 1, dict(cpu=[1, 8, 8, 8, self.ts, self.ts, 8]))
+        data = self.query()
+        self.assertIs(data['partial_rollup'], False)
+        self.assertEqual((data['samples'], data['rollup_samples']), (3, 3))
+        self.assertEqual((data['rollup_step'], data['step']), (3600, 3600))
+        self.assertEqual((data['first_sample'], data['last_sample']), (start, self.ts))
+        self.assertEqual([r['cpu'] for r in data['rows']], [None, 8])
+        with s.connect(self.path, True) as db:
+            self.token = s.enroll(db, s.rebind(db, dict(id=1, confirm='node')))
+        with s.connect(self.path) as db:
+            streamed = Mock(wraps=db)
+            streamed.stream = Mock()
+            self.assert_empty(host_history.history(streamed, dict(node=1, hours=1)))
+            streamed.stream.assert_not_called()
+        self.push(dict(cpu=4))
+        fresh = self.query()
+        self.assertEqual((fresh['samples'], fresh['rollup_samples'], fresh['rollup_step']), (1, 0, 0))
+        self.assertIs(fresh['partial_rollup'], False)
+        self.assertEqual(fresh['summary']['cpu']['mean'], 4)
 
     def test_summary_raw_spikes_weighting_and_precision(self):
         first = self.ts
@@ -140,6 +236,7 @@ class HostHistory(unittest.TestCase):
             data = host_history.history(streamed, dict(node=1, hours=6))
             streamed.stream.assert_called_once()
             self.assertIn('FROM host_samples', streamed.stream.call_args.args[0])
+            self.assertIn('FROM history_rollups', streamed.stream.call_args.args[0])
             self.assertEqual(streamed.execute.call_count, 2)  # node and effective retention
             self.assertTrue(all('host_samples' not in call.args[0]
                                 for call in streamed.execute.call_args_list))

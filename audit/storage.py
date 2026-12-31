@@ -3,8 +3,24 @@ from .database import Postgres
 from . import abuse
 from .store import log, now, number, require
 
-# The timestamp defines membership. A trend covers an entire hour, not one instant.
-HISTORY = {'samples': 'ts', 'host_samples': 'ts', 'pool_samples': 'ts', 'hourly': 'hour', 'events': 'ended', 'reports': 'ts', 'abuse_cases': 'finished'}
+HISTORY = {'samples': 'ts', 'host_samples': 'ts', 'history_rollups': 'first_ts', 'pool_samples': 'ts',
+           'hourly': 'hour', 'events': 'ended', 'reports': 'ts', 'abuse_cases': 'finished'}
+
+
+def last_field(table, field):
+    return 'last_ts' if table == 'history_rollups' else field
+
+
+def window(table, start, end):
+    # Manual deletion must cover every represented sample. A rollup's actual
+    # inclusive endpoints need not coincide with its nominal bucket boundaries.
+    field = HISTORY[table]
+    where = f'{field}>=? AND {field}<?'
+    args = [start, end - 3599 if table == 'hourly' else end]
+    if table == 'history_rollups':
+        where += ' AND last_ts>=first_ts AND last_ts<?'
+        args.append(end)
+    return where, args
 
 
 def scope(db, data):
@@ -13,8 +29,7 @@ def scope(db, data):
     if node:
         require(db.execute('SELECT 1 FROM nodes WHERE id=?', (node,)).fetchone(), '节点不存在，请重新选择')
     for table, field in HISTORY.items():
-        where = f'{field}>=? AND {field}<?'
-        args = [start, end - 3599 if table == 'hourly' else end]
+        where, args = window(table, start, end)
         if node:
             where += ' AND node=?'
             args.append(node)
@@ -23,6 +38,17 @@ def scope(db, data):
             where += guard
             args.extend(extra)
         yield table, field, where, args
+
+
+def _legacy_scope(db, data):
+    # The original management dialog renders a fixed set of count labels.
+    # Count each rollup once under the corresponding visible sample category.
+    for table, field, where, args in scope(db, data):
+        if table == 'history_rollups':
+            yield 'samples', table, field, where + " AND target<>''", args
+            yield 'host_samples', table, field, where + " AND target=''", args
+        else:
+            yield table, table, field, where, args
 
 
 def preview(db, data):
@@ -34,9 +60,10 @@ def preview(db, data):
     else:
         size = db.execute('PRAGMA page_count').fetchone()[0] * db.execute('PRAGMA page_size').fetchone()[0]
     counts, times = {}, []
-    for table, field, where, args in scope(db, data):
-        row = db.execute(f'SELECT count(*),min({field}),max({field}) FROM {table} WHERE {where}', args).fetchone()
-        counts[table] = row[0]
+    for label, table, field, where, args in _legacy_scope(db, data):
+        row = db.execute(f'SELECT count(*),min({field}),max({last_field(table, field)}) '
+                         f'FROM {table} WHERE {where}', args).fetchone()
+        counts[label] = counts.get(label, 0) + row[0]
         if row[0]:
             times.extend([row[1], row[2]])
     return dict(size=size, end=data['end'], counts=counts, first=min(times, default=None), last=max(times, default=None))
@@ -46,11 +73,14 @@ def purge(db, data):
     require(set(data) == {'node', 'start', 'end', 'counts', 'confirm'})
     require(data['confirm'] == '清除历史', '确认文字不匹配')
     counts = data['counts']
-    require(isinstance(counts, dict) and set(counts) == HISTORY.keys())
+    require(isinstance(counts, dict) and set(counts) == HISTORY.keys() - {'history_rollups'})
+    for count in counts.values():
+        number(count)
     # Called inside a write transaction. Any mismatch rolls back the entire request.
-    for table, _, where, args in scope(db, data):
-        deleted = db.execute(f'DELETE FROM {table} WHERE {where}', args).rowcount
-        require(deleted == number(counts[table]), '历史数据已变化，请重新预览后再清理')
+    deleted = dict.fromkeys(counts, 0)
+    for label, table, _, where, args in _legacy_scope(db, data):
+        deleted[label] += db.execute(f'DELETE FROM {table} WHERE {where}', args).rowcount
+    require(deleted == counts, '历史数据已变化，请重新预览后再清理')
     # Transient evidence is not part of historical preview counts, but must not
     # survive deletion of the matching node/time range. Include in-flight jobs.
     where = 'created<? AND (finished IS NULL OR finished>=?)'

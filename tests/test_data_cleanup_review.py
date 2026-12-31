@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import agent
-from audit import (abuse, data_cleanup as cleanup, host_history, operations,
+from audit import (abuse, data_cleanup as cleanup, downsample, host_history, operations,
                    pool_history, remote_backup, remote_restore, storage, store as s)
 
 
@@ -26,7 +26,7 @@ class CleanupReview(unittest.TestCase):
         self.db.row_factory = sqlite3.Row
         self.addCleanup(self.db.close)
         for module in (s, abuse, host_history, pool_history, operations,
-                       remote_backup, remote_restore, cleanup):
+                       remote_backup, remote_restore, cleanup, downsample):
             self.db.executescript(module.SCHEMA)
         for node, seen in ((1, self.ts), (2, self.ts - 1000)):
             self.db.execute(

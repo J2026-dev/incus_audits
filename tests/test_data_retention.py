@@ -112,13 +112,22 @@ class DataRetentionTest(unittest.TestCase):
             self.configure(db, raw_hours=1, logs_days=1, operations_days=1, cleanup_minute=120)
             self.configure(db, 'node', raw_hours=1, cleanup_minute=60)
             self.configure(db, 'node', node=2, raw_hours=1)
+
             def seed(node):
                 db.execute('INSERT INTO samples(ts,node,target,metrics) VALUES(?,?,?,?)', (day-86400, node, 'p/ct', '{}'))
+                db.execute("INSERT INTO history_rollups VALUES(?,'epoch','',?,?,300,'{}')",
+                           (node, day-86400, day-86300))
+
             for node in (1, 2, 3, 99):
                 seed(node)
             db.execute('INSERT INTO logs(ts,action) VALUES(?,?)', (day-2*86400, 'synthetic'))
             operations.record(db, day-2*86400, 'root', 'data/policy')
-            remaining = lambda: [r[0] for r in db.execute('SELECT node FROM samples ORDER BY node')]
+
+            def remaining():
+                raw = [r[0] for r in db.execute('SELECT node FROM samples ORDER BY node')]
+                self.assertEqual([r[0] for r in db.execute('SELECT node FROM history_rollups ORDER BY node')], raw)
+                return raw
+
             s.maintain(db)
             self.assertEqual(remaining(), [1, 3, 99])
             self.ts = day + 60*60
@@ -138,10 +147,10 @@ class DataRetentionTest(unittest.TestCase):
             s.maintain(db)
             self.ts = day - 1
             s.maintain(db)
-            self.assertEqual(db.execute('SELECT count(*) FROM samples').fetchone()[0], 2)
+            self.assertEqual(remaining(), [1, 3])
             self.ts = day + 86400 + 120*60
             s.maintain(db)
-            self.assertEqual(db.execute('SELECT count(*) FROM samples').fetchone()[0], 0)
+            self.assertEqual(remaining(), [])
 
     def test_failed_daily_round_rolls_back_without_consuming_slot(self):
         with connect(self.path, True) as db:
@@ -198,6 +207,7 @@ class DataRetentionTest(unittest.TestCase):
 
     def test_node_cutoffs_all_historical_tables_and_orphan_fallback(self):
         tables = (('samples', 'ts', 'raw_hours', 3600), ('host_samples', 'ts', 'raw_hours', 3600),
+                  ('history_rollups', 'first_ts', 'raw_hours', 3600),
                   ('pool_samples', 'ts', 'raw_hours', 3600), ('pool_series', 'last_seen', 'raw_hours', 3600),
                   ('hourly', 'hour', 'trend_days', 86400), ('events', 'ended', 'event_days', 86400),
                   ('reports', 'ts', 'event_days', 86400), ('abuse_cases', 'finished', 'event_days', 86400))
@@ -219,6 +229,10 @@ class DataRetentionTest(unittest.TestCase):
                             db.execute("INSERT INTO samples(ts,node,target,metrics) VALUES(?,?,'p/c','{}')", (value, node))
                         elif table == 'host_samples':
                             db.execute("INSERT INTO host_samples VALUES(?,'epoch',?,'{}')", (node, value))
+                        elif table == 'history_rollups':
+                            # An expired first sample must not survive behind a retained last sample.
+                            db.execute("INSERT INTO history_rollups VALUES(?,'epoch',?,?,?,300,'{}')",
+                                       (node, '' if node == 1 else 'p/c', value, value + 60))
                         elif table == 'pool_samples':
                             db.execute("INSERT INTO pool_samples(node,epoch,pool,series,ts,status) "
                                        "VALUES(?,'epoch','pool','series',?,'ok')", (node, value))
@@ -360,8 +374,10 @@ class DataRetentionTest(unittest.TestCase):
     def test_network_uses_node_raw_retention(self):
         with connect(self.path, True) as db:
             self.configure(db, 'node', raw_hours=48)
-            db.execute("INSERT INTO samples(ts,node,target,metrics) VALUES(?,1,'p/c',?)",
-                       (self.ts - 36 * 3600, json.dumps({'tcp': 12})))
+            epoch = str(uuid4())
+            db.execute('UPDATE nodes SET host_epoch=? WHERE id=1', (epoch,))
+            db.execute("INSERT INTO samples(ts,node,target,metrics,host_epoch) VALUES(?,1,'p/c',?,?)",
+                       (self.ts - 36 * 3600, json.dumps({'tcp': 12}), epoch))
             result = s.network(db, dict(id=1, target='p/c', hours=168))
             self.assertEqual(result['retention'], 48)
             self.assertEqual(len(result['rows']), 1)
