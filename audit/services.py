@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import integrations, inspection, process_analysis, backup_schedules, operations, store as s
 from .database import dump_postgres
-from . import notify, pool_history
+from . import notify, pool_history, webdav_check
 
 LEVELS = {'process': 0, 'snapshot': 0, 'hour': 3600, 'day': 86400}
 TG_DIGEST_WINDOWS = {'tg_digest_daily': 1, 'tg_digest_weekly': 7}
@@ -528,6 +528,7 @@ class Services:
         self.env = integrations.load(self.file, source)
         self.config_lock = threading.Lock()
         self.backup_lock = threading.Lock()
+        self.dav_verify_lock = threading.Lock()
         self.ai_lock = threading.Lock()
         self.tg_tone = 'plain' if self.env.get('TG_TONE', source.get('TG_TONE')) == 'plain' else 'cat'
         if 'TG_TONE' not in self.env and source.get('TG_TONE') in ('cat','plain'):
@@ -549,6 +550,15 @@ class Services:
 
     def configure(self, data):
         group, action = data.get('service'), data.get('action')
+        if group == 'dav' and action == 'verify':
+            s.require(set(data) == {'service', 'action', 'confirm', 'fields'} and data['confirm'] == 'verify-dav',
+                      '请确认创建并回读临时测试文件')
+            fields = integrations.proposed(self.env, group, data['fields'], action)
+            s.require(self.dav_verify_lock.acquire(blocking=False), '正在验证 WebDAV，请稍后再试')
+            try:
+                return webdav_check.verify(fields['DAV_URL'], dav_headers(fields))
+            finally:
+                self.dav_verify_lock.release()
         s.require(group in integrations.FIELDS and (action in ('save', 'test', 'disable') or
                   (group == 'ai' and action == 'models')))
         if action in ('test', 'models'):
@@ -615,7 +625,7 @@ class Services:
                     raise ValueError
                 return {'message': '已向指定私聊发送测试消息。'}
             request(fields['DAV_URL'] + '/', None, dav_headers(fields), method='PROPFIND')
-            return {'message': '目录可访问。保存后请用「立即备份」验证写入权限。'}
+            return {'message': '目录可访问。尚未验证写入权限；可选择「验证写入与回读」。'}
         except Exception:
             raise ValueError({'ai': '测试失败，请核对地址、模型名称、密钥及额度。',
                               'tg': '发送失败，请检查 Token、私聊 ID，并先向机器人发送 /start。',

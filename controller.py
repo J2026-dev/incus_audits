@@ -443,8 +443,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(result)
         if path == '/api/v1/integrations':
             s.require(not app.demo, '演示模式不保存凭据，也不会连接外部服务')
+            verifying = data.get('service') == 'dav' and data.get('action') == 'verify'
+            if verifying:
+                self.operation['target'] = 'WebDAV 写入与回读'
             result = app.services.configure(data)
-            self.finish_external_operation('applied')
+            failed = verifying and (not result['verified'] or result['cleanup'] != 'removed')
+            self.finish_external_operation('failed' if failed else 'applied')
             return self.send(result)
         if path in ('/api/v1/inspection/status', '/api/v1/audit/evidence'):
             with s.connect(app.path) as db:

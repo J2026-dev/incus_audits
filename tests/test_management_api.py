@@ -4,6 +4,7 @@ Run from the repository root:
     python -B -m unittest discover -s tests -p test_management_api.py -v
 No background integration workers, external services or VPS are used.
 """
+import base64
 import http.client
 import json
 from pathlib import Path
@@ -22,6 +23,8 @@ HISTORY = dict(node=None, target=None, uuid=None, status='', hours=24, before=No
 UUID = 'a1111111-b111-4111-8111-c11111111111'
 OTHER_UUID = '22222222-2222-4222-8222-222222222222'
 ROUTES = (('backup/history', HISTORY), ('system/health', {}))
+DAV_VERIFY = dict(service='dav', action='verify', confirm='verify-dav', fields=dict(
+    DAV_URL='https://draft.invalid/private-collection', DAV_USER='draft-account', DAV_PASSWORD='draft-password'))
 
 
 class ManagementAPI(unittest.TestCase):
@@ -155,6 +158,72 @@ class ManagementAPI(unittest.TestCase):
         with s.connect(self.path) as db:
             self.assertEqual(db.execute("SELECT outcome FROM operations WHERE action='telegram/schedule' "
                                         "AND outcome='applied'").fetchone()[0], 'applied')
+
+    def webdav_operations(self, *private):
+        listing, _ = self.request('operations', 200, None, self.full, method='GET')
+        # Inspect raw storage (including legacy logs), not just the public projection.
+        records = json.dumps(listing, ensure_ascii=False) + '\n'.join(self.database_state())
+        for value in (*DAV_VERIFY['fields'].values(), 'draft.invalid', 'private-collection', *private):
+            self.assertNotIn(value, records)
+        return [op for op in listing['operations'] if op['action'] == 'integrations']
+
+    def test_webdav_verify_requires_full_admin_before_calling_services(self):
+        before = self.database_state()
+        with patch.object(self.api.services, 'configure') as configure:
+            self.request('integrations', 401, DAV_VERIFY)
+            self.request('integrations', 403, DAV_VERIFY, self.monitor)
+            self.request('integrations', 403, DAV_VERIFY, self.backup)
+            configure.assert_not_called()
+        self.assertEqual(self.database_state(), before)
+
+    def test_webdav_verify_demo_blocks_even_full_admin(self):
+        self.api.demo = True
+        with patch.object(self.api.services, 'configure') as configure:
+            result, _ = self.request('integrations', 400, DAV_VERIFY, self.full)
+            self.assertIn('演示模式', result['error'])
+            configure.assert_not_called()
+        self.assertEqual([op['outcome'] for op in self.webdav_operations()], ['rejected'])
+
+    def test_webdav_verify_requires_explicit_confirmation(self):
+        with patch('audit.webdav_check.verify') as verify:
+            self.request('integrations', 400, {k: v for k, v in DAV_VERIFY.items() if k != 'confirm'}, self.full)
+            self.request('integrations', 400, DAV_VERIFY | {'confirm': 'private-wrong-confirm'}, self.full)
+            verify.assert_not_called()
+        records = self.webdav_operations('private-wrong-confirm')
+        self.assertEqual([op['outcome'] for op in records], ['rejected', 'rejected'])
+
+    def test_webdav_verify_records_outcomes_without_saving_or_logging_drafts(self):
+        self.api.services.env.update(DAV_URL='https://saved.invalid/backups', DAV_USER='saved-account',
+                                     DAV_PASSWORD='saved-password')
+        saved = self.api.services.env.copy()
+        public, _ = self.request('integrations', 200, None, self.full, method='GET')
+        fields = DAV_VERIFY['fields']
+        credentials = f"{fields['DAV_USER']}:{fields['DAV_PASSWORD']}".encode()
+        token = base64.b64encode(credentials).decode()
+        filename = 'iaudit-check-' + 'a' * 32 + '.bin'
+        message = 'private-probe-message'
+        cases = ((True, 'removed', 'applied'), (True, 'pending', 'failed'),
+                 (False, 'pending', 'failed'), (False, 'not_needed', 'failed'))
+        for count, (verified, cleanup, outcome) in enumerate(cases, 1):
+            with self.subTest(verified=verified, cleanup=cleanup):
+                expected = dict(verified=verified, cleanup=cleanup, message=message,
+                                object=filename if cleanup == 'pending' else None)
+                with (patch('http.client.HTTPSConnection', side_effect=AssertionError('External HTTPS is forbidden')) as external,
+                      patch('audit.integrations.save') as save,
+                      patch('audit.webdav_check.verify', return_value=expected.copy()) as verify):
+                    result, _ = self.request('integrations', 200, DAV_VERIFY, self.full)
+                self.assertEqual(result, expected)
+                verify.assert_called_once_with(fields['DAV_URL'], {'Authorization': 'Basic ' + token})
+                save.assert_not_called()
+                external.assert_not_called()
+                self.assertEqual(self.api.services.env, saved)
+                self.assertEqual(self.request('integrations', 200, None, self.full, method='GET')[0], public)
+
+                records = self.webdav_operations(token, filename, message)
+                self.assertEqual(len(records), count)
+                op = records[0]
+                self.assertEqual((op['actor'], op['target'], op['outcome']),
+                                 ('incus', 'WebDAV 写入与回读', outcome))
 
     def test_node_order_migration_and_heartbeat_do_not_move_nodes(self):
         with s.connect(self.path, True) as db:

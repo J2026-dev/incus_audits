@@ -1020,6 +1020,9 @@ dialog:has(.detail-scroll) {
 .integration-actions { display: flex; gap: 10px; flex-wrap: wrap; }
 .integration-actions button { flex: 1; }
 #integration label, #integration input { width: 100%; min-width: 0; }
+#integration[data-service="dav"] .integration-actions button { flex: 1 1 45%; min-width: max-content; }
+#integration[data-service="dav"] [role="status"] { white-space: pre-wrap; overflow-wrap: anywhere; }
+#integration .note.warn { border-left: 4px solid #e68a21; background: var(--soft); color: var(--ink); }
 .service-row > div:first-child { flex: 1 1 65%; min-width: 0; }
 .host-title { margin: 20px 0 12px; }
 .host-grid { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 10px; margin-bottom: 10px; }

@@ -21,7 +21,7 @@
 | POST `/rebind` | `{"id":1,"confirm":"node-01"}` → 10 分钟内有效的单次 `code`。兑换时旧令牌失效、当前快照清空，保留 ID 与历史 |
 | POST `/pair/cancel` | `{"name":"node-01","expires":1700000600}` 取消对应的待用配对码 |
 | GET `/integrations` | 分组返回 `ai,tg,dav` 非密钥字段和 `has_secret` 布尔值，仅管理员；AI 另含 `AI_ENABLED`（布尔）及 `AI_SYSTEM_PROMPT`（字符串） |
-| POST `/integrations` | `{"service":"ai","action":"save","fields":{"AI_ENABLED":true,"AI_BASE_URL":"https://example.com/v1","AI_MODEL":"example","AI_API_KEY":"...","AI_SYSTEM_PROMPT":""}}`；`tg` 用 `TG_USER_ID,TG_TOKEN,TG_TONE`，`dav` 用 `DAV_URL,DAV_USER,DAV_PASSWORD`。除 `AI_ENABLED` 为布尔值外其余配置字段为字符串。支持 `save,test,disable`，AI 额外支持 `models`，详见下文。 |
+| POST `/integrations` | `{"service":"ai","action":"save","fields":{"AI_ENABLED":true,"AI_BASE_URL":"https://example.com/v1","AI_MODEL":"example","AI_API_KEY":"...","AI_SYSTEM_PROMPT":""}}`；`tg` 用 `TG_USER_ID,TG_TOKEN,TG_TONE`，`dav` 用 `DAV_URL,DAV_USER,DAV_PASSWORD`。除 `AI_ENABLED` 为布尔值外其余配置字段为字符串。支持 `save,test,disable`，AI 额外支持 `models`，WebDAV 额外支持 `verify`，详见下文。 |
 | POST `/node` | `{"id":1,"interval":15}` 修改采集周期（5–300），`{"id":1,"name":"new-name"}` 重命名，或 `{"id":1,"confirm":"node-01"}` 撤销 |
 | POST `/node/order` | `{"order":[2,1],"revision":"<node_order_revision>"}`：原子替换全局节点顺序。需要节点管理权限并提交每个现存节点 ID 恰好一次（最多 2000）；列表、顺序、绑定或写入版本已变化时返回 409，不触碰单节点的处置版本。 |
 | POST `/telegram/schedule` | 全权账号设置 `{"tg_digest_daily":480,"tg_digest_weekly":-1}`，UTC 分钟 0–1439；`-1` 为关闭。周报每周一，错过 15 分钟窗口或静音时不补发。返回保存的两个配置值。 |
@@ -59,6 +59,11 @@
 自 v0.12，`rebind`、`node`、`maintenance`、`instance-meta`、`abuse/policy`、`control`、`backup/request`、`inspection` 请求必须附上确认时使用的 `node_revision`（取自 `dashboard.nodes[].revision`）。节点设置写入、重新绑定准备及实际绑定会更换该版本；普通心跳不更换。服务端在执行写事务内比较，不一致、缺失或节点已撤销返回 `409`，不下发请求；应刷新并重新人工确认，不能取新版本后自动重试。Agent 令牌协议不变。后续各接口的原字段说明省略了这一通用字段。
 
 `GET /operations` 仅全权账号可读，返回最近 100 条、默认保留 90 天（可改 `operations_days`）的 `{operations:[{id,ts,actor,action,node,node_name,target,job,outcome,finished,status}]}`。其中 `outcome` 是请求或任务登记层的 `applied` / `queued` / `rejected` / `failed`；Agent 回执另以 `status` 和 `finished` 表示，`sent`、`claimed`、`expired`、`uncertain`、`unknown` 不代表执行成功或一定没有执行。记录不含密码、配对码、令牌、请求正文、备注、异常文本或 WebDAV 路径。当前覆盖网页写操作、Agent 作业回执、root 密码重置及计划备份下发（附 schedule 来源）。自动封禁任务记为 `system`，Bot 的已阅/静音/恢复记为 `telegram`；自动抑制仍在处置历史查看，其他宿主机命令保留原有记录。未回填旧日志。操作记录随审计数据库归档保存，不作为作业恢复或重放依据。
+
+**WebDAV 权限验证**：全权账号向 `POST /integrations` 提交 `{"service":"dav","action":"verify","confirm":"verify-dav","fields":{"DAV_URL":"https://dav.example.com/backups/","DAV_USER":"example","DAV_PASSWORD":""}}`。只接受上述顶层字段；目录、账户与原配置一致时才可留空复用密码。演示模式不访问外部，同进程一次仅运行一项验证。普通 `action:"test"` 仍仅检查目录 `PROPFIND Depth: 0`，两项均不保存配置。
+
+- 先检查目录，再用 `If-None-Match: *` 新建 4096 字节随机文件。仅 `201` 后回读比对；不跟随重定向，不重试写入。只向原对象发送带单个强 ETag 的 `DELETE If-Match`。若 GET 仅返回一个弱标签，可用该文件的深度 0 属性查询获取强标签，并通过同版本条件 GET 再次比对，不把弱标签直接当成强标签。
+- 完成请求返回 `{verified,cleanup,object,message}`。`verified` 仅表示初次回读一致；`cleanup` 为 `removed`（收到删除确认）、`not_needed`（未写入或明确拒绝）或 `pending`（对象状态或清理未确认）。只有 `pending` 返回随机文件名 `object`，其余为 `null`。不能仅根据 HTTP 200 判断成功。操作记录只在回读一致且清理获确认时标为 `applied`，不写 URL、用户名、密码、文件名或外部响应。
 
 `dashboard` 顶层键：
 

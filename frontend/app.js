@@ -2505,6 +2505,7 @@ function audit() {
 }
 
 const defaultAuditPrompt = "重点核查容器是否提供面向不特定公众的代理服务、是否存在恶意扫描、爆破、DDoS 或其他网络攻击、隧道/中转及进程伪装（进程名与真实可执行文件、用途、连接行为是否一致）；逐项给出可核查证据、置信度、正常业务的可能解释及缺失信息，区分正常 CDN 多 IP 访问与短时间同 /24 同端口扇出，禁止仅凭工具名、端口或连接数量定性。";
+const davVerifyNotice = "将在当前目录写入一个随机命名、含 4 KiB 随机数据的测试文件，并回读校验。仅在能确认是本次写入的文件时才尝试删除，可能需要手动清理。不会上传数据库，也不会保存配置。";
 const integrations = {
   tg: {
     title: "Telegram Bot", summary: "接收告警与恢复通知，通过私聊指令管理节点。",
@@ -2515,7 +2516,7 @@ const integrations = {
   dav: {
     title: "WebDAV 备份", summary: "设置远端备份目录、用户名和应用密码。",
     guide: "先在 WebDAV 服务中创建备份目录，填写完整 HTTPS 目录地址，不要填分享链接。建议使用仅能访问该目录的应用密码。",
-    note: "测试只检查目录。保存后用「立即备份」验证写入，在「告警阈值与保留策略」设置自动备份小时数。",
+    note: `「测试目录」只读，不写入文件。「验证写入与回读」${davVerifyNotice}`,
     fields: [["DAV_URL", "WebDAV 目录地址", "https://dav.example.com/backups/", "url"], ["DAV_USER", "用户名", "WebDAV 账户"], ["DAV_PASSWORD", "应用密码", "输入 WebDAV 密码", "password"]],
   },
 };
@@ -2710,6 +2711,7 @@ async function updateAIIntegration(f, button, fields) {
 }
 async function editIntegration(id) {
   const info = integrations[id], saved = (await api("integrations"))[id];
+  if (!state || page !== "settings" || modal.open) return;
   const inputs = info.fields.map(([key, title, hint, type = "text"]) => {
     const secret = type === "password", keep = secret && saved.has_secret;
     return `<label>${title}<input type="${type}" name="${key}" autocomplete="${secret ? "new-password" : "off"}" spellcheck="false" maxlength="2048" ${keep ? "" : "required"} value="${secret ? "" : esc(saved[key])}" placeholder="${keep ? "已保存，留空保留" : hint}"></label>`;
@@ -2721,7 +2723,8 @@ async function editIntegration(id) {
     <small>${info.note}</small><div class="note" role="status" ${state.demo ? "" : "hidden"}>演示模式仅预览，请勿输入真实凭据。</div>
     <div class="integration-actions">
       <button class="primary" value="save" ${state.demo ? "disabled" : ""}>保存配置</button>
-      <button value="test" ${state.demo ? "disabled" : ""}>测试连接</button>
+      <button value="test" ${state.demo ? "disabled" : ""}>${id === "dav" ? "测试目录（只读）" : "测试连接"}</button>
+      ${id === "dav" ? `<button value="verify" ${state.demo ? "disabled" : ""}>验证写入与回读</button>` : ""}
       ${saved.has_secret ? '<button type="button" class="danger" data-action="disableIntegration" data-id="'+id+'">禁用</button>' : ""}
     </div></form>`);
   const f = $("#integration");
@@ -2730,29 +2733,46 @@ async function editIntegration(id) {
     if (!state.demo) f.querySelector('[role="status"]').hidden = true;
   };
 }
+function davVerificationResult({verified, cleanup, object, message}) {
+  const outcome = verified ? "写入与回读验证通过。" : "写入与回读验证未通过。";
+  let detail = "警告：清理状态未知，请核对远端目录。";
+  if (cleanup === "removed") detail = "测试文件已删除。";
+  if (cleanup === "not_needed") detail = "无需清理测试文件。";
+  if (cleanup === "pending") detail = `警告：测试文件待清理，请在远端核对后手动删除：\n${object}`;
+  return [outcome, detail, message, "本次验证未保存配置。"].join("\n");
+}
 async function updateIntegration(f, button, fields) {
+  if (state.demo || f.busy || button.disabled || !modal.open || !f.isConnected) return;
   const service = f.dataset.service, action = button.value || "save";
-  const buttons = [...f.querySelectorAll("button")];
+  const verify = action === "verify";
+  if (verify && (service !== "dav" || !window.confirm(`确认写入并回读 WebDAV 测试文件？\n\n${davVerifyNotice}`))) return;
+  const controls = [...f.elements].filter(el => !el.disabled);
   const old = button.textContent;
-  buttons.forEach(b => b.disabled = true);
-  button.textContent = action === "test" ? "测试中…" : "保存中…";
+  f.busy = true;
+  controls.forEach(el => el.disabled = true);
+  button.textContent = verify ? "验证中…" : action === "test" ? "测试中…" : "保存中…";
   $("#modal .error").hidden = true;
   const result = f.querySelector('[role="status"]');
   if (result) result.hidden = true;
   try {
-    const reply = await api("integrations", { service, action, fields, confirm: action === "disable" ? service : undefined });
-    if (action === "test") {
-      result.textContent = reply.message + " 测试不会保存修改。";
+    const confirm = verify ? "verify-dav" : action === "disable" ? service : undefined;
+    const reply = await api("integrations", { service, action, fields, confirm });
+    if (action === "test" || verify) {
+      if (!modal.open || !f.isConnected) return;
+      result.classList.toggle("warn", verify && (!reply.verified || reply.cleanup === "pending"));
+      result.textContent = verify ? davVerificationResult(reply) : reply.message + " 测试不会保存修改。";
       result.hidden = false;
+      result.scrollIntoView({block:"nearest"});
     } else {
       if (f.isConnected) modal.close();
       await refresh();
       toast(integrations[service].title + (reply.enabled ? "已保存" : "已禁用"));
     }
   } catch (err) {
-    if (f.isConnected) failure(err);
+    if (modal.open && f.isConnected) failure(err);
   } finally {
-    buttons.forEach(b => b.disabled = false);
+    f.busy = false;
+    controls.forEach(el => el.disabled = false);
     button.textContent = old;
   }
 }
