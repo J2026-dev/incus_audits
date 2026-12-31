@@ -25,6 +25,54 @@ class ScheduleHTTP(unittest.TestCase):
         data, _ = self.request('backup/schedules', 200, {}, self.backup)
         return {row['id']: row for row in data['rows']}
 
+    def batch_payload(self):
+        targets = [dict(target='project/' + name, uuid=uuid, allow_stop=False)
+                   for name, uuid in [('container', fixture.UUID), ('other', fixture.OTHER_UUID)]]
+        with s.connect(self.path, True) as db:
+            s.report(db, self.agent, dict(sampled=s.now(), version='test', arch='test', instances=[dict(
+                project='project', name=t['target'].split('/')[1], uuid=t['uuid'], status='Stopped', ban=False)
+                for t in targets]))
+            revision = db.execute('SELECT management_revision FROM nodes WHERE id=?', (self.node,)).fetchone()[0]
+        return dict(node=self.node, node_revision=revision, targets=targets, cadence='daily', weekday=None,
+                    hour=1, minute=55, window_minutes=10, spacing_minutes=20, enabled=False, confirm='创建 2 个计划')
+
+    def test_batch_checks_permission_demo_revision_and_confirmation_before_saving(self):
+        route, payload = 'backup/schedules/batch', self.batch_payload()
+        self.request(route, 401, payload)
+        self.request(route, 403, payload, self.monitor)
+        self.api.demo = True
+        try:
+            self.request(route, 400, payload, self.backup)
+        finally:
+            self.api.demo = False
+        self.request(route, 409, payload | {'node_revision': 'old'}, self.backup)
+        self.request(route, 409, payload | {'node': self.other_node}, self.backup)
+        self.request(route, 400, payload | {'confirm': '创建 1 个计划'}, self.backup)
+        self.assertEqual(self.global_plans(), {})
+        with s.connect(self.path) as db:
+            rows = db.execute("SELECT actor,action,outcome,target FROM operations ORDER BY id").fetchall()
+        self.assertEqual([tuple(row) for row in rows], [('backup', 'backup/schedule', 'rejected', None)] * 4)
+
+    def test_batch_rolls_back_last_target_and_records_only_committed_targets(self):
+        route, payload = 'backup/schedules/batch', self.batch_payload()
+        first, last = payload['targets']
+        self.request(route, 400, payload | {'targets': [first, last | {'target': 'project/missing'}]}, self.backup)
+        self.assertEqual(self.global_plans(), {})
+        result, _ = self.request(route, 200, payload, self.backup)
+        plans = result['plans']
+        self.assertTrue(result['ok'])
+        self.assertEqual([(row['target'], row['hour'], row['minute'], row['enabled']) for row in plans],
+                         [('project/container', 1, 55, False), ('project/other', 2, 15, False)])
+        self.request(route, 400, payload, self.backup)  # Retrying must not double the schedule.
+        self.assertEqual(self.global_plans(), {row['id']: row for row in plans})
+        with s.connect(self.path) as db:
+            rows = db.execute('SELECT actor,action,node,target FROM operations WHERE outcome=? ORDER BY id',
+                              ('applied',)).fetchall()
+            self.assertEqual([tuple(row) for row in rows],
+                             [('backup', 'backup/schedule', self.node, t['target']) for t in payload['targets']])
+            self.assertEqual(db.execute('SELECT count(*) FROM backup_schedule_slots').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT count(*) FROM remote_backup_jobs').fetchone()[0], 3)  # Fixture only.
+
     def revoke_with_plans(self, count=1):
         payload = self.payload() | {'enabled': True}
         ids = []

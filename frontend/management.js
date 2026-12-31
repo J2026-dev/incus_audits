@@ -15,6 +15,7 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
   let historyQuery = null;
   let restoreHistoryQuery = null;
   let planNode = null;
+  let batchWriting = false;
   const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   const localName = value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value) && !value.includes("..");
   const instanceName = value => typeof value === "string" && /^[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(value);
@@ -115,6 +116,15 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
     await loadPlans();
   }
 
+  async function readPlans(node) {
+    const data = await api("backup/schedules", {node});
+    if (!Array.isArray(data?.rows) || data.rows.length > 100 || data.timezone !== "UTC" ||
+        data.rows.some(row => !validPlan(row) || (node !== null && row.node !== node)) ||
+        new Set(data.rows.map(row => row.id)).size !== data.rows.length)
+      throw Error("主控未提供有效的 UTC 备份计划列表，请确认已更新主控。");
+    return data;
+  }
+
   async function loadPlans() {
     const panel = $("#backup-plan-view");
     if (!canRead(panel)) return;
@@ -124,14 +134,11 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
     const active = () => canRead(panel) && panel.request === request;
     panel.innerHTML = '<p role="status">正在读取计划备份…</p>';
     try {
-      const data = await api("backup/schedules", {node});
+      const data = await readPlans(node);
       if (!active()) return;
-      if (!Array.isArray(data?.rows) || data.rows.length > 100 || data.timezone !== "UTC" ||
-          data.rows.some(row => !validPlan(row) || (node !== null && row.node !== node)) ||
-          new Set(data.rows.map(row => row.id)).size !== data.rows.length)
-        throw Error("主控未提供有效的 UTC 备份计划列表，请确认已更新主控。");
+      const cannotCreate = getState()?.demo || data.rows.length >= 100;
       panel.rows = data.rows.map(plan => ({plan, access:planAccess(plan), revision:revisionOf(nodeFor(plan.node))}));
-      panel.innerHTML = `<div class="row management-actions"><small>查询于 ${safeTime(data.generated_at)} · 当前范围 ${data.rows.length} 个 / 全局最多 100 个</small><div class="spacer"></div>${button("新建计划", "backupPlanCreate", "", getState()?.demo || data.rows.length >= 100)}</div>
+      panel.innerHTML = `<div class="row management-actions"><small>查询于 ${safeTime(data.generated_at)} · 当前范围 ${data.rows.length} 个 / 全局最多 100 个</small><div class="spacer"></div>${button("新建计划", "backupPlanCreate", "", cannotCreate)}${button("批量新建", "backupPlanBatch", "", cannotCreate)}</div>
         <div class="management-history-list">${panel.rows.map(({plan,access},index) => `<article class="management-history-card management-plan-card"><div class="row"><b>${esc(planNodeLabel(plan,access))} · ${esc(plan.target)}</b><div class="spacer"></div>${badge(plan.enabled ? "已启用" : "已停用", plan.enabled ? "ok" : "unknown")}</div>
           <small>实例 UUID ${esc(plan.uuid)} · 所有者 ${esc(plan.owner ?? "账号已移除 / 未确认")}</small><small>${esc(periodText(plan))} · 领取窗口 ${plan.window_minutes} 分钟 · ${plan.allow_stop ? "已授权计划备份停机" : "未授权停机，仅备份 Stopped 实例"}</small>
           <small>下次 UTC：${plan.enabled ? utcTime(plan.next_at) : "已停用，无调度"}${plan.disabled_reason ? ` · ${esc(reasonText(plan.disabled_reason))}` : ""}</small>
@@ -140,6 +147,224 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
     } catch (error) {
       if (active()) panel.innerHTML = `<p class="error" role="alert">${esc(error.message)}</p>${button("重试读取计划", "backupPlanRefresh")}`;
     }
+  }
+
+  function planFields(plan, batch = false) {
+    return `<div class="management-plan-fields"><label>UTC 周期<select name="cadence">${opts([["daily","每天"],["weekly","每周"]], plan?.cadence || "daily")}</select></label>
+          <label id="backup-plan-weekday">UTC 星期<select name="weekday">${opts(weekdays.map((d,i) => [i,d]), plan?.weekday ?? 0)}</select></label>
+          <label>UTC 小时<input name="hour" type="number" min="0" max="23" step="1" value="${plan?.hour ?? 3}" required></label>
+          <label>UTC 分钟<input name="minute" type="number" min="0" max="59" step="1" value="${plan?.minute ?? 0}" required></label>
+          <label>领取窗口（分钟）<input name="window_minutes" type="number" min="1" max="60" step="1" value="${plan?.window_minutes ?? 30}" required></label>
+          ${batch ? '<label>错开间隔（分钟）<input name="spacing_minutes" type="number" min="1" max="1440" step="1" value="30" required></label>' : ""}</div>`;
+  }
+
+  function checkBatchAccess(owner) {
+    if (!hasPermission("backup")) throw Error("当前账号已无备份权限。");
+    if (getState()?.demo) throw Error("演示模式不保存备份计划。");
+    if (getState()?.administrator?.username !== owner) throw Error("当前账号已变化，请重新打开计划列表。");
+  }
+
+  // Old bindings can reuse the numeric node ID. Within the current binding,
+  // either a matching name or a matching UUID conflicts, even if disabled.
+  function hasBatchConflict(rows, node, choice) {
+    return rows.some(plan => plan.node === node &&
+      (plan.target === choice.target || plan.uuid.toLowerCase() === choice.uuid.toLowerCase()) && planAccess(plan) !== "changed");
+  }
+
+  function batchSchedule(fields, count) {
+    const cadence = fields.cadence.value, weekday = cadence === "daily" ? null : Number(fields.weekday.value);
+    const hour = fields.hour.valueAsNumber, minute = fields.minute.valueAsNumber;
+    const window_minutes = fields.window_minutes.valueAsNumber, spacing_minutes = fields.spacing_minutes.valueAsNumber;
+    if (!["daily","weekly"].includes(cadence) || (cadence === "weekly" && (!fields.weekday.value || !boundedInt(weekday,0,6))) ||
+        !boundedInt(hour,0,23) || !boundedInt(minute,0,59) || !boundedInt(window_minutes,1,60))
+      throw Error("请检查 UTC 周期、小时（0–23）、分钟（0–59）和领取窗口（1–60 分钟），数值须为整数。");
+    if (!boundedInt(spacing_minutes,1,1440) || spacing_minutes < window_minutes)
+      throw Error("错开间隔须为 1–1440 的整数，且不能小于领取窗口。");
+    const span = (count - 1) * spacing_minutes;
+    if (hour * 60 + minute + span >= 1440) throw Error("最后一个开始时间不能跨 UTC 日，请提前开始或缩短间隔。");
+    if (cadence === "daily" && span + window_minutes > 1440) throw Error("最后一个窗口与次日首个窗口重叠，请缩短窗口或间隔。");
+    return {cadence,weekday,hour,minute,window_minutes,spacing_minutes};
+  }
+
+  function batchSlot(schedule, index) {
+    const start = schedule.hour * 60 + schedule.minute + index * schedule.spacing_minutes;
+    return {hour:Math.floor(start / 60), minute:start % 60};
+  }
+
+  function checkBatchTargets(payload, rows) {
+    const node = nodeFor(payload.node), reason = configNodeReason(node);
+    if (reason || !boundedInt(payload.node, 1, Number.MAX_SAFE_INTEGER) || revisionOf(node) !== payload.node_revision) throw Error(reason || "节点管理版本或绑定已变化。");
+    if (rows.length + payload.targets.length > 100) throw Error(`全局最多 100 个计划，当前仅剩 ${100 - rows.length} 个名额。`);
+    const choices = planChoices(node);
+    for (const item of payload.targets) {
+      const choice = choices.find(row => row.target === item.target && row.uuid === item.uuid);
+      if (!choice || choice.status !== (item.allow_stop ? "Running" : "Stopped"))
+        throw Error(`${item.target} 的身份、运行状态或备份资格已变化。`);
+      if (hasBatchConflict(rows, node.id, item)) throw Error(`${item.target} 已有备份计划（含停用计划）。`);
+    }
+  }
+
+  function checkBatchReceipt(result, payload, existing) {
+    const plans = result?.plans, ids = new Set(existing.map(plan => plan.id.toLowerCase()));
+    if (result?.ok !== true || !Array.isArray(plans) || plans.length !== payload.targets.length ||
+        plans.some((plan, i) => {
+          if (!validPlan(plan) || ids.has(plan.id.toLowerCase())) return true;
+          ids.add(plan.id.toLowerCase());
+          const expected = {...payload, ...payload.targets[i], ...batchSlot(payload, i)};
+          return ["node","target","uuid","allow_stop","cadence","weekday","hour","minute","window_minutes","enabled"]
+            .some(key => plan[key] !== expected[key]);
+        })) throw Error("主控回执缺失、重复或与下发预览不一致，无法确认整批结果。");
+  }
+
+  async function openBatchForm() {
+    const owner = getState()?.administrator?.username;
+    checkBatchAccess(owner);
+    if (batchWriting) throw Error("上一批计划仍在提交，请等待后刷新核对。");
+    const nodes = getState().nodes.map(node => ({id:node.id,name:node.name,revision:revisionOf(node),reason:configNodeReason(node)}));
+    const preferred = nodes.find(n => n.id === planNode) || nodes.find(n => !n.reason);
+    const back = button("返回计划列表", "backupPlanBack");
+    showDetail("批量新建备份计划", "一次选择一个节点的 1–20 个容器。整批创建或全部回滚，不会立即执行备份。",
+      `<div id="backup-batch-loading"><p role="status">正在核对全部节点的计划…</p>${back}</div>`);
+    const loading = $("#backup-batch-loading");
+    let rows;
+    try {
+      ({rows} = await readPlans(null));
+      if (!connected(loading)) return;
+      checkBatchAccess(owner);
+      if (rows.length >= 100) throw Error("全局已达到 100 个计划上限。");
+    } catch (error) {
+      if (connected(loading)) loading.innerHTML = `<p class="error" role="alert">${esc(error.message)} 请返回列表刷新核对。</p>${back}`;
+      return;
+    }
+    const limit = Math.min(20, 100 - rows.length);
+    loading.outerHTML = `<form id="backup-batch-form" class="management-restore-form" autocomplete="off" novalidate>
+      <label>节点<select name="node">${opts(nodes.map(n => [n.id,`${n.name} #${n.id}${n.reason ? " · " + n.reason : ""}`]), preferred?.id)}</select></label>
+      <section aria-labelledby="backup-batch-heading"><h3 id="backup-batch-heading">选择容器</h3>
+        <small>按勾选顺序错开，取消再选可移到末尾。本批最多 ${limit} 个，已有计划的容器不可选。</small>
+        <div id="backup-batch-choices" class="management-history-list"></div></section>
+      ${planFields(null, true)}
+      <small>间隔不能小于领取窗口，最后一个开始时间不能跨 UTC 日。错开下发不保证上个备份已完成，节点忙时会跳过。</small>
+      <label class="remote-backup-consent"><input name="enabled" type="checkbox"><span>启用本批计划（默认关闭）。错过时段不补跑。</span></label>
+      <section aria-labelledby="backup-batch-count"><h3 id="backup-batch-count" aria-live="polite"></h3>
+        <small>Running 需逐项授权临时停机，可能中断业务且不保证恢复运行。更换节点、容器或时间后需重新确认。</small>
+        <div id="backup-batch-preview" class="management-history-list"></div></section>
+      <label><span id="backup-batch-confirm"></span><input name="confirm" required spellcheck="false"></label>
+      <p class="error" role="alert" hidden></p><p class="note" role="status" hidden></p>
+      <div class="row management-actions"><button class="primary" type="submit">确认批量新建</button>${back}</div>
+    </form>`;
+    const form = $("#backup-batch-form"), fields = form.elements, submit = form.querySelector('[type="submit"]');
+    const list = $("#backup-batch-choices"), preview = $("#backup-batch-preview"), alert = form.querySelector('[role="alert"]');
+    const selected = new Set();
+    let snapshot, locked = false;
+    const confirmation = () => `创建 ${selected.size} 个计划`;
+    function previewBatch() {
+      fields.confirm.value = "";
+      alert.hidden = true;
+      const weekly = fields.cadence.value === "weekly";
+      $("#backup-plan-weekday").hidden = fields.weekday.disabled = !weekly;
+      $("#backup-batch-count").textContent = `下发预览 · 已选 ${selected.size} / ${limit}`;
+      $("#backup-batch-confirm").textContent = selected.size ? `请准确输入「${confirmation()}」确认` : "请先选择容器";
+      submit.disabled = fields.confirm.disabled = !selected.size;
+      for (const input of list.querySelectorAll('input[name="instance"]:not(:checked)')) input.disabled = selected.size >= limit;
+      preview.replaceChildren();
+      if (!selected.size) return;
+      try {
+        const schedule = batchSchedule(fields, selected.size);
+        preview.innerHTML = [...selected].map((choice,i) => `<article class="management-history-card">
+          <b>${i + 1}. ${esc(choice.target)} · ${esc(periodText({...schedule,...batchSlot(schedule,i)}))}</b>
+          <small>${choice.status} · UUID ${esc(choice.uuid)}</small>
+          ${choice.status === "Running" ? `<label class="remote-backup-consent"><input name="allow_stop" type="checkbox" value="${i}" required><span>我授权此计划为备份临时停止 ${esc(choice.target)}</span></label>` : "<small>不授权停机，仅备份已停止的实例。</small>"}</article>`).join("");
+      } catch (error) {
+        preview.textContent = error.message;
+        submit.disabled = true;
+      }
+    }
+    function selectNode() {
+      selected.clear();
+      fields.enabled.checked = false;
+      snapshot = nodes.find(n => n.id === Number(fields.node.value));
+      const node = nodeFor(snapshot?.id), reason = configNodeReason(node);
+      list.replaceChildren();
+      if (reason || revisionOf(node) !== snapshot?.revision) list.textContent = reason || refreshPlan;
+      else for (const choice of planChoices(node)) {
+        const conflict = hasBatchConflict(rows, node.id, choice);
+        const label = document.createElement("label");
+        label.className = "remote-backup-consent";
+        label.innerHTML = `<input type="checkbox" value="${esc(choice.target)}" ${conflict ? "disabled" : 'name="instance"'}>
+          <span>${esc(choice.target)} · ${choice.status}${conflict ? " · 已有计划" : ""}<small>UUID ${esc(choice.uuid)}</small></span>`;
+        const input = label.querySelector("input");
+        if (!conflict) input.addEventListener("change", () => {
+          if (locked) return;
+          if (input.checked && selected.size < limit) selected.add(choice);
+          else { selected.delete(choice); input.checked = false; }
+          previewBatch();
+        });
+        list.append(label);
+      }
+      if (!list.hasChildNodes()) list.textContent = "该节点没有身份唯一、未受管封禁且处于 Stopped/Running 的当前实例。";
+      previewBatch();
+    }
+    fields.node.addEventListener("change", () => { if (!locked) selectNode(); });
+    form.querySelector(".management-plan-fields").addEventListener("input", () => { if (!locked) previewBatch(); });
+    selectNode();
+
+    form.addEventListener("submit", async event => {
+      event.preventDefault(); event.stopPropagation();
+      if (locked || !connected(form)) return;
+      const status = form.querySelector('[role="status"]');
+      let sent = false;
+      alert.hidden = true;
+      try {
+        if (!boundedInt(selected.size, 1, limit)) throw Error(`请选择 1–${limit} 个容器。`);
+        const schedule = batchSchedule(fields, selected.size);
+        const targets = [...selected].map(({target,uuid,status}, i) => {
+          const allow_stop = status === "Running" && preview.querySelector(`[name="allow_stop"][value="${i}"]`)?.checked === true;
+          if (status === "Running" && !allow_stop)
+            throw Error(`请单独勾选 ${target} 的停机授权，或取消选择该容器。`);
+          return {target,uuid,allow_stop};
+        });
+        if (fields.confirm.value !== confirmation()) throw Error(`确认文字不匹配，请准确输入「${confirmation()}」。`);
+        const payload = {node:snapshot.id,node_revision:snapshot.revision,targets,...schedule,enabled:fields.enabled.checked,confirm:fields.confirm.value};
+        locked = true;
+        for (const field of form.querySelectorAll("input,select,button[type=submit]")) field.disabled = true;
+        status.hidden = false;
+        status.textContent = "正在复查计划和实例身份…";
+        checkBatchAccess(owner);
+        if (Number(fields.node.value) !== payload.node) throw Error(refreshPlan);
+        checkBatchTargets(payload, rows);
+        const latest = await readPlans(null);
+        if (!connected(form)) return;
+        checkBatchAccess(owner);
+        checkBatchTargets(payload, latest.rows);
+        status.textContent = "正在整批提交，返回列表不会撤回请求。请勿重复提交。";
+        sent = true;
+        batchWriting = true;
+        const result = await api("backup/schedules/batch", payload);
+        if (!connected(form)) return;
+        checkBatchAccess(owner);
+        checkBatchTargets(payload, latest.rows);
+        checkBatchReceipt(result, payload, latest.rows);
+        planNode = payload.node;
+        showDetail(`已创建 ${targets.length} 个计划`, "仅保存计划，未立即执行备份。",
+          `<p>${esc(snapshot.name)} · ${payload.enabled ? "已启用" : "未启用"}</p>
+          <ol>${result.plans.map(plan => `<li class="management-plan-slot">${esc(plan.target)} · ${esc(periodText(plan))}</li>`).join("")}</ol>${back}`, {readOnly:true});
+      } catch (error) {
+        if (!connected(form)) return;
+        if (locked) {
+          fields.confirm.value = "";
+          for (const consent of preview.querySelectorAll("input")) consent.checked = false;
+          fields.enabled.checked = false;
+        }
+        status.hidden = true;
+        const message = error.message === "Failed to fetch" ? "网络连接中断。" : error.message;
+        alert.textContent = (sent ? "未能确认整批结果：" : "本次未提交：") + message +
+          (locked ? " 不会自动重试，请返回计划列表刷新核对。" : "");
+        alert.hidden = false;
+        alert.scrollIntoView({block:"nearest"});
+      } finally {
+        if (sent) batchWriting = false;
+      }
+    });
   }
 
   function openPlanForm(plan = null, mode = "create", access = "normal") {
@@ -160,11 +385,7 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
         ${reducing ? `<p class="note">${mode === "delete" ? "将删除计划及其时段观测，不删除已生成的归档或备份任务历史。统一操作记录独立保留 90 天，不随计划删除。" : "将停止后续计划调度，并取消尚未领取的计划任务。"}已经领取的任务不能撤回，可能仍在备份。不会停止正在运行的容器来执行本次设置。</p>` :
         `<label>节点<select name="node" ${plan ? "disabled" : ""}>${opts(nodes.filter(n => !plan || n.id === plan.node).map(n => [n.id,`${n.name}${configNodeReason(n) ? " · " + configNodeReason(n) : ""}`]), selectedNode?.id)}</select></label>
         <label>当前实例<select name="instance" required></select></label><small id="backup-plan-instance-note"></small>
-        <div class="management-plan-fields"><label>UTC 周期<select name="cadence">${opts([["daily","每天"],["weekly","每周"]], plan?.cadence || "daily")}</select></label>
-          <label id="backup-plan-weekday">UTC 星期<select name="weekday">${opts(weekdays.map((d,i) => [i,d]), plan?.weekday ?? 0)}</select></label>
-          <label>UTC 小时<input name="hour" type="number" min="0" max="23" step="1" value="${plan?.hour ?? 3}" required></label>
-          <label>UTC 分钟<input name="minute" type="number" min="0" max="59" step="1" value="${plan?.minute ?? 0}" required></label>
-          <label>领取窗口（分钟）<input name="window_minutes" type="number" min="1" max="60" step="1" value="${plan?.window_minutes ?? 30}" required></label></div>
+        ${planFields(plan)}
         <small>全部时间按 UTC，不使用浏览器本地时区或夏令时。${planWindowNote}错过不补跑。</small>
         <label class="remote-backup-consent"><input name="allow_stop" type="checkbox"><span>我明确授权此计划为备份临时停止所选实例，可能中断业务且不保证恢复运行。Running 实例必须勾选。停机授权每次编辑默认清空，防止无意续授。</span></label>
         <label class="remote-backup-consent"><input name="enabled" type="checkbox" ${plan?.enabled ? "checked" : ""}><span>启用计划，允许后续 UTC 时段调度（新建默认关闭）。保存不是立即备份；宿主 Worker 未就绪时该时段会跳过。</span></label>`}
@@ -539,6 +760,9 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
       else if (action === "backupPlanBack") await openPlans(planNode);
       else if (action === "backupPlanCreate") {
         if (canRead($("#backup-plan-view"))) openPlanForm();
+      } else if (action === "backupPlanBatch") {
+        const panel = $("#backup-plan-view");
+        if (canRead(panel) && panel.querySelector('[data-action="backupPlanBatch"]')) await openBatchForm();
       } else if (["backupPlanEdit","backupPlanDisable","backupPlanDelete","backupPlanHistory"].includes(action)) {
         const panel = $("#backup-plan-view"), index = Number(id);
         if (!canRead(panel) || !Number.isSafeInteger(index) || index < 0) return true;

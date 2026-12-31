@@ -438,6 +438,8 @@ Agent-only 接口使用当前节点 Bearer 令牌，不接受网页 Cookie 代�
 
 `cadence` 为 daily/weekly；daily 的 weekday 必须 null，weekly 为 0..6（周一..周日）；小时 0..23、分钟 0..59、窗口 1..60 分钟，enabled/allow_stop 必须布尔，confirm 为完整 target。uuid 绑定当前实例；运行实例必须允许停机。操作者来自认证会话，客户端不能指定 owner。删除返回 `{ok:true,id}`，保存返回 `{ok:true,plan}`。
 
+批量创建 `POST backup/schedules/batch`：恰 `{node,node_revision,targets:[{target,uuid,allow_stop}],cadence,weekday,hour,minute,window_minutes,spacing_minutes,enabled,confirm}`。`targets` 为同节点 1–20 个实例，确认文字严格为 `创建 N 个计划`（N 替换为数量），不能指定已有计划或所有者。`spacing_minutes` 为 1–1440 的整数，不得小于领取窗口。按数组顺序依次错开，最后一个开始时刻不能跨 UTC 日，最后一个窗口不能与下一周期首个重叠。名称和 UUID 分别去重，与同一配对代际内的现有计划（包括停用）冲突也拒绝。返回 `{ok:true,plans:[...]}`，顺序与请求一致。仅 `backup` 权限、非演示模式；版本变更返回 409，任一项失败整批回滚。成功每实例一条 `backup/schedule` 操作记录，不立即创建备份任务。
+
 计划行含 `id,node,target,uuid,owner,enabled,disabled_reason,cadence,weekday,hour,minute,window_minutes,allow_stop,created,updated,next_at,next_utc,latest`。停用时 next_at/next_utc 为 null。`latest` 为 null 或 `{slot,observed,outcome,reason,job}`；job 为保留任务摘要、null 或 `{id,status:'unavailable'}`。结果不是远端归档目录。详见 [计划备份](BACKUP_SCHEDULES.md)。
 
 启用/更新只安排未来，UTC 周期最多一次尝试，错过/离线/忙不补跑；计划任务的待领取截止为 `slot + window_minutes * 60`（不包含该秒），不是手动请求的 300 秒，也不从实际入队时刻重新计时。窗口不限制已领取作业时长。领取前同事务复核，撤权/重绑/身份变化停用且不自动复活。计划/时隙表数据从数据库归档排除，恢复旧库清除，防任务重放。

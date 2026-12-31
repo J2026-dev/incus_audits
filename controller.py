@@ -16,7 +16,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from audit import remote_backup, remote_restore, backup_schedules, risk_audit
+from audit import remote_backup, remote_restore, backup_schedules, backup_batch, risk_audit
 from audit import data_cleanup, data_inventory, data_retention, downsample
 from audit import store as s
 from audit.services import (Services, configure_telegram_digest, configure_telegram_notifications,
@@ -48,7 +48,7 @@ WEB_PERMISSIONS = {
     'inspection': 'audit', 'inspection/status': 'audit', 'audit/evidence': 'audit', 'audit': 'audit',
     'backup': 'backup', 'backup/request': 'backup', 'backup/history': 'backup',
     'restore/request': 'backup', 'restore/options': 'backup', 'restore/history': 'backup',
-    'backup/schedules': 'backup', 'backup/schedule': 'backup',
+    'backup/schedules': 'backup', 'backup/schedule': 'backup', 'backup/schedules/batch': 'backup',
     'system/health': 'superuser', 'storage': 'data', 'purge': 'data',
     'data/inventory': 'data', 'data/preview': 'data', 'data/clean': 'data',
     'data/retention': 'data', 'data/policy': 'data',
@@ -62,6 +62,7 @@ WEB_PERMISSIONS = {
 NODE_WRITES = {
     'node': 'id', 'rebind': 'id', 'abuse/policy': 'id', 'control': 'id',
     'backup/request': 'id', 'restore/request': 'id', 'backup/schedule': 'node',
+    'backup/schedules/batch': 'node',
     'inspection': 'id', 'maintenance': 'node', 'instance-meta': 'node',
 }
 NODE_CONFIGURATION = frozenset(('node', 'abuse/policy', 'maintenance', 'instance-meta'))
@@ -73,6 +74,8 @@ class StaleNode(Exception):
 
 
 def operation_action(route, data):
+    if route == 'backup/schedules/batch':
+        return 'backup/schedule'
     if route == 'telegram/notifications':
         return 'integrations'
     if route == 'node':
@@ -593,6 +596,9 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == '/api/v1/restore/request':
                     s.require(not app.demo, '演示模式不执行容器恢复')
                     result = remote_restore.enqueue(db, data)
+                elif path == '/api/v1/backup/schedules/batch':
+                    s.require(not app.demo, '演示模式不保存备份计划')
+                    result = backup_batch.configure(db, data | {'node_revision': revision}, actor=self.operation['actor'])
                 elif path == '/api/v1/backup/schedule':
                     s.require(not app.demo, '演示模式不保存备份计划')
                     if data.get('action') == 'delete' and 'node_name' in self.operation:
@@ -634,7 +640,9 @@ class Handler(BaseHTTPRequestHandler):
                     target = result['target']
                 elif route == 'telegram/notifications':
                     target = 'Telegram 通知'
-                self.write_operation(db, job=job, target=target, outcome='queued' if job else 'applied')
+                # A batch records one applied operation per target inside the same transaction.
+                if route != 'backup/schedules/batch':
+                    self.write_operation(db, job=job, target=target, outcome='queued' if job else 'applied')
             self.operation = None
         self.send(result)
 

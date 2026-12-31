@@ -1063,6 +1063,38 @@ class PostgreSQL(unittest.TestCase):
         with s.connect(None) as db:
             self.assertEqual(db.execute('SELECT status FROM remote_backup_jobs WHERE id=?',(job['id'],)).fetchone()[0], 'failed')
 
+    def test_batch_schedule_conflicting_writers_commit_exactly_once(self):
+        from audit import backup_batch
+        self.seed_control()
+        self.instance.update(ban_capable=False, status='Stopped')
+        other = self.instance | {'name': 'db', 'uuid': str(uuid4())}
+        self.report(self.instance, other)
+        with s.connect(None, True) as db:
+            administrators._insert(db, 'planner', administrators.DUMMY_HASH, False, ['backup'])
+            revision = db.execute('SELECT management_revision FROM nodes WHERE id=1').fetchone()[0]
+        payload = dict(node=1, node_revision=revision, cadence='weekly', weekday=0, hour=2, minute=55,
+                       spacing_minutes=10, window_minutes=10, enabled=True, confirm='创建 2 个计划',
+                       targets=[dict(target='p/' + row['name'], uuid=row['uuid'], allow_stop=False)
+                                for row in (self.instance, other)])
+        threads = Barrier(2)
+
+        def save(_):
+            threads.wait(timeout=5)
+            with s.connect(None, True) as db:
+                try:
+                    return backup_batch.configure(db, payload, actor='planner')['plans']
+                except ValueError as exc:
+                    self.assertIn('已有备份计划', str(exc))
+                    return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            saved, = filter(None, pool.map(save, range(2)))
+        self.assertEqual([(r['hour'], r['minute']) for r in saved], [(2, 55), (3, 5)])
+        with s.connect(None) as db:
+            self.assertCountEqual(backup_schedules.listing(db, {})['rows'], saved)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM operations WHERE action='backup/schedule'").fetchone()[0], 2)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM remote_backup_jobs').fetchone()[0], 0)
+
     def test_scheduled_backup_and_restore_claims_are_atomic(self):
         self.seed_control()
         self.instance.update(ban_capable=False, status='Stopped')

@@ -119,7 +119,7 @@ const actionPermissions = {
   backupHistory: "backup", instanceBackupHistory: "backup", systemHealth: SUPERUSER,
   restoreOpen: "backup", restoreHistory: "backup", restoreHistoryRefresh: "backup",
   restoreHistoryRetry: "backup", restoreHistoryNext: "backup",
-  backupPlans: "backup", backupPlanRefresh: "backup", backupPlanBack: "backup", backupPlanCreate: "backup",
+  backupPlans: "backup", backupPlanRefresh: "backup", backupPlanBack: "backup", backupPlanCreate: "backup", backupPlanBatch: "backup",
   backupPlanEdit: "backup", backupPlanDisable: "backup", backupPlanDelete: "backup", backupPlanHistory: "backup",
   purge: "data", policyPage: "settings",
   dataRefresh: "data", dataRetentionRefresh: "data", dataNodeReload: "data",
