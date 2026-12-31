@@ -1448,6 +1448,17 @@ dialog:has(.detail-scroll) {
 
 /* Read-only health and business backup management. */
 .management-actions { flex-wrap: wrap; gap: 8px; }
+.archive-node { display: flex; flex-direction: column; gap: 5px; }
+.archive-node .management-actions:last-child { margin-top: auto; padding-top: 8px; }
+.archive-node .management-actions > b, .archive-object .management-actions > b { min-width: 0; overflow-wrap: anywhere; }
+.archive-directory .management-history-card { display: grid; gap: 5px; }
+.archive-directory .management-history-card small { margin: 0; font-variant-numeric: tabular-nums; }
+#backups-page select { text-overflow: ellipsis; }
+#backups-page + .card code { overflow-wrap: anywhere; user-select: all; }
+#backup-batch-choices { max-height: min(35vh, 360px); overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+#backup-batch-choices label { border-bottom: 1px solid var(--line); padding: 4px 0 10px; }
+#backup-batch-choices label:last-child { border: 0; }
+#backup-batch-form .remote-backup-consent { grid-template-columns: auto minmax(0, 1fr); align-items: start; }
 .management-filters { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
 .management-filters label { display: grid; flex: 1 1 160px; min-width: 0; gap: 4px; }
 .management-filters select { width: 100%; min-width: 0; }

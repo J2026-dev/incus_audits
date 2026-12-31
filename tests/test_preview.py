@@ -2,6 +2,9 @@
 import http.client
 from http.server import ThreadingHTTPServer
 import re
+import shutil
+import tempfile
+from pathlib import Path
 from threading import Thread
 import unittest
 
@@ -17,6 +20,13 @@ class PreviewModules(unittest.TestCase):
         copied = set(declarations[0].split(','))
         self.assertTrue({'index.html', 'style.css', 'app.js'} <= copied)
         self.assertIn('version.js', copied)
+        # A fresh installation has no stale modules left by an earlier upgrade.
+        with tempfile.TemporaryDirectory() as scratch:
+            for filename in copied:
+                shutil.copyfile(frontend / filename, Path(scratch) / filename)
+            bundle = preview.build_frontend.build(Path(scratch))
+            self.assertEqual(bundle.version, preview.build_frontend.build(frontend).version)
+            self.assertTrue(any(asset.startswith('backups.') for asset in bundle.assets))
         self.assertIn('install -m 644 tools/build_frontend.py "$base/tools/"', installer)
         self.assertIn('--source "$base/frontend-source" --output "$base/frontend/.local/public"', installer)
         self.assertIn('--source "$src/frontend" --output "$base/frontend/.local/public"', installer)
@@ -45,7 +55,7 @@ class PreviewModules(unittest.TestCase):
         thread.start()
         self.addCleanup(thread.join, 5)
         self.addCleanup(server.shutdown)
-        for route, status in (('/management.js', 200), ('/preferences.js', 200),
+        for route, status in (('/backups.js', 200), ('/management.js', 200), ('/preferences.js', 200),
                               ('/controller.py', 404), ('/../controller.py', 404)):
             with self.subTest(route=route):
                 conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=5)

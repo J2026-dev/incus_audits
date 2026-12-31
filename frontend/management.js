@@ -857,5 +857,5 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
     loadHistory();
     return true;
   }
-  return {openHealth, openHistory, handleAction, handleChange};
+  return {openHealth, openHistory, openRestore, handleAction, handleChange};
 }

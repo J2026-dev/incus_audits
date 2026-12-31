@@ -1,6 +1,7 @@
 import { api, onUnauthorized } from "./api.js";
 import {createManagementViews} from "./management.js";
 import {createDataViews} from "./data.js";
+import {createBackupViews} from "./backups.js";
 import {INSTANCE_COLUMNS, INSTANCE_SORT_KEYS, defaultPreferences, normalizePreferences,
   loadPreferences, savePreferences, clearPreferences} from "./preferences.js";
 
@@ -11,6 +12,7 @@ onUnauthorized(() => {
   state = null;
   dashboardReady = false;
   dataViews.dispose();
+  backupViews.dispose();
   resetHostHistory();
   resetPoolHistory();
   preferenceScope = null;
@@ -46,6 +48,7 @@ const paths = {
   agents: "M3 9q9-10 18 0M6 12q6-7 12 0M9 15q3-4 6 0M12 19h.1",
   audit:
     "M10 2q0 8-8 9 8 1 8 10 1-9 9-10-8-1-9-9ZM19 2v5M16.5 4.5h5M19 16v6M16 19h6",
+  backups: "M3 4h18v5H3zM5 9v11h14V9M9 13h6",
   settings: "M4 7h4M12 7h8M4 17h8M16 17h4M8 4h4v6H8zM12 14h4v6h-4z",
   data: "M3 6c0-4 18-4 18 0s-18 4-18 0Zm0 0v6c0 4 18 4 18 0V6M3 12v6c0 4 18 4 18 0v-6",
   traffic: "M7 21V3L2 8M7 3l5 5M17 3v18l5-5M17 21l-5-5",
@@ -63,6 +66,7 @@ const pages = {
   events: "风险中心",
   agents: "Agent 管理",
   audit: "AI 审计",
+  backups: "备份与恢复",
   data: "数据与清理",
   settings: "系统设置",
 };
@@ -72,6 +76,7 @@ const mobile = {
   events: "风险",
   agents: "节点",
   audit: "审计",
+  backups: "备份",
   data: "数据",
   settings: "设置",
 };
@@ -116,6 +121,8 @@ const actionPermissions = {
   ack: "alerts", review: "audit", riskAudit: "audit", loadEvidence: "audit",
   containerControl: "control", abusePolicy: "control",
   backup: "backup", remoteBackup: "backup", refreshRemoteBackup: "backup", restoreGuide: "backup",
+  archiveNode: "backup", archiveRefresh: "backup", archiveList: "backup", archiveVerify: "backup",
+  archiveHistory: "backup", archiveRestore: "backup",
   backupHistory: "backup", instanceBackupHistory: "backup", systemHealth: SUPERUSER,
   restoreOpen: "backup", restoreHistory: "backup", restoreHistoryRefresh: "backup",
   restoreHistoryRetry: "backup", restoreHistoryNext: "backup",
@@ -128,6 +135,7 @@ const actionPermissions = {
 };
 const formPermissions = {
   pair: "nodes", rebind: "nodes", rename: "nodes", interval: "nodes", revoke: "nodes",
+  "archive-confirm": "backup", "backup-batch-form": "backup",
   "maintenance-form": "nodes", "instance-meta-form": "nodes", "node-order-form": "nodes", review: "audit",
   "container-control-form": "control", "abuse-policy-form": "control", "remote-backup-form": "backup",
   policies: "settings", config: "settings", purge: "data",
@@ -292,9 +300,11 @@ async function refresh() {
     }
   }
 }
+const canVisit = key => key === "backups" ? hasPermission("backup") :
+  !["audit", "data"].includes(key) || hasPermission(key);
 function render() {
   syncInstancePreferences();
-  if (["audit", "data"].includes(page) && !hasPermission(page)) {
+  if (!canVisit(page)) {
     page = "overview";
     history.replaceState(null, "", "#overview");
   }
@@ -305,8 +315,7 @@ function render() {
     `${administrator.username} · ${administrator.superuser ? "全权管理员" : administrator.permissions?.length ? "受限管理员" : "监控只读"}` : "";
   account.title = account.textContent;
   $("nav").innerHTML = Object.entries(pages)
-    .filter(([key]) => key !== "audit" || hasPermission("audit"))
-    .filter(([key]) => key !== "data" || hasPermission("data"))
+    .filter(([key]) => canVisit(key))
     .map(([k, v]) =>
       btn(
         icon(k, 21) +
@@ -330,9 +339,11 @@ function render() {
   else if (hostHistoryRequest && !hostHistoryCurrent(hostHistoryRequest)) hostHistoryRequest = null;
   if (!selectedHistoryPool()) resetPoolHistory();
   else if (poolHistoryRequest && !poolHistoryCurrent(poolHistoryRequest)) poolHistoryRequest = null;
+  if (page !== "data") dataViews.dispose();
+  if (page !== "backups") backupViews.dispose();
   if (page === "data") dataViews.mount($("main"));
+  else if (page === "backups") backupViews.mount($("main"));
   else {
-    dataViews.dispose();
     $("main").replaceChildren();
     $("main").innerHTML = { overview, nodes, events, agents, audit, settings }[page]();
   }
@@ -342,7 +353,7 @@ function render() {
 }
 function go(key) {
   if (!Object.hasOwn(pages, key)) return;
-  if (key === "data" && !hasPermission("data")) throw permissionDenied();
+  if (!canVisit(key)) throw permissionDenied();
   page = key;
   location.hash = key;
   render();
@@ -352,7 +363,7 @@ function go(key) {
 window.onhashchange = () => {
   if (state && page !== location.hash.slice(1)) {
     const next = location.hash.slice(1) || "overview";
-    if (next === "data" && !hasPermission("data")) {
+    if (!canVisit(next)) {
       history.replaceState(null, "", "#overview");
       go("overview");
     } else go(next);
@@ -1304,6 +1315,10 @@ function showDetail(title, subtitle, body, options) {
 const managementViews = createManagementViews({api, showDetail, hasPermission, getState:() => state,
   escapeHTML:esc, formatDate:date, formatBytes:bytes,
   renderBackupSummary:(row, options) => remoteBackupSummary(row, {...options, historical:true})});
+const backupViews = createBackupViews({api, hasPermission, getState:() => state,
+  isActive:() => page === "backups" && location.hash === "#backups",
+  escapeHTML:esc, formatDate:date, formatBytes:bytes, showDetail,
+  openHistory:managementViews.openHistory, openRestore:managementViews.openRestore});
 const dataViews = createDataViews({api, hasPermission, getState:() => state,
   isActive:() => page === "data" && location.hash === "#data",
   escapeHTML:esc, formatDate:date, formatBytes:bytes});
@@ -2886,7 +2901,7 @@ function telegramSettings(c) {
   return `${prefs ? `<section class="card">${head("Telegram 通知设置")}
     <form id="telegram-notifications"><div class="fields">
     <label>Incus 存储池用量阈值（%，0 关闭）<input type="number" name="pool_threshold" required min="0" max="100" step="1" value="${esc(prefs.pool_threshold)}"><small>按单池当前有效用量提醒；持续超限不重复，降至阈值以下后重新触发。</small></label>
-    <label class="remote-backup-consent"><input type="checkbox" name="backup_results" ${prefs.backup_results ? "checked" : ""}><span>推送容器备份结果<br><small>包含节点、实例和结果，不发送备份文件、对象名或凭据。</small></span></label>
+    <label class="remote-backup-consent"><input type="checkbox" name="backup_results" ${prefs.backup_results ? "checked" : ""}><span>推送容器备份结果及归档提醒<br><small>含手动读取业务目录时的容量预警与回读异常。不发送备份文件、对象名或凭据。</small></span></label>
     <label>IANA 时区<input name="timezone" required maxlength="128" value="${esc(prefs.timezone)}" placeholder="例如 Asia/Shanghai"><small>夜间静默使用本地时间，自动处理夏令时。摘要仍按 UTC 调度。</small></label>
     <label>静默开始<input type="time" name="quiet_start" value="${time(prefs.quiet_start)}"></label>
     <label>静默结束<input type="time" name="quiet_end" value="${time(prefs.quiet_end)}"></label></div>
@@ -2929,6 +2944,7 @@ const operationActions = new Map([
   ["control/auto_ban", "自动封禁任务"],
   ["maintenance", "修改维护暂停"], ["instance-meta", "编辑实例标签与备注"], ["abuse/policy", "修改自动处置策略"],
   ["control/ban", "请求封禁"], ["control/unban", "请求解封"], ["backup/request", "请求容器备份"],
+  ["backup/archive/request", "请求读取归档目录或回读校验"],
   ["backup/scheduled", "计划自动触发容器备份"], ["backup/schedule", "配置计划备份"], ["restore/request", "请求恢复到新实例"],
   ["inspection", "请求进程取证"], ["ack", "确认事件"], ["settings", "修改系统设置"],
   ["purge", "清理数据"], ["integrations", "操作外部服务配置"],
@@ -3143,6 +3159,7 @@ document.addEventListener("click", async (e) => {
   try {
     if (!hasPermission(actionPermissions[action])) throw permissionDenied();
     if (await dataViews.handleAction(action, b)) return;
+    if (await backupViews.handleAction(action, b)) return;
     if (await managementViews.handleAction(action, id || "")) return;
     switch (action) {
       case "nodeOrder":

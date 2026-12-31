@@ -17,7 +17,7 @@ const NOW = 2000000000;
 const UUID = '11111111-1111-4111-8111-111111111111';
 const OLD_UUID = '22222222-2222-4222-8222-222222222222';
 const XSS = '<img src=x onerror="globalThis.__xss=1">';
-const SOURCES = new Set(['index.html', 'style.css', 'api.js', 'app.js', 'data.js', 'management.js', 'preferences.js', 'version.js']);
+const SOURCES = new Set(['index.html', 'style.css', 'api.js', 'app.js', 'data.js', 'backups.js', 'management.js', 'preferences.js', 'version.js']);
 const STATES = ['pending', 'claimed', 'succeeded', 'failed', 'uncertain', 'expired'];
 // In-memory test hook follows host_history_ui_test.cjs. It does not replace any
 // production implementation. Public settings/instance entry points run separately;
@@ -376,6 +376,7 @@ async function main() {
     for(const role of ['full','backup','reader'])await test('08-permissions-public-entry-'+role,async(h,result)=>{
       await h.load('settings');const p=h.page;
       await expect(p.locator('main [data-action=systemHealth]')).toHaveCount(role==='full'?1:0);
+      await expect(p.locator('nav [data-action=page][data-id=backups]')).toHaveCount(role==='reader'?0:1);
       await expect(p.locator('main [data-action=backupHistory]')).toHaveCount(role==='reader'?0:1);
       await h.nav('agents');await expect(p.locator('main [data-action=backupHistory]')).toHaveCount(role==='reader'?0:1);
       await h.nav('nodes');await p.locator('#instances button[data-action=detail]').first().click();

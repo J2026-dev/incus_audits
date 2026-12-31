@@ -1,0 +1,23 @@
+[Unit]
+Description=Incus Audits read-only WebDAV archive worker
+After=network-online.target
+ConditionPathExists=/etc/incus-audits/remote-archive.json
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/incus-audits
+ExecStart=/usr/bin/python3 -B /opt/incus-audits/remote_archive_worker.py
+# Verification may use the full 24-hour upload budget, plus claim and reporting.
+TimeoutStartSec=25h
+TimeoutStopSec=30s
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/incus-audits/backup-maintenance.lock
+# HTTPS only; no local Incus management socket.
+RestrictAddressFamilies=AF_INET AF_INET6
+StandardOutput=null
+StandardError=null

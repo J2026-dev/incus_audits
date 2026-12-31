@@ -25,6 +25,8 @@ mount, rather than using agent.SOCKET (which is captured at import time).
 An optional running_job_hook(root, admin, request) context manager can enqueue
 the positive running case instead of the manual POST. It yields the pending
 job around the same one-shot Worker invocation; all fixture checks still apply.
+A trusted archive_hook may temporarily install a read-only handler on the same
+TLS server after the received artifact is checked and before the scratch import.
 """
 import argparse
 import base64
@@ -203,6 +205,10 @@ def serving(server):
             thread.join()
 
 
+def dav_authorization(password):
+    return 'Basic ' + base64.b64encode(('acceptance:' + password).encode()).decode()
+
+
 def dav_receiver(fixture, openssl, archive, password):
     root = fixture.root
     cert, key, ca_dir = root / 'cert.pem', root / 'key.pem', root / 'empty-ca-dir'
@@ -216,7 +222,7 @@ def dav_receiver(fixture, openssl, archive, password):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.minimum_version = ssl.TLSVersion.TLSv1_2
     tls.load_cert_chain(cert, key)
-    expected_auth = 'Basic ' + base64.b64encode(('acceptance:' + password).encode()).decode()
+    expected_auth = dav_authorization(password)
     capture = {}
 
     class Receiver(BaseHTTPRequestHandler):
@@ -314,7 +320,7 @@ def report(fixture, controller_url, token, name, expected_uuid):
                                     status=item['status'], ban=False, ban_capable=False)]))
 
 
-def run(fixture, openssl, *, report_hook=None, running_job_hook=None):
+def run(fixture, openssl, *, report_hook=None, running_job_hook=None, archive_hook=None):
     import agent
     import remote_backup_worker as worker
     from agent_backup import BackupConfig, WebDAVConfig
@@ -354,6 +360,9 @@ def run(fixture, openssl, *, report_hook=None, running_job_hook=None):
         stack.enter_context(patch.multiple(worker, PAIR=pair_path, CONFIG=cfg_path,
                                            AUTH=root / 'remote-backup.json',
                                            LOCK=root / 'backup-maintenance.lock'))
+        if archive_hook is not None:
+            # The backup Worker's restore fuse is resolved relative to CONF at runtime.
+            stack.enter_context(patch.object(worker, 'CONF', root))
         with worker.maintenance_lock():
             worker.authorize(installer=True)  # Only writes the ephemeral local consent file.
 
@@ -452,6 +461,15 @@ def run(fixture, openssl, *, report_hook=None, running_job_hook=None):
                 'expected_one_backup_snapshot')
         print('running job stopped, backed up, restarted and verified via HTTPS PUT', flush=True)
 
+        if archive_hook is not None:
+            # A long export may have aged out the previous report. Re-observe
+            # the owned guest rather than overriding node or Worker freshness.
+            fresh = publish('Running')
+            require(fresh['id'] == running['id'] and fresh['revision'] == running['node_revision'],
+                    'archive_node_changed')
+            with patch.dict(os.environ, {'SSL_CERT_FILE': str(cert), 'SSL_CERT_DIR': str(ca_dir)}):
+                archive_hook(archive, server, cfg, admin, running, done)
+
         fixture.arm(fixture.copy)
         fixture.instance_command('import', str(archive), fixture.copy, '--storage', pool, '--copy', timeout=180)
         restored = fixture.isolated(fixture.copy, pool)
@@ -473,7 +491,7 @@ def snapshot_names(fixture, name):
     return {path[len(prefix):] for path in paths}
 
 
-def main(argv=None, *, report_hook=None, running_job_hook=None):
+def main(argv=None, *, report_hook=None, running_job_hook=None, archive_hook=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n', 1)[0], allow_abbrev=False)
     parser.add_argument('--confirm', metavar=CONFIRM, help='explicitly authorize real local Incus mutations')
     args = parser.parse_args(argv)
@@ -502,7 +520,8 @@ def main(argv=None, *, report_hook=None, running_job_hook=None):
             require(shutil.disk_usage(root).free >= HEADROOM, 'insufficient_temp_space')
             fixture = Fixture(root, incus)
             try:
-                run(fixture, openssl, report_hook=report_hook, running_job_hook=running_job_hook)
+                run(fixture, openssl, report_hook=report_hook, running_job_hook=running_job_hook,
+                    archive_hook=archive_hook)
             finally:
                 for role, name in (('restored', fixture.copy), ('source', fixture.name)):
                     try:

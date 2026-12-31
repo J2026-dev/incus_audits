@@ -1,6 +1,6 @@
 """Metric storage, enrollment, rollups and incident lifecycle."""
 from .database import connect, initialize
-from . import administrators, control, inspection, abuse, host_history, pool_history, maintenance, instance_meta, backup_projection, remote_backup, remote_restore, backup_schedules, operations
+from . import administrators, control, inspection, abuse, host_history, pool_history, maintenance, instance_meta, backup_projection, remote_backup, remote_restore, remote_archive, backup_schedules, operations
 import hashlib
 import ipaddress
 import json
@@ -93,7 +93,7 @@ def init(path):
 
     initialize(path, SCHEMA + abuse.SCHEMA + host_history.SCHEMA + pool_history.SCHEMA
                + maintenance.SCHEMA + instance_meta.SCHEMA + backup_projection.SCHEMA + remote_backup.SCHEMA
-               + remote_restore.SCHEMA + backup_schedules.SCHEMA + administrators.SCHEMA + operations.SCHEMA
+               + remote_restore.SCHEMA + remote_archive.SCHEMA + backup_schedules.SCHEMA + administrators.SCHEMA + operations.SCHEMA
                + data_retention.SCHEMA + data_cleanup.SCHEMA + downsample.SCHEMA + notify.TG_CAPACITY_SCHEMA)
     with connect(path, True) as db:
         # Upgrade existing installations and restored pre-policy snapshots in place.
@@ -669,7 +669,7 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
       peak=CASE WHEN hourly.peak > excluded.peak THEN hourly.peak ELSE coalesce(excluded.peak,hourly.peak) END,
       rx=coalesce(hourly.rx+excluded.rx,hourly.rx,excluded.rx), tx=coalesce(hourly.tx+excluded.tx,hourly.tx,excluded.tx)''',
                (hour, ident, sum(tcp) if len(tcp) == len(running) else None, rx, tx))
-    backup_busy = remote_backup.busy(db, ident, ts)
+    backup_busy = remote_backup.instance_busy(db, ident, ts)
     auto_fresh, auto_first = (abuse.on_report(db, node, rows, sampled, ts, deliver=response and not backup_busy)
                               if deliver_abuse else (False, ()))
     command = control.dispatch(db, ident, rows, deliver=response and not backup_busy, auto_fresh=auto_fresh,
@@ -712,6 +712,7 @@ def maintain(db):
     inspection.maintain(db, ts)
     remote_backup.maintain(db, ts)
     remote_restore.maintain(db, ts)
+    remote_archive.maintain(db, ts)
     abuse.reconcile(db, ts)
     abuse.prune_fleet_budget(db, ts)
     for node in db.execute('SELECT id,name,created,seen,interval FROM nodes'):

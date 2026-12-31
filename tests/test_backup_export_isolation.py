@@ -17,6 +17,7 @@ from audit.database import initialize
 TRANSIENT = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations',
              'backup_latest', 'maintenance_holds', 'remote_backup_jobs', 'remote_backup_workers',
              'remote_restore_jobs', 'remote_restore_workers', 'backup_schedules', 'backup_schedule_slots',
+             'remote_archive_jobs', 'remote_archive_workers', 'remote_archive_catalog',
              'tg_capacity_breaches', 'downsample_runs')
 DAV = dict(DAV_URL='https://dav.invalid/private-backup', DAV_USER='export-private-user',
            DAV_PASSWORD='export-private-password')
@@ -61,6 +62,12 @@ class BackupExportIsolation(unittest.TestCase):
             self.insert(db, 'maintenance_holds', node=1, epoch='epoch', target='', uuid='', source='admin',
                         reason=self.marker('maintenance'), created=self.ts, until_ts=self.ts + 600)
             self.insert(db, 'remote_backup_workers', node=99123, seen=self.ts)
+            self.insert(db, 'remote_archive_workers', node=1, scope=self.marker('archive_scope'), seen=self.ts)
+            self.insert(db, 'remote_archive_jobs', id=str(uuid4()), node=1, scope=self.marker('archive_scope'),
+                        node_revision='old', owner='owner', owner_revision='old', action='verify', status='pending',
+                        target=self.marker('archive_target'), created=self.ts, expires=self.ts + 300)
+            self.insert(db, 'remote_archive_catalog', node=1, scope=self.marker('archive_scope'), observed=self.ts,
+                        truncated=0, object_count=1, objects=self.marker('archive_objects'), alert_level=0)
             self.insert(db, 'remote_restore_workers', node=1, seen=self.ts, project='recovery', pool='pool')
             self.insert(db, 'remote_restore_jobs', id=str(uuid4()), node=1, source_job=str(uuid4()),
                         source_uuid=UUID, artifact=self.marker('restore_artifact'), target=self.marker('restore_target'),

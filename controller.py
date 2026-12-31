@@ -16,7 +16,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from audit import remote_backup, remote_restore, backup_schedules, backup_batch, risk_audit
+from audit import remote_backup, remote_restore, remote_archive, backup_schedules, backup_batch, risk_audit
 from audit import data_cleanup, data_inventory, data_retention, downsample
 from audit import store as s
 from audit.services import (Services, configure_telegram_digest, configure_telegram_notifications,
@@ -35,6 +35,7 @@ from audit import VERSION, administrators, operations, auth, control, inspection
 DEFAULT_PROXY_CIDRS = '127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7'
 AGENT_ROUTES = frozenset(('/api/v1/enroll', '/api/v1/report', '/api/v1/control/result', '/api/v1/inspection/result',
                           '/api/v1/backup/claim', '/api/v1/backup/result', '/api/v1/backup/timeline',
+                          '/api/v1/backup/archive/claim', '/api/v1/backup/archive/result',
                           '/api/v1/backup/progress', '/api/v1/restore/claim', '/api/v1/restore/result', '/api/v1/restore/reconcile'))
 
 # Every browser POST other than login/logout has an explicit policy. None
@@ -47,6 +48,7 @@ WEB_PERMISSIONS = {
     'ack': 'alerts', 'settings': 'settings', 'control': 'control', 'abuse/policy': 'control',
     'inspection': 'audit', 'inspection/status': 'audit', 'audit/evidence': 'audit', 'audit': 'audit',
     'backup': 'backup', 'backup/request': 'backup', 'backup/history': 'backup',
+    'backup/archives': 'backup', 'backup/archive/request': 'backup',
     'restore/request': 'backup', 'restore/options': 'backup', 'restore/history': 'backup',
     'backup/schedules': 'backup', 'backup/schedule': 'backup', 'backup/schedules/batch': 'backup',
     'system/health': 'superuser', 'storage': 'data', 'purge': 'data',
@@ -62,11 +64,11 @@ WEB_PERMISSIONS = {
 NODE_WRITES = {
     'node': 'id', 'rebind': 'id', 'abuse/policy': 'id', 'control': 'id',
     'backup/request': 'id', 'restore/request': 'id', 'backup/schedule': 'node',
-    'backup/schedules/batch': 'node',
+    'backup/schedules/batch': 'node', 'backup/archive/request': 'node',
     'inspection': 'id', 'maintenance': 'node', 'instance-meta': 'node',
 }
 NODE_CONFIGURATION = frozenset(('node', 'abuse/policy', 'maintenance', 'instance-meta'))
-JOB_ROUTES = frozenset(('control', 'inspection', 'backup/request', 'restore/request'))
+JOB_ROUTES = frozenset(('control', 'inspection', 'backup/request', 'restore/request', 'backup/archive/request'))
 
 
 class StaleNode(Exception):
@@ -354,6 +356,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({}, 404)
         limits = {'/api/v1/report': 8 * 1024 * 1024, '/api/v1/integrations': 32768, '/api/v1/node/order': 65536,
                   '/api/v1/inspection/result': inspection.MAX_RESULT_BYTES,
+                  '/api/v1/backup/archive/result': remote_archive.MAX_RESULT_BYTES,
+                  '/api/v1/backup/schedules/batch': 16384,
                   '/api/v1/control/result': inspection.MAX_RESULT_BYTES + 4096}
         size = self.body_size(limits.get(path, 8192))
         s.require(size > 0 and len(self.headers.get_all('Content-Type', [])) == 1 and
@@ -396,6 +400,11 @@ class Handler(BaseHTTPRequestHandler):
                     operations.preserve_result(db, s.now(), 'control', data['id'])
                 elif app.demo:
                     raise s.Denied
+                elif path == '/api/v1/backup/archive/claim':
+                    result = remote_archive.claim(db, bearer[7:], data)
+                elif path == '/api/v1/backup/archive/result':
+                    result = remote_archive.result(db, bearer[7:], data)
+                    operations.preserve_result(db, s.now(), 'backup/archive/request', data['id'])
                 elif path == '/api/v1/backup/claim':
                     result = remote_backup.claim(db, bearer[7:], data)
                 elif path == '/api/v1/backup/result':
@@ -475,10 +484,10 @@ class Handler(BaseHTTPRequestHandler):
                           data_retention.listing(db, data) if route == 'data/retention' else
                           data_cleanup.preview(db, data))
             return self.send(result)
-        if path == '/api/v1/backup/history':
+        if path in ('/api/v1/backup/history', '/api/v1/backup/archives'):
             with s.connect(app.path) as db:
                 self.session(db, permission)
-                result = remote_backup.listing(db, data)
+                result = (remote_archive if route == 'backup/archives' else remote_backup).listing(db, data)
             return self.send(result)
         if path in ('/api/v1/restore/history', '/api/v1/restore/options', '/api/v1/backup/schedules'):
             with s.connect(app.path) as db:
@@ -590,6 +599,9 @@ class Handler(BaseHTTPRequestHandler):
                     result = inspection.enqueue(db, data)
                 elif path == '/api/v1/control':
                     result = control.enqueue(db, data)
+                elif path == '/api/v1/backup/archive/request':
+                    s.require(not app.demo, '演示模式不执行归档查询')
+                    result = remote_archive.enqueue(db, data, actor=self.operation['actor'])
                 elif path == '/api/v1/backup/request':
                     s.require(not app.demo, '演示模式不执行业务备份')
                     result = remote_backup.enqueue(db, data)
@@ -638,6 +650,8 @@ class Handler(BaseHTTPRequestHandler):
                     target = data['confirm']  # Matched the stored plan in configure().
                 elif route == 'restore/request':
                     target = result['target']
+                elif route == 'backup/archive/request':
+                    target = db.execute('SELECT target FROM remote_archive_jobs WHERE id=?', (job,)).fetchone()[0]
                 elif route == 'telegram/notifications':
                     target = 'Telegram 通知'
                 # A batch records one applied operation per target inside the same transaction.

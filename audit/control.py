@@ -85,7 +85,7 @@ def enqueue(db, data):
     ts = s.now()
     node = db.execute('SELECT * FROM nodes WHERE id=?', (node_id,)).fetchone()
     s.require(node and s.online(node, ts), '节点不存在或已离线')
-    s.require(not remote_backup.busy(db, node_id, ts), '节点已有待处理的业务备份')
+    s.require(not remote_backup.instance_busy(db, node_id, ts), '节点已有待处理的业务备份或恢复')
     rows = json.loads(node['snapshot'])
     instance = next((r for r in rows if target_of(r) == target), None)
     s.require(instance and instance.get('uuid') == uuid, '实例已变更，请刷新页面')

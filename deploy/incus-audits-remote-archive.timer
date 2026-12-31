@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll for authorized read-only WebDAV archive jobs
+
+[Timer]
+OnActiveSec=30s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+Unit=incus-audits-remote-archive.service
+
+[Install]
+WantedBy=timers.target

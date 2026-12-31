@@ -10,7 +10,7 @@ const {expect} = require('playwright/test');
 const ORIGIN = 'http://node-order.test';
 const NOW = 1800000000;
 const root = path.resolve(__dirname, '..', 'frontend');
-const files = Object.fromEntries(['index.html', 'style.css', 'api.js', 'app.js', 'data.js', 'management.js', 'preferences.js', 'version.js']
+const files = Object.fromEntries(['index.html', 'style.css', 'api.js', 'app.js', 'data.js', 'backups.js', 'management.js', 'preferences.js', 'version.js']
   .map(name => [name, fs.readFileSync(path.join(root, name), 'utf8')]));
 
 async function verify(browser, width, manager, full = false) {

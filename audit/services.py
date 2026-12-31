@@ -73,6 +73,7 @@ def configure_telegram_notifications(db, data):
         db.execute('DELETE FROM tg_capacity_breaches')
         db.execute('DELETE FROM outbox WHERE kind=?', (notify.POOL_CAPACITY,))
     if not backup:
+        db.execute('UPDATE remote_archive_catalog SET alert_level=0 WHERE alert_level<>0')
         db.execute('DELETE FROM outbox WHERE substr(kind,1,?)=?', (len(notify.BACKUP_RESULT), notify.BACKUP_RESULT))
     return data
 
@@ -849,6 +850,7 @@ class Services:
                                       'backup_latest', 'maintenance_holds',
                                        'remote_backup_jobs', 'remote_backup_workers',
                                        'remote_restore_jobs', 'remote_restore_workers',
+                                       'remote_archive_jobs', 'remote_archive_workers', 'remote_archive_catalog',
                                        'backup_schedules', 'backup_schedule_slots', 'data_inventory_state',
                                        'data_retention_runs', 'downsample_runs', 'tg_capacity_breaches'):
                             if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():

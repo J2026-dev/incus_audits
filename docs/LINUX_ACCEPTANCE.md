@@ -263,8 +263,11 @@ backup_acceptance docker
 sudo python3 -B tools/remote_backup_e2e.py --confirm RUN-REAL-INCUS-E2E
 sudo python3 -B tools/remote_backup_docker_e2e.py --confirm RUN-REAL-INCUS-E2E
 sudo python3 -B tools/scheduled_backup_e2e.py --confirm RUN-REAL-INCUS-E2E
+sudo python3 -B tools/archive_backup_e2e.py --confirm RUN-REAL-INCUS-E2E
 ```
 
-三项测试都使用无网卡、无额外磁盘的临时容器、回环主控（SQLite）和独立 HTTPS WebDAV PUT 测试接收端，不更改现有 Agent 的配对、授权或信任库。仅停机操作的权限测试、显式授权后的快照与重启、归档 SHA-256、以新 UUID 恢复及临时实例清理均须通过；Docker 场景由临时只读采样容器上报实际 UUID/状态，业务备份仍在宿主机执行。用 `--docker-image` 可指定一个已缓存镜像；无额外参数也不会使用已配置的正式 WebDAV。
+以上测试都使用无网卡、无额外磁盘的临时容器、回环主控（SQLite）和独立 HTTPS WebDAV PUT 测试接收端，不更改现有 Agent 的配对、授权或信任库。仅停机操作的权限测试、显式授权后的快照与重启、归档 SHA-256、以新 UUID 恢复及临时实例清理均须通过；Docker 场景由临时只读采样容器上报实际 UUID/状态，业务备份仍在宿主机执行。用 `--docker-image` 可指定一个已缓存镜像；无额外参数也不会使用已配置的正式 WebDAV。
+
+归档场景在计划任务 PUT 后，仅给临时配对单独授权。按顺序检查真实只读 Worker 对同一回环 HTTPS 端点的一次 PROPFIND、同一成功回执匹配和一次完整 GET 校验，撤权后继续原生导入。它不授权真实业务目录，也不代表真实外部服务兼容。
 
 计划场景只在新建的独立 SQLite 测试库把下一时隙调整到当前 UTC 分钟，不修改系统时钟、不跳过权限或 Worker 就绪检查。核对多次调度只入队一次、领取窗口、运行中进度、七阶段时间线和终态历史。最后使用本地留存的 PUT 文件做导入验证，**不是**通过正式网页恢复 Worker 从外部 WebDAV 下载，也不代表已等待一个完整日/周周期。

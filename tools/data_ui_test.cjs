@@ -84,7 +84,7 @@ async function browserTests() {
         if (!url.pathname.startsWith('/api/v1/')) {
           const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
           if (file === 'favicon.ico') return await route.fulfill({status:204});
-          assert.ok(['index.html','app.js','api.js','data.js','management.js','preferences.js','style.css','version.js'].includes(file));
+          assert.ok(['index.html','app.js','api.js','data.js','backups.js','management.js','preferences.js','style.css','version.js'].includes(file));
           let body = fs.readFileSync(path.join(ROOT,'frontend',file),'utf8');
           if (file === 'app.js') body += '\n;globalThis.__dataUiTest={refresh};';
           return await route.fulfill({body,contentType:file.endsWith('.js') ? 'application/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html'});

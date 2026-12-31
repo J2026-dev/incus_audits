@@ -191,13 +191,14 @@ if [[ $src != "$base" ]]; then
         install -m 644 audit/*.py "$base/audit/"
         # Sources are not the served tree: do not mutate the old release during
         # migration or copying. Build before replacing the deployed Caddy config.
-        install -m 644 frontend/{index.html,style.css,app.js,api.js,management.js,data.js,preferences.js,version.js} "$base/frontend-source/"
+        install -m 644 frontend/{index.html,style.css,app.js,api.js,management.js,data.js,backups.js,preferences.js,version.js} "$base/frontend-source/"
         install -m 644 tools/build_frontend.py "$base/tools/"
         python3 -B tools/build_frontend.py --source "$base/frontend-source" --output "$base/frontend/.local/public"
         install -m 644 deploy/{Caddyfile,Caddyfile.cloudflare,init-db.sh} "$base/deploy/"
     else
         install -m 644 agent.py agent_inspection.py agent_storage.py agent_storage_meta.py agent_backup.py agent_backup_cli.py remote_backup_worker.py agent_restore.py remote_restore_worker.py agent_update.py "$base/"
-        install -m 644 deploy/incus-audits-agent.service deploy/incus-audits-{storage-meta,remote-backup,remote-restore,agent-update}.{service,timer} "$base/deploy/"
+        install -m 644 agent_archive.py remote_archive_worker.py "$base/"
+        install -m 644 deploy/incus-audits-agent.service deploy/incus-audits-{storage-meta,remote-backup,remote-restore,agent-update,remote-archive}.{service,timer} "$base/deploy/"
     fi
 fi
 # In-place installs still build first; raw sources are never served by Caddy.
@@ -212,6 +213,8 @@ if [[ $mode != controller ]]; then
     install -m 644 deploy/incus-audits-remote-backup.{service,timer} /etc/systemd/system/
     # Restores require a separate host grant; installing never authorizes them.
     install -m 644 deploy/incus-audits-remote-restore.{service,timer} /etc/systemd/system/
+    # Both new installs and upgrades refresh the host units without changing consent or timer state.
+    install -m 644 deploy/incus-audits-remote-archive.{service,timer} /etc/systemd/system/
     # Consent and timer enablement belong to agent_update.py, never to upgrade.
     install -m 644 deploy/incus-audits-agent-update.{service,timer} /etc/systemd/system/
     if [[ $mode == native ]]; then
@@ -292,6 +295,7 @@ fi
 if [[ $mode == controller ]]; then
     python3 -B -m deploy.network summary "$conf"
 elif [[ $unattended == no ]]; then
+    echo 'WebDAV 归档只读查询和校验默认关闭；需单独执行 sudo iaudit remote-archive-enable 授权。'
     echo '网页恢复默认关闭，需独立隔离项目和存储池；请阅读 README 并执行 sudo iaudit remote-restore-enable。'
 fi
 if [[ -n $installed_revision ]]; then

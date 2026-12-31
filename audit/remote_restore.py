@@ -73,7 +73,7 @@ def enqueue(db, data):
     name = _name(data['new_name'])
     state = options(db, {'id': ident})
     s.require(state['ready'], '被控未报告恢复可用；请检查独立本机恢复授权')
-    s.require(not state['busy'], '节点已有备份、恢复或容器控制任务')
+    s.require(not state['busy'], '节点已有备份、恢复、归档核验或容器控制任务')
     target = state['project'] + '/' + name
     s.require(data['confirm'] == target, '请输入完整新实例名称确认恢复')
     node = db.execute('SELECT * FROM nodes WHERE id=?', (ident,)).fetchone()
@@ -83,7 +83,10 @@ def enqueue(db, data):
                      "AND finished IS NOT NULL AND finished>=? AND finished<=?",
                      (source, ident, ts - backup.HISTORY_SECONDS, ts)).fetchone()
     s.require(row and row['artifact'], '没有当前节点可用的成功备份回执')
-    artifact = backup._artifact(json.loads(row['artifact']))
+    from . import remote_archive
+    parsed = json.loads(row['artifact'])
+    artifact = backup._artifact(parsed)
+    remote_archive.check_restore_source(db, ident, source, parsed, ts)
     # An unresolved import may already have created a stopped instance. Do not
     # let a stale inventory or a second request reuse its name.
     s.require(not db.execute('SELECT 1 FROM remote_restore_jobs WHERE node=? AND target=?',
@@ -97,6 +100,7 @@ def enqueue(db, data):
 
 
 def claim(db, token, data):
+    from . import remote_archive
     s.require(set(data) == {'ready', 'project', 'pool'} and type(data['ready']) is bool)
     if data['ready']:
         project, pool = _name(data['project']), _name(data['pool'])
@@ -113,7 +117,7 @@ def claim(db, token, data):
                'ON CONFLICT(node) DO UPDATE SET seen=excluded.seen,project=excluded.project,pool=excluded.pool',
                (ident, ts, project, pool))
     if (not backup._current(node, ts) or backup._backup_busy(db, ident, ts) or
-            backup._control_busy(db, ident, ts) or
+            remote_archive.busy(db, ident, ts) or backup._control_busy(db, ident, ts) or
             db.execute("SELECT 1 FROM remote_restore_jobs WHERE node=? AND "
                        "(status='claimed' OR (status='uncertain' AND reviewed IS NULL))", (ident,)).fetchone()):
         return {'job': None}

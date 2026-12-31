@@ -29,6 +29,7 @@ _JOB_ACTIONS = {
     'inspection_jobs': ('inspection',),
     'remote_backup_jobs': ('backup/request', 'backup/scheduled'),
     'remote_restore_jobs': ('restore/request',),
+    'remote_archive_jobs': ('backup/archive/request',),
 }
 _ACTION_TABLE = {action: table for table, actions in _JOB_ACTIONS.items() for action in actions}
 ACTIONS = frozenset({
@@ -45,6 +46,7 @@ _RESULT_STATES = {
     'inspection_jobs': ('failed',),
     'remote_backup_jobs': ('succeeded', 'failed', 'uncertain'),
     'remote_restore_jobs': ('succeeded', 'failed', 'uncertain'),
+    'remote_archive_jobs': ('succeeded', 'failed'),
 }
 _ACTOR = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,31}')
 _JOB_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
@@ -120,6 +122,8 @@ def _live_status(row, table, ts):
             # acknowledge within its grace window; a future read can change.
             return 'expired', row['expires']
         return ('sent' if row['delivered'] is not None else 'pending'), None
+    if status == 'claimed' and table == 'remote_archive_jobs':
+        return ('expired', row['expires']) if row['expires'] <= ts else ('claimed', None)
     if status == 'claimed' and table in ('remote_backup_jobs', 'remote_restore_jobs') and row['claimed'] is not None:
         from .remote_backup import RESULT_SECONDS
         deadline = row['claimed'] + RESULT_SECONDS
@@ -151,7 +155,7 @@ def listing(db, ts):
         if not ids:
             continue
         placeholders = _placeholders(ids)
-        delivery = ('j.claimed, NULL AS delivered' if table in ('remote_backup_jobs', 'remote_restore_jobs')
+        delivery = ('j.claimed, NULL AS delivered' if table in ('remote_backup_jobs', 'remote_restore_jobs', 'remote_archive_jobs')
                     else 'NULL AS claimed, j.delivered')
         for row in db.execute(f'SELECT o.id,j.status,j.expires,j.finished,{delivery} FROM operations o '
                               f'JOIN {table} j ON {_job_match(table)} WHERE o.id IN ({placeholders})', (*actions, *ids)):
@@ -213,13 +217,14 @@ def snapshot_jobs(db, ts):
     avoids freezing mutable results early (e.g. inspection success can still
     be cancelled). No job row or dispatch state is copied or modified.
     """
-    from . import control, inspection, remote_backup
+    from . import control, inspection, remote_backup, remote_archive
 
     for table, retention, comparison in (
         ('commands', control.RETENTION, '<'),
         ('inspection_jobs', inspection.RETENTION, '<='),
         ('remote_backup_jobs', remote_backup.HISTORY_SECONDS, '<'),
         ('remote_restore_jobs', remote_backup.HISTORY_SECONDS, '<'),
+        ('remote_archive_jobs', remote_archive.HISTORY_SECONDS, '<'),
     ):
         cutoff = ts - retention
         _preserve(db, ts, table, f"(j.status IN ({_placeholders(_TERMINAL)}) AND j.finished{comparison}?) "

@@ -76,7 +76,7 @@ class DeploymentContract(unittest.TestCase):
         # This host bundle must stay importable without the controller package.
         files = ['agent.py', 'agent_inspection.py', 'agent_storage.py', 'agent_storage_meta.py',
                  'agent_backup.py', 'agent_backup_cli.py', 'remote_backup_worker.py', 'backup_status.py',
-                 'agent_restore.py', 'remote_restore_worker.py']
+                 'agent_restore.py', 'remote_restore_worker.py', 'agent_archive.py', 'remote_archive_worker.py']
         for name in files:
             tree = ast.parse((ROOT / name).read_text(encoding='utf-8'))
             for node in ast.walk(tree):
@@ -131,7 +131,7 @@ class IsolatedInstall(unittest.TestCase):
         # substitute so this suite does not depend on or execute the updater.
         for name in ('install.sh', '.dockerignore', 'backup_status.py', 'agent.py', 'agent_inspection.py',
                      'agent_storage.py', 'agent_storage_meta.py', 'agent_backup.py', 'agent_backup_cli.py',
-                     'remote_backup_worker.py', 'agent_restore.py', 'remote_restore_worker.py'):
+                     'remote_backup_worker.py', 'agent_restore.py', 'remote_restore_worker.py', 'agent_archive.py', 'remote_archive_worker.py'):
             shutil.copyfile(ROOT / name, self.source / name)
         for path in ROOT.glob('compose*.yaml'):
             shutil.copyfile(path, self.source / path.name)

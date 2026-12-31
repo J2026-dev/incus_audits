@@ -405,6 +405,17 @@ Worker 与备份、授权维护共用 `/etc/incus-audits/backup-maintenance.lock
 读取限长 4096 字符；损坏 JSON、不支持版本或无法读取时使用默认偏好，未知字段不持久化。保存失败仍在本次页面生效并提示；恢复默认只删除当前账号的这份键。不会保存会话、密码、搜索词或实例数据，不将偏好写入主控数据库或发送给 Agent/外部服务。
 
 
+## 业务归档只读盘点与校验
+
+均为 `/api/v1` 下的 POST。网页需 `backup` 权限、会话及同源请求头。管理请求不接受对象名、路径、凭据、摘要或目标 URL。独立授权见 [运维说明](ARCHIVE_VERIFY.md)。
+
+- `backup/archives`：恰 `{node:null或正整数}`，返回 `{ts,nodes}`。节点含 `node,node_revision,ready,restore_ready,restore_busy,busy,latest,catalog`。`latest` 为 null 或 `{id,action,status,result,created,finished,source_job}`；`catalog` 为 null 或 `{observed,quota_used,quota_available,truncated,count}`。单节点时以 `objects` 替代 `count`，条目含 `object_name,size_bytes,modified,receipt,verification`。`receipt` 为同节点按对象名唯一匹配的近 30 天成功回执（`id,node,target,uuid,status,artifact`）；`verification` 仅为最近已接收的 `{observed,result}`，没有则为 null。缺失或无法精确展示的数字为 null。查询不触发 DAV 请求。
+- `backup/archive/request`：恰 `{node,node_revision,action:'list',confirm:'读取归档目录'}` 或 `{node,node_revision,action:'verify',source_job,confirm:'回读校验'}`。非演示环境，当前节点版本、授权、在线采样有效；回读只接受目录中唯一匹配的成功回执 ID。返回 `{id,status:'pending'}`。同节点单任务，5 分钟内领取，同范围同动作同来源至少间隔 30 秒。领取复核管理员和节点版本；操作记录不含目录或摘要。
+- `backup/archive/claim` 仅被控 Bearer：恰 `{ready:false}` 或 `{ready:true,scope}`，`scope` 是本机授权的 64 位小写十六进制随机标识。返回 `{job:null}` 或 `{job:{id,scope,action}}`，仅 `verify` 另含 `artifact`。不重复领取。撤回或换范围使旧任务和目录失效。
+- `backup/archive/result` 仅被控 Bearer：上限 65536 字节，恰 `{id,scope,result}`；目录 `listed` 另含 `catalog:{quota_used,quota_available,truncated,objects:[{object_name,size_bytes,modified}]}`，至多 256 项；目录失败 `failed`。回读结果为 `verified|missing|mismatch|failed`。目录/回读的接收窗口分别为领取后 180 秒/25 小时，已接收的同值回执幂等 `{ok:true}`，不能替换。到期不是缺失证明。旧授权的回执不覆盖新目录。
+
+网页恢复请求同时核对当前授权范围仍保留的负面观测：目录长度冲突或最近回读未通过的来源需要先处理。未授权核验或没有观测时仍由独立恢复 Worker 严格检查内容。
+
 ## 网页隔离恢复
 
 网页接口均需 `backup` 权限、Cookie 及常规请求头。字段严格白名单，未知字段拒绝；只读查询不推进任务。`restore/request` 另要求当前 `node_revision`，由 controller 校验后剥离；不接受 URL、宿主路径、凭据、任意池或命令。demo 禁止写。

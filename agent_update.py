@@ -38,10 +38,11 @@ AGENT_UNIT = 'incus-audits-agent.service'
 UNIT_NAMES = (AGENT_UNIT, 'incus-audits-storage-meta.service', 'incus-audits-storage-meta.timer',
               'incus-audits-remote-backup.service', 'incus-audits-remote-backup.timer',
               'incus-audits-remote-restore.service', 'incus-audits-remote-restore.timer',
+              'incus-audits-remote-archive.service', 'incus-audits-remote-archive.timer',
               'incus-audits-agent-update.service', TIMER)
 CONFIG_NAMES = ('mode', 'source', 'sampler/agent.json', 'agent-socket.env', 'agent-dns.yaml',
                 'remote-backup.json', 'container-backup.json', 'storage-meta-disabled',
-                  'remote-restore.json', 'remote-restore-pending.json',
+                'remote-restore.json', 'remote-restore-pending.json', 'remote-archive.json',
                 'agent-auto-update.json')
 SHA = re.compile(r'[0-9a-f]{40}')
 IMAGE = re.compile(r'sha256:[0-9a-f]{64}')

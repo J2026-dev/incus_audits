@@ -60,9 +60,16 @@ def _backup_busy(db, ident, ts):
                            (ident, ts, ts - RESULT_SECONDS)).fetchone())
 
 
-def busy(db, ident, ts):
+def instance_busy(db, ident, ts):
+    # Only jobs touching Incus can suspend control, inspection or automatic
+    # protection. A lost receipt for a long DAV GET must not do so.
     from . import remote_restore
     return _backup_busy(db, ident, ts) or remote_restore.busy(db, ident, ts)
+
+
+def busy(db, ident, ts):
+    from . import remote_archive
+    return instance_busy(db, ident, ts) or remote_archive.busy(db, ident, ts)
 
 
 def _notify_enabled(db):
@@ -216,7 +223,7 @@ def enqueue(db, data):
     worker = db.execute('SELECT seen FROM remote_backup_workers WHERE node=?', (ident,)).fetchone()
     s.require(worker and worker['seen'] > ts - READY_SECONDS, '被控未报告远程备份可用，请检查本机授权及业务 WebDAV 配置')
     _expire(db, ts, ident)
-    s.require(not busy(db, ident, ts) and not _control_busy(db, ident, ts), '节点已有备份或容器控制任务')
+    s.require(not busy(db, ident, ts) and not _control_busy(db, ident, ts), '节点已有备份、恢复、归档核验或容器控制任务')
     job = str(uuid4())
     db.execute('INSERT INTO remote_backup_jobs(id,node,target,uuid,allow_stop,status,created,expires) VALUES(?,?,?,?,?,?,?,?)',
                (job, ident, target, uuid, int(allow_stop), 'pending', ts, ts + START_SECONDS))
@@ -243,8 +250,9 @@ def claim(db, token, data):
         return {'job': None}
     db.execute('INSERT INTO remote_backup_workers(node,seen) VALUES(?,?) '
                'ON CONFLICT(node) DO UPDATE SET seen=excluded.seen', (ident, ts))
-    from . import remote_restore
-    if not _current(node, ts) or _control_busy(db, ident, ts) or remote_restore.busy(db, ident, ts):
+    from . import remote_archive, remote_restore
+    if (not _current(node, ts) or _control_busy(db, ident, ts) or remote_restore.busy(db, ident, ts)
+            or remote_archive.busy(db, ident, ts)):
         return {'job': None}
     if db.execute("SELECT 1 FROM remote_backup_jobs WHERE node=? AND status='claimed' LIMIT 1", (ident,)).fetchone():
         return {'job': None}
@@ -362,7 +370,8 @@ def require_no_claim(db, ident):
 
 
 def clear_node(db, ident):
-    from . import remote_restore, backup_schedules
+    from . import remote_archive, remote_restore, backup_schedules
+    remote_archive.clear_node(db, ident)
     remote_restore.clear_node(db, ident)
     backup_schedules.clear_node(db, ident)
     db.execute('DELETE FROM remote_backup_workers WHERE node=?', (ident,))

@@ -8,6 +8,7 @@ export IA_CONF="$conf"
 unit=incus-audits-agent.service
 remote_backup_timer=incus-audits-remote-backup.timer
 remote_restore_timer=incus-audits-remote-restore.timer
+remote_archive_timer=incus-audits-remote-archive.timer
 agent_update_timer=incus-audits-agent-update.timer
 cmd=${1:-menu}
 if [[ $cmd == probe-install ]]; then
@@ -54,7 +55,7 @@ controller_compose() {
 # This does not lock external Incus writers; the operator must pause those.
 require_restore_resolved() {
     case $cmd in
-        container-backup|control-enable|auto-ban-enable|rebind|uninstall-agent)
+        container-backup|control-enable|auto-ban-enable|remote-archive-enable|rebind|uninstall-agent)
             if [[ -e $conf/remote-restore-pending.json || -L $conf/remote-restore-pending.json ]]; then
                 echo '存在未核实的恢复，请先在本机检查 Incus 后台操作并执行 sudo iaudit remote-restore-review。' >&2
                 exit 1
@@ -87,6 +88,9 @@ pause_remote_backup() {
     if [[ -f /etc/systemd/system/$remote_restore_timer ]]; then
         systemctl disable --now "$remote_restore_timer"
     fi
+    if [[ -f /etc/systemd/system/$remote_archive_timer ]]; then
+        systemctl disable --now "$remote_archive_timer"
+    fi
 }
 resume_remote_backup() {
     local consent=$conf/remote-backup.json
@@ -99,6 +103,21 @@ resume_remote_backup() {
           $(stat -c '%u:%a:%h' -- "$consent") == 0:600:1 ]]; then
         systemctl enable --now "$remote_restore_timer"
     fi
+    consent=$conf/remote-archive.json
+    if [[ -f /etc/systemd/system/$remote_archive_timer && -f $consent && ! -L $consent &&
+          $(stat -c '%u:%a:%h' -- "$consent") == 0:600:1 ]]; then
+        systemctl enable --now "$remote_archive_timer"
+    fi
+}
+withdraw_remote_archive() {
+    local result=0
+    if [[ -e $conf/remote-archive.json || -L $conf/remote-archive.json ]]; then
+        python3 -B remote_archive_worker.py --revoke --maintenance-lock-fd 9 || result=$?
+    fi
+    if [[ -f /etc/systemd/system/$remote_archive_timer ]]; then
+        systemctl disable --now "$remote_archive_timer" || result=$?
+    fi
+    return "$result"
 }
 withdraw_remote_restore() {
     local result=0
@@ -151,6 +170,7 @@ if [[ $cmd == menu ]]; then
         echo '27 自动更新状态   28 启用自动更新   29 停用自动更新'
         echo '30 授权网页恢复到隔离新实例   31 撤销网页恢复授权'
         echo '32 人工核实未确认的恢复（不删除或启动实例）'
+        echo '33 授权只读归档查询和校验   34 撤销只读归档授权'
     fi
     read -rp '请选择 [1]: ' choice
     case $choice in
@@ -163,7 +183,8 @@ if [[ $cmd == menu ]]; then
         25) cmd=remote-backup-enable;; 26) cmd=remote-backup-disable;;
         27) cmd=agent-update-status;; 28) cmd=agent-update-enable;; 29) cmd=agent-update-disable;;
         30) cmd=remote-restore-enable;; 31) cmd=remote-restore-disable;;
-        32) cmd=remote-restore-review;; *) exit 1;;
+        32) cmd=remote-restore-review;;
+        33) cmd=remote-archive-enable;; 34) cmd=remote-archive-disable;; *) exit 1;;
     esac
 fi
 if [[ $cmd == logs && $mode != controller ]]; then
@@ -198,6 +219,9 @@ case $cmd in
                     fi
                     if [[ -f /etc/systemd/system/incus-audits-remote-restore.service ]]; then
                         systemctl stop incus-audits-remote-restore.service
+                    fi
+                    if [[ -f /etc/systemd/system/incus-audits-remote-archive.service ]]; then
+                        systemctl stop incus-audits-remote-archive.service
                     fi
                 fi
             fi
@@ -297,10 +321,32 @@ case $cmd in
                 else
                     echo '用法：sudo iaudit container-backup [项目 容器 UUID]' >&2; exit 1
                 fi;;
-            container-backup-config) python3 -B agent_backup_cli.py configure;;
             container-backup-status) python3 -B agent_backup_cli.py status;;
-            container-backup-disable) python3 -B agent_backup_cli.py disable;;
+            container-backup-config|container-backup-disable)
+                # Cancellation leaves the old configuration and its grant intact.
+                if [[ $cmd == container-backup-config ]]; then
+                    python3 -B agent_backup_cli.py configure
+                else
+                    python3 -B agent_backup_cli.py disable
+                fi
+                withdraw_remote_archive;;
         esac;;
+    remote-archive-enable|remote-archive-disable)
+        [[ $mode == docker || $mode == native ]] || { echo '该命令仅限被控宿主机'; exit 1; }
+        [[ $# -le 1 ]] || { echo "用法：sudo iaudit $cmd" >&2; exit 1; }
+        maintenance_lock
+        if [[ $cmd == remote-archive-enable ]]; then
+            python3 -B remote_archive_worker.py --authorize --maintenance-lock-fd 9
+            if ! systemctl enable --now "$remote_archive_timer"; then
+                withdraw_remote_archive
+                echo '未能启动只读归档定时器，已撤销授权。' >&2
+                exit 1
+            fi
+            echo '已授权 WebDAV 归档只读查询和校验，不写入 WebDAV 或操作实例。'
+        else
+            withdraw_remote_archive
+            echo '已撤销只读归档授权并停用定时器。'
+        fi;;
     remote-restore-enable|remote-restore-disable|remote-restore-review)
         [[ $mode == docker || $mode == native ]] || { echo '该命令仅限被控宿主机'; exit 1; }
         [[ $# -le 1 ]] || { echo "用法：sudo iaudit $cmd" >&2; exit 1; }
@@ -341,6 +387,9 @@ case $cmd in
             if ! withdraw_remote_backup; then
                 echo '新配对不会继承旧授权，但未能清理远程容器备份设置，请执行 sudo iaudit remote-backup-disable。' >&2
             fi
+            if ! withdraw_remote_archive; then
+                echo '新配对不继承只读归档授权，但清理失败；请执行 sudo iaudit remote-archive-disable。' >&2
+            fi
             if ! withdraw_remote_restore; then
                 echo '新配对不继承恢复授权，但清理失败；请执行 sudo iaudit remote-restore-disable。' >&2
             fi
@@ -361,6 +410,8 @@ case $cmd in
             rm -f -- /etc/systemd/system/incus-audits-agent-update.{service,timer}
             withdraw_remote_backup
             withdraw_remote_restore
+            withdraw_remote_archive
+            rm -f -- /etc/systemd/system/incus-audits-remote-archive.{service,timer}
             rm -f -- /etc/systemd/system/incus-audits-remote-backup.{service,timer}
             rm -f -- /etc/systemd/system/incus-audits-remote-restore.{service,timer}
             if [[ $mode == docker ]]; then
@@ -435,6 +486,7 @@ PY
                 "${dc[@]}" exec -T postgres pg_dump -U postgres -d incusaudits -Fc --no-owner --no-acl --exclude-table-data=public.pairing --exclude-table-data=public.outbox --exclude-table-data=public.commands --exclude-table-data=public.inspection_jobs --exclude-table-data=public.abuse_observations --exclude-table-data=public.backup_latest --exclude-table-data=public.maintenance_holds \
                     --exclude-table-data=public.remote_backup_workers --exclude-table-data=public.remote_backup_jobs \
                     --exclude-table-data=public.remote_restore_workers --exclude-table-data=public.remote_restore_jobs \
+                    --exclude-table-data=public.remote_archive_workers --exclude-table-data=public.remote_archive_jobs --exclude-table-data=public.remote_archive_catalog \
                     --exclude-table-data=public.backup_schedules --exclude-table-data=public.backup_schedule_slots \
                     --exclude-table-data=public.data_inventory_state --exclude-table-data=public.data_retention_runs \
                     --exclude-table-data=public.downsample_runs --exclude-table-data=public.tg_capacity_breaches \
@@ -492,7 +544,7 @@ PY
                 "${dc[@]}" exec -T postgres pg_restore -U postgres --role=auditor --no-owner --no-acl --clean --if-exists --single-transaction --exit-on-error -d incusaudits < "$file"
                 # Reset live state and disarm policies in one statement, even if the dump predates them.
                 # Keep archived history; the API recreates the dropped tables on startup.
-                "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d incusaudits -c 'DO $$ BEGIN DROP TABLE IF EXISTS public.commands, public.inspection_jobs, public.abuse_observations, public.backup_latest, public.maintenance_holds, public.remote_backup_jobs, public.remote_backup_workers, public.remote_restore_jobs, public.remote_restore_workers, public.backup_schedule_slots, public.backup_schedules, public.data_inventory_state, public.data_retention_runs, public.downsample_runs, public.tg_capacity_breaches; '"${legacy_cleanup_sql}"'IF to_regclass($rel$public.abuse_policies$rel$) IS NOT NULL THEN UPDATE public.abuse_policies SET enabled=0; END IF; END; $$;' >/dev/null
+                "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d incusaudits -c 'DO $$ BEGIN DROP TABLE IF EXISTS public.commands, public.inspection_jobs, public.abuse_observations, public.backup_latest, public.maintenance_holds, public.remote_backup_jobs, public.remote_backup_workers, public.remote_restore_jobs, public.remote_restore_workers, public.remote_archive_jobs, public.remote_archive_workers, public.remote_archive_catalog, public.backup_schedule_slots, public.backup_schedules, public.data_inventory_state, public.data_retention_runs, public.downsample_runs, public.tg_capacity_breaches; '"${legacy_cleanup_sql}"'IF to_regclass($rel$public.abuse_policies$rel$) IS NOT NULL THEN UPDATE public.abuse_policies SET enabled=0; END IF; END; $$;' >/dev/null
                 "${dc[@]}" start api
                 trap - EXIT
                 echo '恢复完成。自动封禁策略已停用，请核对后按需重新启用。';;
@@ -504,6 +556,7 @@ PY
         echo '仅被控: iaudit container-backup-config | container-backup-status | container-backup [项目 容器 UUID] | container-backup-disable'
         echo '仅被控手动发布: sudo iaudit container-backup-publish-status | container-backup-unpublish-status'
         echo '仅被控: sudo iaudit remote-backup-enable | remote-backup-disable（默认关闭，启用需本机确认）'
+        echo '仅被控: sudo iaudit remote-archive-enable | remote-archive-disable（独立只读归档授权，默认关闭）'
         echo '仅被控: sudo iaudit remote-restore-enable | remote-restore-disable（独立恢复授权，不覆盖、不自动启动）'
         echo '仅被控: sudo iaudit remote-restore-review（root 人工核实未确认恢复，绝非重试或成功证明）'
         echo '仅被控: sudo iaudit agent-update-status | agent-update-enable | agent-update-disable（默认关闭，启用需信任官方 GitHub main 的 root 代码）'

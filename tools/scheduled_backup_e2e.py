@@ -127,8 +127,9 @@ def scheduled_job(root, admin, request):
     _verify_stages(done, row)
 
 
-def main(argv=None):
-    return native.main(argv, running_job_hook=scheduled_job)
+def main(argv=None, *, archive_hook=None):
+    options = {} if archive_hook is None else {'archive_hook': archive_hook}
+    return native.main(argv, running_job_hook=scheduled_job, **options)
 
 
 if __name__ == '__main__':

@@ -31,9 +31,11 @@ from backup_status import TIMELINE_PHASES
 EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations',
              'backup_latest', 'maintenance_holds', 'remote_backup_workers', 'remote_backup_jobs',
              'remote_restore_workers', 'remote_restore_jobs', 'backup_schedules', 'backup_schedule_slots',
+             'remote_archive_workers', 'remote_archive_jobs', 'remote_archive_catalog',
              'data_inventory_state', 'data_retention_runs', 'tg_capacity_breaches', 'downsample_runs')
 TABLES = ('pairing', 'nodes', 'host_snapshot', 'host_samples', 'pool_samples', 'pool_series', 'samples', 'hourly', 'events',
           'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases', 'abuse_admissions', 'tg_capacity_breaches', 'remote_backup_workers', 'remote_backup_jobs', 'remote_restore_workers', 'remote_restore_jobs', 'backup_schedule_slots', 'backup_schedules', 'administrators', 'operations',
+          'remote_archive_jobs', 'remote_archive_workers', 'remote_archive_catalog',
           'data_inventory_state', 'node_retention', 'data_retention_runs', 'downsample_runs', 'downsample_policy', 'history_rollups')
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy' / 'iaudit'
 
@@ -50,6 +52,10 @@ def seed_new_runtime(db, ts):
     """Legacy raw-dump fixtures deliberately retain armed state to test disarming."""
     db.execute('INSERT INTO tg_capacity_breaches VALUES(?,?,?,?)', (2, 'epoch', 'pool', 'obsolete'))
     plan, job, source, uuid = (str(uuid4()) for _ in range(4))
+    db.execute('INSERT INTO remote_archive_workers VALUES(?,?,?)', (2, 'scope', ts))
+    db.execute('INSERT INTO remote_archive_catalog VALUES(?,?,?,?,?,?,?,?,?)', (2, 'scope', ts, 5, 95, 0, 0, '[]', 0))
+    db.execute('INSERT INTO remote_archive_jobs(id,node,scope,node_revision,owner,owner_revision,action,status,created,expires) '
+               'VALUES(?,?,?,?,?,?,?,?,?,?)', (str(uuid4()), 2, 'scope', 'old', 'owner', 'v1', 'list', 'pending', ts, ts + 300))
     db.execute('INSERT INTO remote_restore_workers(node,seen,project,pool) VALUES(?,?,?,?)', (2, ts, 'recovery', 'pool'))
     db.execute('INSERT INTO remote_restore_jobs(id,node,source_job,source_uuid,artifact,target,pool,status,created,expires,claimed) '
                'VALUES(?,?,?,?,?,?,?,?,?,?,?)',
@@ -162,7 +168,8 @@ class PostgreSQLBackupUnit(unittest.TestCase):
         cleanup = deploy_args('psql', 'public.commands')
         self.assertIn('ON_ERROR_STOP=1', cleanup)
         for table in ('abuse_observations', 'backup_latest', 'maintenance_holds', 'remote_backup_workers',
-                      'remote_backup_jobs', 'data_inventory_state', 'data_retention_runs', 'tg_capacity_breaches'):
+                      'remote_backup_jobs', 'remote_archive_jobs', 'remote_archive_workers', 'remote_archive_catalog',
+                      'data_inventory_state', 'data_retention_runs', 'tg_capacity_breaches'):
             self.assertIn(f'public.{table}', cleanup[cleanup.index('-c') + 1])
         self.assertIn('UPDATE public.abuse_policies SET enabled=0', cleanup[cleanup.index('-c') + 1])
 
@@ -1062,6 +1069,49 @@ class PostgreSQL(unittest.TestCase):
             remote_backup.result(db,self.token,dict(id=job['id'],status='failed',error='preflight'))
         with s.connect(None) as db:
             self.assertEqual(db.execute('SELECT status FROM remote_backup_jobs WHERE id=?',(job['id'],)).fetchone()[0], 'failed')
+
+    def test_archive_claim_and_delivery_are_scoped_atomic_and_not_replayed(self):
+        from audit import remote_archive as archive
+        self.seed_control()
+        grant = dict(ready=True, scope='d' * 64)
+        with s.connect(None, True) as db:
+            administrators._insert(db, 'auditor', administrators.DUMMY_HASH, False, ['backup'])
+            self.assertIsNone(archive.claim(db, self.token, grant)['job'])
+            task = archive.enqueue(db, dict(node=1, action='list', confirm='读取归档目录'), actor='auditor')
+            operations.record(db, self.ts, 'auditor', 'backup/archive/request', node=1, job=task['id'], outcome='queued')
+            self.assertTrue(remote_backup.busy(db, 1, self.ts))
+            self.assertTrue(remote_restore.options(db, {'id': 1})['busy'])
+            self.assertFalse(remote_backup.instance_busy(db, 1, self.ts))
+        gate = Barrier(2)
+
+        def claim(_):
+            gate.wait(timeout=5)
+            with s.connect(None, True) as db:
+                return archive.claim(db, self.token, grant)['job']
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            job, = filter(None, pool.map(claim, range(2)))
+        self.assertEqual(job, {'id': task['id'], 'scope': grant['scope'], 'action': 'list'})
+        # A transfer may be long or lose its receipt. Control still takes priority.
+        command = self.enqueue()
+        self.assertEqual(self.report(self.instance)['command']['id'], command['id'])
+        self.ack(command['id'])
+        answer = dict(id=job['id'], scope=job['scope'], result='listed',
+                      catalog=dict(objects=[], quota_used=99, quota_available=1, truncated=False))
+        with s.connect(None, True) as db:
+            s.put(db, notify.BACKUP_ENABLED, 1)
+            for _ in range(2):
+                self.assertEqual(archive.result(db, self.token, answer), {'ok': True})
+            self.assertEqual(db.execute('SELECT count(*) FROM outbox WHERE kind=?',
+                (notify.BACKUP_RESULT + 'archive:capacity:critical',)).fetchone()[0], 1)
+            self.assertFalse(remote_backup.busy(db, 1, self.ts))
+            self.assertEqual(archive.listing(db, {'node': 1})['nodes'][0]['catalog'],
+                             answer['catalog'] | {'observed': self.ts})
+            self.assertEqual(len(archive.listing(db, {'node': None})['nodes']), 2)
+            self.assertEqual(operations.listing(db, self.ts)['operations'][0]['status'], 'succeeded')
+            s.maintain(db)
+        with s.connect(None) as db:
+            self.assertIsNone(db.execute("SELECT id FROM remote_archive_jobs WHERE status='pending'").fetchone())
 
     def test_batch_schedule_conflicting_writers_commit_exactly_once(self):
         from audit import backup_batch

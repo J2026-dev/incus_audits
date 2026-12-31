@@ -12,7 +12,7 @@ const {expect} = require('playwright/test');
 const ORIGIN = 'http://pool-storage.test';
 const NOW = 1800000000, GiB = 1024 ** 3;
 const root = path.resolve(__dirname, '..', 'frontend');
-const files = Object.fromEntries(['index.html', 'style.css', 'app.js', 'api.js', 'data.js', 'management.js', 'preferences.js', 'version.js']
+const files = Object.fromEntries(['index.html', 'style.css', 'app.js', 'api.js', 'data.js', 'backups.js', 'management.js', 'preferences.js', 'version.js']
   .map(name => [name, fs.readFileSync(path.join(root, name), 'utf8')]));
 const base = {driver:'zfs', scope:'local', status:'ok', used:92 * GiB, total:100 * GiB};
 const pools = [
