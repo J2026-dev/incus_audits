@@ -1085,6 +1085,8 @@ class PostgreSQL(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=2) as workers:
             self.assertCountEqual(workers.map(tick, range(2)), [0, 1])
+        self.ts = plan['next_at'] + 599  # Manual requests would already have expired.
+        self.report(self.instance)
         with s.connect(None, True) as db:
             job = remote_backup.claim(db, self.token, {'ready': True})['job']
             self.assertIsNotNone(job)
@@ -1110,6 +1112,29 @@ class PostgreSQL(unittest.TestCase):
             row, = remote_restore.listing(db, dict(node=1, before=None, limit=25))['rows']
             self.assertEqual(row['status'], 'succeeded')
             self.assertEqual(len(backup_schedules.listing(db, {})['rows']), 1)
+
+    def test_removed_node_backup_plan_is_deletable_without_a_live_revision(self):
+        self.seed_control()
+        self.instance.update(ban_capable=False, status='Stopped')
+        self.report(self.instance)
+        with s.connect(None, True) as db:
+            administrators._insert(db, 'owner', administrators.DUMMY_HASH, False, ['backup'])
+            plan = backup_schedules.configure(db, dict(action='create', node=1, target='p/ct',
+                uuid=self.instance['uuid'], confirm='p/ct', enabled=True, cadence='daily', weekday=None,
+                hour=1, minute=0, window_minutes=10, allow_stop=False), actor='owner')['plan']
+            self.assertNotIn('orphan_revision', plan)
+            s.update_node(db, dict(id=1, confirm='node'))
+        with s.connect(None) as db:
+            row, = backup_schedules.listing(db, {})['rows']
+            self.assertFalse(row['enabled'])
+            request = dict(action='delete', node=1, id=plan['id'], confirm='p/ct',
+                           orphan_revision=row['orphan_revision'])
+        with s.connect(None, True) as db:
+            self.assertTrue(backup_schedules.matches_orphan_delete(db, request))
+            request.pop('orphan_revision')
+            backup_schedules.configure(db, request, actor='owner')
+            self.assertEqual(backup_schedules.listing(db, {})['rows'], [])
+            self.assertEqual(db.execute('SELECT count(*) FROM remote_backup_jobs').fetchone()[0], 0)
 
     def test_read_only_backup_history_filters_and_pagination(self):
         self.seed_control()

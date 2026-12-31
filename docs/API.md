@@ -429,17 +429,18 @@ Agent-only 接口使用当前节点 Bearer 令牌，不接受网页 Cookie 代�
 
 网页 `backup` 权限；只读 `POST backup/schedules` 接受 `{}` 或 `{node:null或正整数}`，返回 `{generated_at,timezone:'UTC',max_plans:100,rows}`。
 
-写入 `POST backup/schedule` 需当前 `node_revision`（controller 剥离）：
+写入 `POST backup/schedule` 需当前 `node_revision`（controller 剥离，下述已撤销节点的遗留计划删除除外）：
 
 - 新建：`{action:'create',node,target,uuid,cadence,weekday,hour,minute,window_minutes,allow_stop,confirm,enabled?}`。
 - 更新：同新建另加 `id`、`action:'update'`，完整替换而非 PATCH；未传 enabled 默认关闭。
-- 删除：恰 `{action:'delete',node,id,confirm}`。
+- 普通删除：除 `node_revision` 外恰 `{action:'delete',node,id,confirm}`。若原编号已由另一配对代际使用，列表额外返回 `binding_changed:true`，旧计划不可转移或重新启用；刷新后仍需当前节点版本进行删除。
+- 原节点不存在、计划已实际停用且没有关联的 `pending/claimed` 作业时，列表额外返回 `orphan_revision`（64 位小写十六进制）。删除请求恰为 `{action:'delete',node,id,confirm,orphan_revision}`，不与 `node_revision` 混用。版本仅用于该计划删除时的并发校验，不是授权；仍须 `backup` 权限及完整目标确认。在同一写事务复核节点缺席、计划版本和活动任务；节点重现、计划变化或已移除时返回 409，需刷新重选。
 
 `cadence` 为 daily/weekly；daily 的 weekday 必须 null，weekly 为 0..6（周一..周日）；小时 0..23、分钟 0..59、窗口 1..60 分钟，enabled/allow_stop 必须布尔，confirm 为完整 target。uuid 绑定当前实例；运行实例必须允许停机。操作者来自认证会话，客户端不能指定 owner。删除返回 `{ok:true,id}`，保存返回 `{ok:true,plan}`。
 
 计划行含 `id,node,target,uuid,owner,enabled,disabled_reason,cadence,weekday,hour,minute,window_minutes,allow_stop,created,updated,next_at,next_utc,latest`。停用时 next_at/next_utc 为 null。`latest` 为 null 或 `{slot,observed,outcome,reason,job}`；job 为保留任务摘要、null 或 `{id,status:'unavailable'}`。结果不是远端归档目录。详见 [计划备份](BACKUP_SCHEDULES.md)。
 
-启用/更新只安排未来，UTC 周期最多一次尝试，错过/离线/忙不补跑；领取窗口半开，不能冒充停机总时限。领取前同事务复核，撤权/重绑/身份变化停用且不自动复活。计划/时隙表数据从数据库归档排除，恢复旧库清除，防任务重放。
+启用/更新只安排未来，UTC 周期最多一次尝试，错过/离线/忙不补跑；计划任务的待领取截止为 `slot + window_minutes * 60`（不包含该秒），不是手动请求的 300 秒，也不从实际入队时刻重新计时。窗口不限制已领取作业时长。领取前同事务复核，撤权/重绑/身份变化停用且不自动复活。计划/时隙表数据从数据库归档排除，恢复旧库清除，防任务重放。
 
 自动排队另写统一操作记录 `action:'backup/scheduled'`，含 `schedule:{plan,uuid,slot}`；其保留由全局 `operations_days` 控制，默认 90 天，不依赖计划是否被删除。网页恢复 `restore/request` 记录后端确认的完整目标名。不记录业务凭据或归档内容。
 

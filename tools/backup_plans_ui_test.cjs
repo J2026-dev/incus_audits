@@ -10,7 +10,7 @@ const path=require('node:path');
 const crypto=require('node:crypto');
 const {chromium}=require('playwright');
 const {expect}=require('playwright/test');
-const {harness,outside,geometry,ROOT,NOW,SOURCE,JOB,XSS}=require('./restore_ui_test.cjs');
+const {harness,outside,geometry,ROOT,ORIGIN,NOW,SOURCE,JOB,XSS}=require('./restore_ui_test.cjs');
 const OUTPUT=path.join(ROOT,'.local','backup-plans-ui');
 const PLAN='77777777-7777-4777-8777-777777777777';
 const FILES=['app.js','management.js','style.css'];
@@ -18,6 +18,36 @@ const hash=name=>crypto.createHash('sha256').update(fs.readFileSync(path.join(RO
 const plan=extra=>({id:PLAN,node:10,target:'default/source',uuid:SOURCE,owner:'original-owner',enabled:false,
   disabled_reason:'disabled',cadence:'daily',weekday:null,hour:3,minute:0,window_minutes:30,allow_stop:false,
   created:NOW-1000,updated:NOW-500,next_at:null,next_utc:null,latest:null,...extra});
+
+const REV='0abc1234'.repeat(8);
+const orphan=extra=>plan({node:12,disabled_reason:'node_removed',orphan_revision:REV,...extra});
+const deleteButton='[data-action=backupPlanDelete]';
+const windowNote=/只限制下发\/领取.*从计划时刻起.*窗口结束.*已领取任务不会被中断.*手动备份请求.*5 分钟/;
+const invoke=(h,action,index=0)=>h.page.evaluate(([action,index])=>
+  globalThis.__restoreUiTest.managementViews.handleAction('backupPlan'+action,String(index)),[action,index]);
+
+async function openAll(h,rows=[orphan()]) {
+  h.schedules=rows;
+  await h.page.locator('nav [data-action=page][data-id=settings]').click();await h.openPlans();
+  assert.deepEqual(h.reads().at(-1).query,{node:null});
+  await expect(h.page.locator('.management-plan-card')).toHaveCount(rows.length);
+}
+
+// The shared fixture only accepts node_revision. Keep its normal-plan checks intact.
+async function mockOrphanDelete(h,status=200,json={ok:true,id:PLAN}) {
+  const path='/api/v1/backup/schedule';
+  await h.page.route(ORIGIN+path,async route=>{
+    const req=route.request();
+    const entry={method:req.method(),path,query:req.postDataJSON()};h.requests.push(entry);
+    try {
+      assert.equal(entry.method,'POST');assert.equal(req.headers()['x-audit'],'1');
+      assert.match(req.headers()['content-type'],/application\/json/);
+      assert.deepEqual(entry.query,{action:'delete',node:12,id:PLAN,confirm:'default/source',orphan_revision:REV});
+    } catch(e) {h.errors.push(e.message);return route.abort();}
+    if(status===200&&json.id===PLAN)h.schedules=h.schedules.filter(p=>p.id!==PLAN);
+    await route.fulfill({status,json});
+  });
+}
 
 async function main() {
   const args=process.argv.slice(2);let channel='chrome';
@@ -44,12 +74,12 @@ async function main() {
   try {
     await test('01-empty-list-readonly-no-dispatch',async h=>{
       await h.openPlans();await expect(h.page.locator('#backup-plan-view')).toContainText('当前范围暂无计划');
-      await expect(h.page.locator('dialog')).toContainText('只限制下发/领取');assert.equal(h.writes().length,0);
+      await expect(h.page.locator('dialog')).toContainText(windowNote);assert.equal(h.writes().length,0);
       assert.deepEqual(h.reads()[0].query,{node:10});await outside(h,true);
     });
     await test('02-create-default-off-no-stop-authorization',async h=>{
       await h.create();const f=h.page.locator('#backup-plan-form');
-      await expect(f.locator('[name=enabled]')).not.toBeChecked();await expect(f.locator('[name=allow_stop]')).not.toBeChecked();
+      await expect(f).toContainText(windowNote);await expect(f.locator('[name=enabled]')).not.toBeChecked();await expect(f.locator('[name=allow_stop]')).not.toBeChecked();
       await expect(f.locator('[name=weekday]')).toBeDisabled();await expect(h.page.locator('dialog')).not.toHaveAttribute('data-backdrop-dismiss','');
       await outside(h,false);await h.confirm();await h.save();await expect(h.page.locator('dialog')).toContainText('计划配置已保存');
       assert.deepEqual(h.writes()[0].query,{action:'create',node:10,target:'default/source',uuid:SOURCE,cadence:'daily',weekday:null,
@@ -230,6 +260,85 @@ async function main() {
       await expect(h.page.locator('#backup-plan-form')).toBeVisible();result.form=await geometry(h);
       await h.page.evaluate(()=>document.documentElement.dataset.theme='dark');result.dark=await geometry(h);
     },{width});
+    await test('36-orphan-delete-only-exact-confirm-and-payload',async h=>{
+      await mockOrphanDelete(h);await openAll(h,[orphan(),plan({id:JOB})]);
+      const card=h.page.locator('.management-plan-card').first();
+      await expect(card).toContainText('遗留计划仅可删除');await expect(card.locator('button')).toHaveCount(1);
+      for(const action of ['Edit','Disable','History'])await assert.rejects(invoke(h,action),/仅可删除/);
+      assert.equal(h.historyCalls().length,0);await card.locator(deleteButton).click();
+      const f=h.page.locator('#backup-plan-form');await expect(f).toContainText('原节点 #12');
+      await expect(f).toContainText(PLAN);await expect(f).toContainText(SOURCE);await expect(f.locator('input,select')).toHaveCount(1);
+      await h.confirm('source');await h.save();await expect(f.locator('[role=alert]')).toContainText('确认不匹配');
+      assert.equal(h.writes().length,0);await h.confirm();await h.save();
+      await expect(h.page.locator('dialog')).toContainText('计划已删除');assert.equal(h.writes().length,1);
+      await h.page.locator('[data-action=backupPlanBack]').click();await expect(h.page.locator('.management-plan-card')).toHaveCount(1);
+      await expect(h.page.locator('[data-action=backupPlanEdit]')).toBeEnabled();
+    });
+    await test('37-old-client-missing-invalid-or-inconsistent-revision',async h=>{
+      const rows=[plan({node:12,disabled_reason:'node_removed'}),orphan({enabled:true}),orphan({node:10}),
+        orphan({node:11,orphan_revision:null}),...[null,REV.slice(1),REV+'a',REV.toUpperCase(),'g'.repeat(64),[REV],XSS]
+          .map(orphan_revision=>orphan({orphan_revision}))];
+      await openAll(h,rows.map((row,i)=>({...row,id:`99999999-9999-4999-8999-${String(i).padStart(12,'0')}`})));
+      await expect(h.page.locator('.management-plan-card button:enabled,dialog img')).toHaveCount(0);
+      await expect(h.page.locator('#backup-plan-view')).toContainText('刷新仪表板');
+      for(const i of rows.keys())await assert.rejects(invoke(h,'Delete',i),/刷新/);
+      await h.patch({nodes:[]});await assert.rejects(invoke(h,'Delete',2),/刷新/);
+      assert.equal(h.writes().length,0);
+    });
+    await test('38-orphan-node-reappears-no-retarget-or-history',async h=>{
+      await openAll(h);await h.patch({nodes:[{...h.dash.nodes[0],id:12}]});
+      for(const action of ['Edit','Disable','History','Delete'])await assert.rejects(invoke(h,action),/刷新/);
+      assert.equal(h.historyCalls().length,0);assert.equal(h.writes().length,0);
+    });
+    await test('39-orphan-demo-no-delete',async h=>{
+      h.dash.demo=true;await h.patch({demo:true});await openAll(h);await expect(h.page.locator(deleteButton)).toBeDisabled();
+      await assert.rejects(invoke(h,'Delete'),/演示模式/);assert.equal(h.writes().length,0);
+    });
+    for(const [name,change,reason] of [
+      ['40-orphan-reappears-before-submit',{nodes:[{id:12,revision:'synthetic-management-revision'}]},'刷新仪表板'],
+      ['41-orphan-permission-revoked',{administrator:{permissions:[]}},'备份权限'],
+      ['42-orphan-demo-before-submit',{demo:true},'演示模式']
+    ])await test(name,async h=>{
+      await openAll(h);await h.page.locator(deleteButton).click();await h.confirm();await h.patch(change);await h.save();
+      await expect(h.page.locator('#backup-plan-form [role=alert]')).toContainText(reason);assert.equal(h.writes().length,0);
+    });
+    for(const [name,status,body] of [
+      ['43-orphan-conflict-no-fallback',409,{error:'计划已变化'}],
+      ['44-orphan-old-controller-no-fallback',400,{error:XSS}],
+      ['45-orphan-mismatched-ack',200,{ok:true,id:JOB}]
+    ])await test(name,async h=>{
+      await mockOrphanDelete(h,status,body);await openAll(h);await h.page.locator(deleteButton).click();await h.confirm();await h.save();
+      const f=h.page.locator('#backup-plan-form');await expect(f.locator('[role=alert]')).toContainText('刷新核对');
+      await expect(f.locator('[type=submit]')).toBeDisabled();await expect(f.locator('img')).toHaveCount(0);
+      await f.evaluate(form=>form.requestSubmit());assert.equal(h.writes().length,1);
+    });
+    for(const [name,extra] of [
+      ['46-reused-id-old-client-node-removed',{disabled_reason:'node_removed'}],
+      ['47-reused-id-binding-changed',{binding_changed:true}]
+    ])await test(name,async h=>{
+      await openAll(h,[orphan({node:10,...extra})]);
+      const card=h.page.locator('.management-plan-card');
+      await expect(card.locator(deleteButton)).toBeDisabled();await assert.rejects(invoke(h,'Delete'),/刷新/);
+      h.schedules=[plan(extra)];await h.page.locator('[data-action=backupPlanRefresh]').click();
+      await expect(card).toContainText('原绑定已变更');await expect(card).not.toContainText('QA node');
+      await expect(card.locator('button')).toHaveCount(1);
+      for(const action of ['Edit','Disable','History'])await assert.rejects(invoke(h,action),/仅可删除/);
+      await card.locator(deleteButton).click();const f=h.page.locator('#backup-plan-form');
+      await expect(f).toContainText('原绑定已变更');await expect(f).not.toContainText('QA node');
+      await h.confirm();await h.save();await expect(h.page.locator('dialog')).toContainText('计划已删除');
+      assert.equal(h.historyCalls().length,0);assert.equal(h.writes().length,1);
+      assert.deepEqual(h.writes()[0].query,{action:'delete',node:10,id:PLAN,confirm:'default/source',node_revision:'synthetic-management-revision'});
+    });
+    await test('48-binding-changed-revision-must-still-match',async h=>{
+      await openAll(h,[plan({binding_changed:true})]);await h.page.locator(deleteButton).click();await h.confirm();
+      await h.patchNode({management_revision:'replaced-again'});await h.save();
+      await expect(h.page.locator('#backup-plan-form [role=alert]')).toContainText('刷新');assert.equal(h.writes().length,0);
+    });
+    await test('49-stale-list-node-replaced-before-action',async h=>{
+      h.schedules=[plan()];await h.openPlans();await h.patchNode({revision:'replacement'});
+      for(const action of ['Edit','Disable','History','Delete'])await assert.rejects(invoke(h,action),/刷新/);
+      assert.equal(h.historyCalls().length,0);assert.equal(h.writes().length,0);
+    });
   } finally {
     await browser.close();report.finished=new Date().toISOString();report.passed=report.cases.filter(c=>c.status==='passed').length;
     report.failed=report.cases.length-report.passed;report.sourceChangedDuringRun=FILES.filter(n=>hash(n)!==report.sourceHashes[n]);

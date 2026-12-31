@@ -536,7 +536,14 @@ class Handler(BaseHTTPRequestHandler):
                         revision = data.pop('node_revision', None)
                         if not node or not node['management_revision'] or revision != node['management_revision']:
                             raise StaleNode
-                if route in NODE_WRITES:
+                if route == 'backup/schedule' and 'orphan_revision' in data:
+                    # No node revision exists after revocation. This branch may
+                    # only remove a disabled plan, never authorize a node write.
+                    if not backup_schedules.matches_orphan_delete(db, data):
+                        raise StaleNode
+                    self.operation['node'] = data['node']
+                    data.pop('orphan_revision')
+                elif route in NODE_WRITES:
                     node = self.operation_node(db, data.get(NODE_WRITES[route]))
                     revision = data.pop('node_revision', None)
                     if not node or not node['management_revision'] or revision != node['management_revision']:
@@ -588,6 +595,13 @@ class Handler(BaseHTTPRequestHandler):
                     result = remote_restore.enqueue(db, data)
                 elif path == '/api/v1/backup/schedule':
                     s.require(not app.demo, '演示模式不保存备份计划')
+                    if data.get('action') == 'delete' and 'node_name' in self.operation:
+                        # A reused numeric ID is not the original host's name.
+                        bound = db.execute('SELECT 1 FROM backup_schedules b JOIN nodes n '
+                                           'ON n.id=b.node AND n.hash=b.node_hash WHERE b.id=? AND n.id=?',
+                                           (control.identity(data.get('id')), node['id'])).fetchone()
+                        if not bound:
+                            self.operation.pop('node_name')
                     result = backup_schedules.configure(db, data, actor=self.operation['actor'])
                 elif path == '/api/v1/maintenance':
                     s.require(not app.demo, '演示模式不修改维护暂停')
@@ -614,7 +628,9 @@ class Handler(BaseHTTPRequestHandler):
                 job = result.get('id') if route in JOB_ROUTES else None
                 target = (data.get('target') if route in JOB_ROUTES | {'instance-meta', 'maintenance', 'backup/schedule'}
                           else data.get('name') if route in ('node', 'pair', 'pair/cancel') else None)
-                if route == 'restore/request':
+                if route == 'backup/schedule' and data['action'] == 'delete':
+                    target = data['confirm']  # Matched the stored plan in configure().
+                elif route == 'restore/request':
                     target = result['target']
                 elif route == 'telegram/notifications':
                     target = 'Telegram 通知'

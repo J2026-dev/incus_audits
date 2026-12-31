@@ -165,6 +165,33 @@ def reconcile(db, ts):
     return dict(disabled=disabled, cancelled=cancelled)
 
 
+def _retired_fields(db, plan):
+    """Never attribute an old plan to a new host with the same numeric ID."""
+    node = db.execute('SELECT hash FROM nodes WHERE id=?', (plan['node'],)).fetchone()
+    if node is not None:
+        return {'binding_changed': True} if node['hash'] != plan['node_hash'] else {}
+    if plan['enabled'] != 0:
+        return {}
+    if db.execute('SELECT 1 FROM backup_schedule_slots b JOIN remote_backup_jobs j ON j.id=b.job '
+                  "WHERE b.plan=? AND j.status IN ('pending','claimed') LIMIT 1", (plan['id'],)).fetchone():
+        return {}
+    # Bind the full stored plan (including the original generation), not the
+    # projected label or timestamp alone: two plans can share both in one second.
+    revision = s.digest('orphan-schedule-v1:' + json.dumps(dict(plan), sort_keys=True, separators=(',', ':')))
+    return {'orphan_revision': revision}
+
+
+def matches_orphan_delete(db, data):
+    """Recheck under the same write transaction as configure/delete."""
+    s.require(set(data) == {'action', 'node', 'id', 'confirm', 'orphan_revision'} and data['action'] == 'delete')
+    ident = control.identity(data['id'])
+    node = s.number(data['node'], 1)
+    if not ident or type(data['orphan_revision']) is not str:
+        return False
+    plan = db.execute('SELECT * FROM backup_schedules WHERE id=? AND node=?', (ident, node)).fetchone()
+    return plan is not None and _retired_fields(db, plan).get('orphan_revision') == data['orphan_revision']
+
+
 def _public(db, plan, ts):
     invalid = _invalid(db, plan, ts) if plan['enabled'] else plan['disabled_reason']
     enabled = bool(plan['enabled']) and not invalid
@@ -180,13 +207,16 @@ def _public(db, plan, ts):
             result['job'] = (remote_backup._summary(job, ts) if job else
                              dict(id=latest['job'], status='unavailable'))
     next_at = plan['next_at'] if enabled else None
-    return dict(id=plan['id'], node=plan['node'], target=plan['target'], uuid=plan['uuid'],
+    row = dict(id=plan['id'], node=plan['node'], target=plan['target'], uuid=plan['uuid'],
                 owner=owner['username'] if owner else None, enabled=enabled, disabled_reason=invalid,
                 cadence=plan['cadence'], weekday=plan['weekday'], hour=plan['hour'], minute=plan['minute'],
                 window_minutes=plan['window_minutes'], allow_stop=bool(plan['allow_stop']),
                 created=plan['created'], updated=plan['updated'], next_at=next_at,
                 next_utc=(EPOCH + timedelta(seconds=next_at)).isoformat().replace('+00:00', 'Z')
                 if next_at is not None else None, latest=result)
+    if not enabled:
+        row.update(_retired_fields(db, plan))
+    return row
 
 
 def listing(db, data):
@@ -259,6 +289,10 @@ def configure(db, data, *, actor):
     node = db.execute('SELECT * FROM nodes WHERE id=?', (node_id,)).fetchone()
     disable_existing = (plan is not None and not enabled and
                         (target, uuid) == (plan['target'], plan['uuid']))
+    if plan is not None and node is not None and node['hash'] != plan['node_hash']:
+        # A replacement host gets a new plan and explicit consent, never an
+        # edit of the retired binding. Allow withdrawing still-active consent.
+        s.require(plan['enabled'] and disable_existing, '原节点绑定已变更，请删除旧计划并重新创建')
     if disable_existing:
         # Turning OFF existing authority must remain possible during outages,
         # host replacement or node removal. It grants no new identity binding.
@@ -341,14 +375,16 @@ def tick(db, ts):
             try:
                 job = remote_backup.enqueue(db, dict(id=plan['node'], target=plan['target'], uuid=plan['uuid'],
                                                     confirm=plan['target'], allow_stop=bool(plan['allow_stop'])))
+                # Enqueue samples the wall clock again. Do not publish a job if
+                # the window closed or the clock moved backwards in the meantime.
+                s.require(wall <= job['created'] < end)
             except ValueError:
                 db.execute('ROLLBACK TO SAVEPOINT backup_schedule_enqueue')
                 reason = 'preflight_rejected'
             else:
-                # The Worker must CLAIM inside the remaining window, never
-                # inherit enqueue's longer pending TTL past its closing edge.
-                db.execute('UPDATE remote_backup_jobs SET expires=CASE WHEN expires>? THEN ? ELSE expires END WHERE id=?',
-                           (end, end, job['id']))
+                # Only manual requests have a five-minute TTL. Scheduled jobs use
+                # the original slot's closing edge, even when enqueued late.
+                db.execute('UPDATE remote_backup_jobs SET expires=? WHERE id=?', (end, job['id']))
                 db.execute("UPDATE backup_schedule_slots SET outcome='queued',reason=NULL,job=? WHERE plan=? AND slot=?",
                            (job['id'], plan['id'], slot))
                 owner = db.execute('SELECT username FROM administrators WHERE id=?', (plan['owner'],)).fetchone()

@@ -273,6 +273,56 @@ class BackupSchedules(unittest.TestCase):
         self.assertIsNone(self.ready())
         self.assertEqual(self.latest()['reason'], 'window_closed')
 
+    def test_long_window_uses_slot_end_not_manual_ttl_or_time_of_enqueue(self):
+        plan = self.create(enabled=True, window_minutes=60)
+        slot = plan['next_at']
+        self.advance(slot + 120)
+        self.assertEqual(self.tick()['queued'], 1)
+        job, = self.sql('SELECT id,created,expires FROM remote_backup_jobs')
+        self.assertEqual((job['created'], job['expires']), (slot + 120, slot + 3600))
+        self.advance(slot + 3599)
+        self.write(backup.maintain, self.ts)
+        self.assertEqual(self.tick()['queued'], 0)
+        self.assertEqual(self.ready()['id'], job['id'])
+        self.advance(slot + 3600)
+        self.write(backup.maintain, self.ts)
+        self.assertIsNone(self.ready())
+        self.assertEqual(self.latest()['job']['status'], 'claimed')
+
+    def test_long_window_cannot_claim_at_end_even_without_maintenance_tick(self):
+        plan = self.queued()
+        self.advance(plan['next_at'] + plan['window_minutes'] * 60)
+        self.assertIsNone(self.ready())
+        self.assertEqual(self.latest()['reason'], 'window_closed')
+        self.assertEqual(self.tick()['queued'], 0)
+
+    def test_manual_request_keeps_five_minute_limit_even_with_a_long_plan(self):
+        self.create(enabled=True, window_minutes=60)
+        self.assertIsNone(self.ready())
+        self.write(backup.enqueue, dict(id=1, target='p/ct', uuid=self.instance['uuid'],
+                                         confirm='p/ct', allow_stop=False))
+        job, = self.sql('SELECT created,expires FROM remote_backup_jobs')
+        self.assertEqual(job['expires'] - job['created'], 300)
+        self.advance(self.ts + 300)
+        self.assertIsNone(self.ready())
+        self.assertEqual(self.sql('SELECT status FROM remote_backup_jobs')[0]['status'], 'expired')
+
+    def test_clock_crossing_window_during_enqueue_rolls_back_job_and_log(self):
+        plan = self.create(enabled=True, window_minutes=1)
+        self.advance(plan['next_at'])
+        original = backup.enqueue
+        before = self.sql('SELECT * FROM logs')
+
+        def late(db, data):
+            self.ts += 60
+            return original(db, data)
+
+        with patch.object(backup, 'enqueue', side_effect=late):
+            self.assertEqual(self.tick()['skipped'], 1)
+        self.assertEqual(self.sql('SELECT * FROM remote_backup_jobs'), [])
+        self.assertEqual(self.sql('SELECT * FROM logs'), before)
+        self.assertEqual(self.latest()['reason'], 'preflight_rejected')
+
     def test_missed_window_downtime_skips_without_catchup(self):
         plan = self.create(enabled=True, window_minutes=1)
         self.advance(plan['next_at'] + 60)
@@ -440,6 +490,19 @@ class BackupSchedules(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.edit(plan, enabled=True)
 
+    def test_replacement_host_cannot_inherit_a_retired_schedule_even_with_same_uuid(self):
+        plan = self.create(enabled=True)
+        self.write(plans.clear_node, 1)
+        self.sql('UPDATE nodes SET hash=? WHERE id=1', ('replacement-generation',))
+        current, = self.listing()['rows']
+        self.assertTrue(current['binding_changed'])
+        self.assertNotIn('orphan_revision', current)
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), self.assertRaises(ValueError):
+                self.edit(plan, enabled=enabled)
+        self.delete(plan)
+        self.assertNotIn('binding_changed', self.create())
+
     def test_password_revision_and_management_revision_do_not_disable(self):
         plan = self.create(enabled=True)
         self.sql('UPDATE administrators SET revision=? WHERE id=?', ('new-password-revision', self.owner_id))
@@ -517,6 +580,28 @@ class BackupSchedules(unittest.TestCase):
                     self.delete(plan)
                 # Test teardown only, not production retention behavior.
                 self.sql('DELETE FROM remote_backup_jobs')
+
+    def test_orphan_revision_requires_stored_disable_and_no_outstanding_work(self):
+        self.queued()
+        self.sql('DELETE FROM nodes WHERE id=1')
+        def no_revision():
+            plan, = self.listing()['rows']
+            self.assertFalse(plan['enabled'])
+            self.assertNotIn('orphan_revision', plan)
+
+        no_revision()  # Projected disabled is not a durable revocation.
+        self.sql('UPDATE backup_schedules SET enabled=0')
+        no_revision()  # Still pending.
+        self.sql("UPDATE remote_backup_jobs SET status='claimed',claimed=?", (self.ts,))
+        no_revision()
+        self.sql("UPDATE remote_backup_jobs SET status='failed',finished=?", (self.ts,))
+        plan, = self.listing()['rows']
+        request = dict(action='delete', node=1, confirm='p/ct', id=plan['id'],
+                       orphan_revision=plan['orphan_revision'])
+        self.assertTrue(self.write(plans.matches_orphan_delete, request))
+        self.sql('UPDATE backup_schedules SET minute=minute+1')  # Same-second change.
+        self.assertFalse(self.write(plans.matches_orphan_delete, request))
+        self.assertNotIn('node_hash', self.listing()['rows'][0])
 
     def test_invalid_edit_does_not_cancel_existing_job(self):
         plan = self.queued()

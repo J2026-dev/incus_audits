@@ -48,6 +48,31 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
   const periodText = plan => `${plan.cadence === "weekly" ? `每${weekdays[plan.weekday]}` : "每天"} ${String(plan.hour).padStart(2,"0")}:${String(plan.minute).padStart(2,"0")} UTC`;
   const instanceTarget = row => typeof row?.project === "string" && typeof row?.name === "string" ? `${row.project}/${row.name}` : "";
 
+  const planWindowNote = "计划窗口只限制下发/领取：从计划时刻起，到窗口结束为止。已领取任务不会被中断。手动备份请求的领取窗口仍为 5 分钟。";
+  const refreshPlan = "节点或计划状态不一致，请刷新仪表板和计划列表后重新确认。";
+  const planNotes = {blocked:refreshPlan, orphan:"原节点已移除，此遗留计划仅可删除。", changed:"原绑定已变更，此遗留计划仅可删除。"};
+  const planNodeLabel = (plan, access) => access === "normal" ? nodeFor(plan.node).name : `原节点 #${plan.node}`;
+
+  function planAccess(plan) {
+    const nodes = getState()?.nodes;
+    if (!Array.isArray(nodes) || nodes.some(n => !Number.isSafeInteger(n?.id))) return "blocked";
+    const marked = Object.hasOwn(plan, "orphan_revision");
+    if (nodeFor(plan.node)) {
+      if (marked) return "blocked";
+      return plan.binding_changed === true || plan.disabled_reason === "node_removed" ? "changed" : "normal";
+    }
+    return marked && plan.enabled === false && typeof plan.orphan_revision === "string" && /^[0-9a-f]{64}$/.test(plan.orphan_revision)
+      ? "orphan" : "blocked";
+  }
+
+  function planActions(access, plan, index) {
+    const demo = getState()?.demo;
+    if (access !== "normal") return `<small>${planNotes[access]}</small>
+      ${button("删除…", "backupPlanDelete", index, demo || access === "blocked")}`;
+    return button("编辑", "backupPlanEdit", index, demo) + button("停用…", "backupPlanDisable", index, !plan.enabled || demo) +
+      button("删除…", "backupPlanDelete", index, demo) + button("查看此实例备份历史", "backupPlanHistory", index);
+  }
+
   function configNodeReason(node) {
     if (!node || node.online !== true) return "节点离线或尚未上报";
     if (typeof revisionOf(node) !== "string" || !revisionOf(node)) return "节点管理版本缺失";
@@ -83,9 +108,9 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
     if (!hasPermission("backup")) throw Error("需要主控与容器备份权限。");
     planNode = node;
     showDetail("容器计划备份", "UTC 调度 · 与审计数据库备份独立 · 全局最多 100 个计划。",
-      `<div class="management-filters"><label>节点<select id="backup-plan-node">${opts([["","全部当前节点"], ...(getState()?.nodes || []).map(n => [n.id,n.name])], node)}</select></label></div>
+      `<div class="management-filters"><label>节点<select id="backup-plan-node">${opts([["","全部节点（含遗留计划）"], ...(getState()?.nodes || []).map(n => [n.id,n.name])], node)}</select></label></div>
       <div class="row management-actions">${button("刷新计划", "backupPlanRefresh")}${button("返回备份历史", "backupHistoryBack")}</div>
-      <p class="note">新建默认关闭；只绑定指定节点和实例 UUID。维护窗口只限制下发/领取，不是整场备份时长。每个 UTC 时段最多尝试一次，错过、离线或忙碌均跳过，不补跑。保存计划不代表已完成备份，也不授予宿主 Worker 权限。</p>
+      <p class="note">新建默认关闭；只绑定指定节点和实例 UUID。${planWindowNote}每个 UTC 时段最多尝试一次，错过、离线或忙碌均跳过，不补跑。保存计划不代表已完成备份，也不授予宿主 Worker 权限。</p>
       <div id="backup-plan-view"></div>`, {readOnly:true});
     await loadPlans();
   }
@@ -105,33 +130,33 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
           data.rows.some(row => !validPlan(row) || (node !== null && row.node !== node)) ||
           new Set(data.rows.map(row => row.id)).size !== data.rows.length)
         throw Error("主控未提供有效的 UTC 备份计划列表，请确认已更新主控。");
-      panel.rows = data.rows;
+      panel.rows = data.rows.map(plan => ({plan, access:planAccess(plan), revision:revisionOf(nodeFor(plan.node))}));
       panel.innerHTML = `<div class="row management-actions"><small>查询于 ${safeTime(data.generated_at)} · 当前范围 ${data.rows.length} 个 / 全局最多 100 个</small><div class="spacer"></div>${button("新建计划", "backupPlanCreate", "", getState()?.demo || data.rows.length >= 100)}</div>
-        <div class="management-history-list">${data.rows.map((plan,index) => `<article class="management-history-card management-plan-card"><div class="row"><b>${esc(nodeFor(plan.node)?.name ?? `已移除节点 #${plan.node}`)} · ${esc(plan.target)}</b><div class="spacer"></div>${badge(plan.enabled ? "已启用" : "已停用", plan.enabled ? "ok" : "unknown")}</div>
+        <div class="management-history-list">${panel.rows.map(({plan,access},index) => `<article class="management-history-card management-plan-card"><div class="row"><b>${esc(planNodeLabel(plan,access))} · ${esc(plan.target)}</b><div class="spacer"></div>${badge(plan.enabled ? "已启用" : "已停用", plan.enabled ? "ok" : "unknown")}</div>
           <small>实例 UUID ${esc(plan.uuid)} · 所有者 ${esc(plan.owner ?? "账号已移除 / 未确认")}</small><small>${esc(periodText(plan))} · 领取窗口 ${plan.window_minutes} 分钟 · ${plan.allow_stop ? "已授权计划备份停机" : "未授权停机，仅备份 Stopped 实例"}</small>
           <small>下次 UTC：${plan.enabled ? utcTime(plan.next_at) : "已停用，无调度"}${plan.disabled_reason ? ` · ${esc(reasonText(plan.disabled_reason))}` : ""}</small>
-          ${latestSlot(plan)}<div class="row management-actions">${button("编辑", "backupPlanEdit", index, getState()?.demo)}${button("停用…", "backupPlanDisable", index, !plan.enabled || getState()?.demo)}${button("删除…", "backupPlanDelete", index, getState()?.demo)}${button("查看此实例备份历史", "backupPlanHistory", index)}</div></article>`).join("") || '<p class="empty">当前范围暂无计划；可新建后保持关闭，确认后再启用。</p>'}</div>
+          ${latestSlot(plan)}<div class="row management-actions">${planActions(access,plan,index)}</div></article>`).join("") || '<p class="empty">当前范围暂无计划；可新建后保持关闭，确认后再启用。</p>'}</div>
         <small>编辑会完整替换配置，并将所有者改为当前账号。账号权限撤销、节点重绑或实例身份变化会停用计划，不会自动迁移授权。停用/删除可阻止后续调度及未领取任务，不能撤回已领取的任务。</small>`;
     } catch (error) {
       if (active()) panel.innerHTML = `<p class="error" role="alert">${esc(error.message)}</p>${button("重试读取计划", "backupPlanRefresh")}`;
     }
   }
 
-  function openPlanForm(plan = null, mode = plan ? "update" : "create") {
+  function openPlanForm(plan = null, mode = "create", access = "normal") {
     if (!hasPermission("backup")) throw Error("需要主控与容器备份权限。");
     if (getState()?.demo) throw Error("演示模式不保存备份计划。");
     const reducing = mode === "delete" || mode === "disable";
     if (plan && !validPlan(plan)) throw Error("计划身份或配置不完整，请刷新列表。");
     const nodes = getState()?.nodes || [];
     const selectedNode = plan ? nodeFor(plan.node) : nodeFor(planNode) || nodes.find(n => !configNodeReason(n));
-    if (plan && !selectedNode) throw Error("节点已不存在或管理版本缺失，不能提交此确认。");
+    if (plan && !selectedNode && access !== "orphan") throw Error(refreshPlan);
     if (plan && !reducing && configNodeReason(selectedNode)) throw Error(`${configNodeReason(selectedNode)}，无法新增授权或修改计划；仍可使用停用/删除入口。`);
     if (selectedNode && (typeof revisionOf(selectedNode) !== "string" || !revisionOf(selectedNode)))
       throw Error("节点管理版本缺失，请刷新后重试。");
     const title = mode === "delete" ? "确认删除备份计划" : mode === "disable" ? "确认停用备份计划" : plan ? "编辑备份计划" : "新建备份计划";
     showDetail(title, "修改需完整目标确认；不会立即执行备份。",
       `<form id="backup-plan-form" class="management-restore-form">
-        ${plan ? `<div class="management-restore-summary"><b>${esc(selectedNode.name)} · ${esc(plan.target)}</b><small>UUID ${esc(plan.uuid)} · 计划 ${esc(plan.id)}</small><small>当前所有者：${esc(plan.owner ?? "账号已移除 / 未确认")}；保存修改后由服务端绑定当前账号。</small></div>` : ""}
+        ${plan ? `<div class="management-restore-summary"><b>${esc(planNodeLabel(plan,access))} · ${esc(plan.target)}</b><small>UUID ${esc(plan.uuid)} · 计划 ${esc(plan.id)}</small><small>当前所有者：${esc(plan.owner ?? "账号已移除 / 未确认")}。${planNotes[access] ?? "保存修改后由服务端绑定当前账号。"}</small></div>` : ""}
         ${reducing ? `<p class="note">${mode === "delete" ? "将删除计划及其时段观测，不删除已生成的归档或备份任务历史。统一操作记录独立保留 90 天，不随计划删除。" : "将停止后续计划调度，并取消尚未领取的计划任务。"}已经领取的任务不能撤回，可能仍在备份。不会停止正在运行的容器来执行本次设置。</p>` :
         `<label>节点<select name="node" ${plan ? "disabled" : ""}>${opts(nodes.filter(n => !plan || n.id === plan.node).map(n => [n.id,`${n.name}${configNodeReason(n) ? " · " + configNodeReason(n) : ""}`]), selectedNode?.id)}</select></label>
         <label>当前实例<select name="instance" required></select></label><small id="backup-plan-instance-note"></small>
@@ -140,7 +165,7 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
           <label>UTC 小时<input name="hour" type="number" min="0" max="23" step="1" value="${plan?.hour ?? 3}" required></label>
           <label>UTC 分钟<input name="minute" type="number" min="0" max="59" step="1" value="${plan?.minute ?? 0}" required></label>
           <label>领取窗口（分钟）<input name="window_minutes" type="number" min="1" max="60" step="1" value="${plan?.window_minutes ?? 30}" required></label></div>
-        <small>全部时间按 UTC，不使用浏览器本地时区或夏令时。维护窗口只限制下发与领取；备份可在窗口结束后继续。错过不补跑。</small>
+        <small>全部时间按 UTC，不使用浏览器本地时区或夏令时。${planWindowNote}错过不补跑。</small>
         <label class="remote-backup-consent"><input name="allow_stop" type="checkbox"><span>我明确授权此计划为备份临时停止所选实例，可能中断业务且不保证恢复运行。Running 实例必须勾选。停机授权每次编辑默认清空，防止无意续授。</span></label>
         <label class="remote-backup-consent"><input name="enabled" type="checkbox" ${plan?.enabled ? "checked" : ""}><span>启用计划，允许后续 UTC 时段调度（新建默认关闭）。保存不是立即备份；宿主 Worker 未就绪时该时段会跳过。</span></label>`}
         <div class="management-restore-target">完整目标：<output id="backup-plan-full-target">${plan ? esc(plan.target) : "请选择当前实例"}</output></div>
@@ -149,7 +174,8 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
         <div class="row management-actions"><button type="submit" class="${reducing ? "danger" : "primary"}">${mode === "delete" ? "确认删除计划" : mode === "disable" ? "确认停用计划" : "确认保存完整配置"}</button>${button("取消并返回计划列表", "backupPlanBack")}</div>
       </form>`);
     const form = $("#backup-plan-form");
-    form.planIntent = {mode, plan, node:selectedNode?.id ?? null, revision:revisionOf(selectedNode)};
+    form.planIntent = {mode, plan, access, node:plan?.node ?? selectedNode?.id ?? null,
+      revision:access === "orphan" ? plan.orphan_revision : revisionOf(selectedNode)};
     form.addEventListener("submit", event => {
       event.preventDefault(); event.stopPropagation();
       void submitPlan(form);
@@ -199,7 +225,11 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
     errorPanel.hidden = true;
     try {
       if (!hasPermission("backup")) throw Error("当前账号已无备份权限，本次未提交。");
-      if (getState()?.demo || !node || typeof intent.revision !== "string" || !intent.revision || revisionOf(node) !== intent.revision)
+      if (getState()?.demo) throw Error("演示模式不保存备份计划。");
+      if (intent.plan && planAccess(intent.plan) !== intent.access) throw Error(refreshPlan);
+      if (intent.access !== "normal" && intent.mode !== "delete") throw Error(refreshPlan);
+      const revision = intent.access === "orphan" ? intent.plan.orphan_revision : revisionOf(node);
+      if (typeof revision !== "string" || !revision || revision !== intent.revision)
         throw Error("节点管理版本或模式已变化，本次未提交；请刷新并重新确认。");
       let payload;
       if (reducing) {
@@ -235,7 +265,8 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
       form.querySelector('[data-action="backupPlanBack"]').textContent = "返回计划列表（不会撤回已提交设置）";
       statusPanel.textContent = "正在提交一次计划设置…不会自动重试。"; statusPanel.hidden = false;
       sent = true;
-      const result = await api("backup/schedule", {...payload,node_revision:intent.revision});
+      payload[intent.access === "orphan" ? "orphan_revision" : "node_revision"] = revision;
+      const result = await api("backup/schedule", payload);
       if (!canRead(form)) return;
       if (result?.ok !== true || (intent.mode === "delete" ? result.id !== intent.plan.id :
           !validPlan(result.plan) || (intent.plan && result.plan.id !== intent.plan.id) ||
@@ -243,7 +274,7 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
         throw Error("主控没有返回与提交配置一致的有效回执，结果尚未确认。");
       showDetail(intent.mode === "delete" ? "计划已删除" : intent.mode === "disable" ? "计划已停用" : "计划配置已保存", "仅确认计划设置；没有执行备份，也不代表归档已生成。",
         `<p>目标 ${esc(target)}</p>${intent.mode !== "delete" ? `<p>${badge(result.plan.enabled ? "已启用" : "已停用", result.plan.enabled ? "ok" : "unknown")} · ${esc(periodText(result.plan))}</p><p>下次 UTC：${result.plan.enabled ? utcTime(result.plan.next_at) : "已停用，无调度"}</p>` : ""}
-        <p class="note">维护窗口只限制下发/领取，错过不补跑。停用、删除或修改不能撤回已领取任务；请查看实例备份历史核对执行结果。</p>${button("返回计划列表", "backupPlanBack")}`, {readOnly:true});
+        <p class="note">${intent.access !== "normal" ? "仅删除遗留计划及其时段观测，已生成的归档和备份任务历史不受影响。" : "维护窗口只限制下发/领取，错过不补跑。停用、删除或修改不能撤回已领取任务；请查看实例备份历史核对执行结果。"}</p>${button("返回计划列表", "backupPlanBack")}`, {readOnly:true});
     } catch (error) {
       if (!connected(form)) return;
       statusPanel.hidden = true;
@@ -511,10 +542,14 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
       } else if (["backupPlanEdit","backupPlanDisable","backupPlanDelete","backupPlanHistory"].includes(action)) {
         const panel = $("#backup-plan-view"), index = Number(id);
         if (!canRead(panel) || !Number.isSafeInteger(index) || index < 0) return true;
-        const plan = panel.rows?.[index];
-        if (!plan) return true;
+        const row = panel.rows?.[index];
+        if (!row) return true;
+        const {plan,access} = row;
+        if (access === "blocked" || access !== planAccess(plan) || row.revision !== revisionOf(nodeFor(plan.node)))
+          throw Error(refreshPlan);
+        if (access !== "normal" && action !== "backupPlanDelete") throw Error(planNotes[access]);
         if (action === "backupPlanHistory") await openHistory({node:plan.node,target:plan.target,uuid:plan.uuid});
-        else openPlanForm(plan, action === "backupPlanDisable" ? "disable" : action === "backupPlanDelete" ? "delete" : "update");
+        else openPlanForm(plan, action === "backupPlanDisable" ? "disable" : action === "backupPlanDelete" ? "delete" : "update", access);
       } else return false;
       return true;
     }
