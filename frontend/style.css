@@ -1072,6 +1072,13 @@ dialog:has(.detail-scroll) {
 .ai-actions button:not(.primary) { background: var(--surface); border: 1px solid var(--line); }
 .ai-actions button:not(.primary):hover { background: var(--select); }
 .ai-actions + small { margin-top: -7px; }
+.ai-model-picker { min-width: 0; max-width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+.ai-model-picker summary { cursor: pointer; overflow-wrap: anywhere; }
+.ai-model-picker label { display: grid; min-width: 0; gap: 6px; margin-top: 12px; }
+.ai-model-picker input, .ai-model-picker select { width: 100%; min-width: 0; max-width: 100%; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+.ai-model-picker select { height: 204px; min-height: 156px; max-height: 240px; padding: 4px; overflow-x: hidden; }
+.ai-model-picker option { padding: 6px 8px; overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal; white-space: nowrap; }
+.ai-model-picker small { display: block; margin-top: 8px; overflow-wrap: anywhere; }
 .container-control { display: grid; gap: 6px; align-items: start; font-weight: 400; white-space: normal; }
 .control-cell { min-width: 190px; max-width: 280px; }
 .control-badges, .control-buttons { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
@@ -1403,3 +1410,23 @@ dialog:has(.detail-scroll) {
 .operations-table td { vertical-align: top; overflow-wrap: anywhere; }
 .operations-table .badge { white-space: normal; }
 #modal form[inert] { opacity: .55; }
+
+/* Read-only health and business backup management. */
+.management-actions { flex-wrap: wrap; gap: 8px; }
+.management-filters { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.management-filters label { display: grid; flex: 1 1 160px; min-width: 0; gap: 4px; }
+.management-filters select { width: 100%; min-width: 0; }
+.management-health-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-block: 12px; }
+.management-health-card, .management-history-card { border: 1px solid var(--line); border-radius: 8px; padding: 12px; min-width: 0; overflow-wrap: anywhere; }
+.management-health-card .row, .management-history-card .row { flex-wrap: wrap; }
+.management-health-card small, .management-history-card small { display: block; margin-block: 5px; }
+.management-health-nodes { min-width: 620px; }
+.management-health-nodes td { white-space: normal; overflow-wrap: anywhere; }
+.management-history-list { display: grid; gap: 10px; margin-block: 12px; }
+@media (max-width: 650px) { .management-health-grid { grid-template-columns: minmax(0, 1fr); } }
+.instance-display-toolbar { margin-block: 10px; }
+.instance-column-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; border: 1px solid var(--line); border-radius: 8px; padding: 12px; min-width: 0; }
+.instance-column-options legend { padding-inline: 4px; }
+#modal .instance-column-options label { display: flex; gap: 8px; align-items: center; min-width: 0; overflow-wrap: anywhere; }
+#modal .instance-column-options input { width: 18px; height: 18px; margin: 0; flex: none; }
+@media (max-width: 390px) { .instance-column-options { grid-template-columns: minmax(0, 1fr); } }

@@ -97,7 +97,7 @@ if [[ $src != "$base" ]]; then
         install -d -m 755 "$base/audit" "$base/frontend"
         install -m 644 controller.py "$base/"
         install -m 644 audit/*.py "$base/audit/"
-        install -m 644 frontend/{index.html,style.css,app.js,api.js} "$base/frontend/"
+        install -m 644 frontend/{index.html,style.css,app.js,api.js,management.js,preferences.js} "$base/frontend/"
         install -m 644 deploy/{Caddyfile,Caddyfile.cloudflare,init-db.sh} "$base/deploy/"
     else
         install -m 644 agent.py agent_inspection.py agent_storage.py agent_storage_meta.py agent_backup.py agent_backup_cli.py remote_backup_worker.py "$base/"

@@ -1,4 +1,7 @@
 import { api, onUnauthorized } from "./api.js";
+import {createManagementViews} from "./management.js";
+import {INSTANCE_COLUMNS, INSTANCE_SORT_KEYS, defaultPreferences, normalizePreferences,
+  loadPreferences, savePreferences, clearPreferences} from "./preferences.js";
 
 onUnauthorized(() => {
   const username = state?.administrator?.username;
@@ -8,6 +11,8 @@ onUnauthorized(() => {
   dashboardReady = false;
   resetHostHistory();
   resetPoolHistory();
+  preferenceScope = null;
+  instancePreferences = defaultPreferences();
   modal.close();
   $("#modal").replaceChildren();
   $("main").replaceChildren();
@@ -105,6 +110,7 @@ const actionPermissions = {
   ack: "alerts", review: "audit", loadEvidence: "audit",
   containerControl: "control", abusePolicy: "control",
   backup: "backup", remoteBackup: "backup", refreshRemoteBackup: "backup", restoreGuide: "backup",
+  backupHistory: "backup", instanceBackupHistory: "backup", systemHealth: SUPERUSER,
   purge: "data", policyPage: "settings",
   loadAI: SUPERUSER, integration: SUPERUSER, disableIntegration: SUPERUSER,
   operations: SUPERUSER, administrators: SUPERUSER, createAdministrator: SUPERUSER, editAdministrator: SUPERUSER, deleteAdministrator: SUPERUSER,
@@ -165,6 +171,20 @@ let detailBackdropDown = false;
 const hostHistoryWindows = {1:"1 小时", 6:"6 小时", 24:"24 小时", 72:"3 天", 168:"7 天", 336:"14 天"};
 let hostHistoryOpen = false, hostHistoryHours = 24, hostHistoryRequest = null;
 let poolHistorySelection = null, poolHistoryHours = 24, poolHistoryRequest = null;
+let preferenceScope = null, instancePreferences = defaultPreferences();
+function preferenceStorage() { try { return window.localStorage; } catch { return null; } }
+function syncInstancePreferences() {
+  const scope = state?.administrator?.username || "";
+  if (preferenceScope === scope) return;
+  preferenceScope = scope;
+  instancePreferences = loadPreferences(preferenceStorage(), scope);
+  sort = instancePreferences.sort;
+  descending = instancePreferences.descending;
+}
+function persistInstancePreferences() {
+  instancePreferences = normalizePreferences({...instancePreferences, sort, descending});
+  return savePreferences(preferenceStorage(), preferenceScope, instancePreferences);
+}
 function resetHostHistory() {
   hostHistoryOpen = false;
   hostHistoryRequest = null;
@@ -258,6 +278,7 @@ async function refresh() {
   }
 }
 function render() {
+  syncInstancePreferences();
   if (page === "audit" && !hasPermission("audit")) {
     page = "overview";
     history.replaceState(null, "", "#overview");
@@ -755,6 +776,25 @@ function sortButtons() {
     return `<button data-action="sort" data-id="${key}" aria-pressed="${active}" aria-label="${label}${active ? descending ? '，降序' : '，升序' : ''}">${label} <span>${active ? descending ? '↓' : '↑' : '↕'}</span></button>`;
   }).join("");
 }
+function editInstanceDisplay() {
+  showDetail("实例列表显示", "仅保存在本浏览器，按管理员账号区分；不改变采集、权限、告警或节点配置。", `
+    <form id="instance-display-form"><label>默认排序<select name="sort">${options(sortFields, sort)}</select></label>
+      <label>排序方向<select name="direction">${options({desc:"降序", asc:"升序"}, descending ? "desc" : "asc")}</select></label>
+      <fieldset class="instance-column-options"><legend>显示列</legend>${INSTANCE_COLUMNS.map(column => `<label><input type="checkbox" name="column" value="${column.key}" ${instancePreferences.columns.includes(column.key) ? "checked" : ""} ${column.required ? "disabled" : ""}><span>${esc(column.label)}${column.required ? "（固定显示）" : ""}</span></label>`).join("")}</fieldset>
+      <div class="row management-actions"><button type="submit" class="primary">保存显示偏好</button>${btn("恢复默认", "resetInstanceDisplay")}</div>
+      <small>只保存列名、排序字段和方向，不保存搜索内容、实例标识或任何凭据。浏览器无法保存时，本次显示仍生效。</small></form>`, {readOnly:true});
+}
+function saveInstanceDisplay(form) {
+  const values = new FormData(form);
+  instancePreferences = normalizePreferences({version:1, sort:values.get("sort"),
+    descending:values.get("direction") === "desc", columns:values.getAll("column")});
+  sort = instancePreferences.sort;
+  descending = instancePreferences.descending;
+  const saved = persistInstancePreferences();
+  modal.close();
+  render();
+  toast(saved ? "实例列表显示偏好已保存在本浏览器。" : "显示已应用，但浏览器未能保存偏好；下次打开可能恢复默认。");
+}
 const sumPair = (x, y) => x == null || y == null ? null : x + y;
 function nodeRisks(id) {
   const found = (state.events || []).filter(e => e.node === id && !e.ended);
@@ -940,6 +980,7 @@ function nodes() {
   <div class="instance-kpis"><div><small>运行中 / 全部</small><strong>${running.length} / ${n.instances.length}</strong></div><div><small>可见未恢复 / 待处理</small><strong>${risks.total} / ${risks.pending}</strong></div><div><small>同网段采样覆盖</small><strong>${scanReady} / ${running.length}</strong></div></div>
   <small>风险仅关联最近 500 条事件中的项目/名称；未显示风险不代表已确认安全。缺少新字段可能为旧 Agent 或采样受限。</small>
   <div class="toolbar"><input id="search" aria-label="搜索实例" placeholder="搜索实例、IP、标签或备注" value="${esc(query)}"><select aria-label="运行状态" id="filter">${options({ "": "全部状态", Running: "运行中", Stopped: "已停止" }, filter)}</select><select aria-label="风险与覆盖" id="risk-filter">${options({"":"全部风险与覆盖",active:"可见未恢复风险",pending:"可见待处理风险",high:"可见高风险",missing:"运行中 · 同网段采样缺失",banned:"已受管封禁"},riskFilter)}</select></div>
+  <div class="row management-actions instance-display-toolbar"><small>排序与列显隐按账号保存在本浏览器</small><div class="spacer"></div>${btn("列表显示设置", "instanceDisplay")}</div>
   <div id="sort-bar" role="group" aria-label="实例排序">${sortButtons()}</div><div class="scroll" id="instances">${instances()}</div></section></div>`
   );
 }
@@ -1061,10 +1102,20 @@ function instances() {
     .sort((a, b) => {
       const x = a[sort], y = b[sort];
       if (x == null || y == null) return Number(x == null) - Number(y == null);
-      return descending ? y - x : x - y;
+      return (descending ? y - x : x - y) || target(a).localeCompare(target(b)) || String(a.uuid || "").localeCompare(String(b.uuid || ""));
     });
+  const visible = new Set(instancePreferences.columns);
+  const cell = (key, content, css = "") => visible.has(key) ? `<td data-column="${key}" class="${css}">${content}</td>` : "";
   return rows.length
-    ? `<table><thead><tr><th>容器 / 项目</th><th>CPU / 内存</th><th>系统盘</th><th>实时速率</th><th>连接</th><th>来源 / 去向 IP</th><th>累计收发</th><th>手动处置</th></tr></thead><tbody>${rows.map((r) => `<tr data-action="detail" data-id="${r.i}"><td>${btn(esc(r.name), "detail", r.i, "link")}<small class="dot ${r.status === "Running" ? "" : "off"}">${esc(r.project)} · ${esc(r.ips[0] || r.status)}</small>${instanceRisk(r,risk)}${instanceAnnotationPreview(n,r)}</td><td>${unit(r.cpu, "%")}<small>${bytes(r.memory)}</small></td><td>${bytes(r.disk)}<small>/ ${bytes(r.disk_total)}</small></td><td>${r.speed == null ? "—" : bytes(r.speed)+"/s"}<small>↓ ${bytes(r.rx_rate)}/s<br>↑ ${bytes(r.tx_rate)}/s</small></td><td>${unit(r.connections)}<small>TCP ${unit(r.tcp)} · UDP ${unit(r.udp)}<br>新增 TCP ${unit(r.new_tcp)}</small>${r.subnet_scan?.destinations ? `<small>同网段 · ${unit(r.subnet_scan.destinations)} IP / ${unit(r.subnet_scan.port)} 端口</small>` : ""}</td><td>${unit(r.src_count)} / ${unit(r.dst_count)}<small>${r.src || r.dst ? "查看已采集地址" : "仅数量或未采集"}</small></td><td>↓ ${bytes(r.rx)}<small>↑ ${bytes(r.tx)}</small></td><td class="control-cell">${controlPanel(n, r)}</td></tr>`).join("")}</tbody></table>`
+    ? `<table><thead><tr>${INSTANCE_COLUMNS.filter(column => visible.has(column.key)).map(column => `<th data-column="${column.key}">${esc(column.label)}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr data-action="detail" data-id="${r.i}">
+      ${cell("identity", `${btn(esc(r.name), "detail", r.i, "link")}<small class="dot ${r.status === "Running" ? "" : "off"}">${esc(r.project)} · ${esc(r.ips[0] || r.status)}</small>${instanceRisk(r,risk)}${instanceAnnotationPreview(n,r)}`)}
+      ${cell("resources", `${unit(r.cpu, "%")}<small>${bytes(r.memory)}</small>`)}
+      ${cell("disk", `${bytes(r.disk)}<small>/ ${bytes(r.disk_total)}</small>`)}
+      ${cell("speed", `${r.speed == null ? "—" : bytes(r.speed)+"/s"}<small>↓ ${bytes(r.rx_rate)}/s<br>↑ ${bytes(r.tx_rate)}/s</small>`)}
+      ${cell("connections", `${unit(r.connections)}<small>TCP ${unit(r.tcp)} · UDP ${unit(r.udp)}<br>新增 TCP ${unit(r.new_tcp)}</small>${r.subnet_scan?.destinations ? `<small>同网段 · ${unit(r.subnet_scan.destinations)} IP / ${unit(r.subnet_scan.port)} 端口</small>` : ""}`)}
+      ${cell("peers", `${unit(r.src_count)} / ${unit(r.dst_count)}<small>${r.src || r.dst ? "查看已采集地址" : "仅数量或未采集"}</small>`)}
+      ${cell("traffic", `↓ ${bytes(r.rx)}<small>↑ ${bytes(r.tx)}</small>`)}
+      ${cell("control", controlPanel(n, r), "control-cell")}</tr>`).join("")}</tbody></table>`
     : empty("没有匹配的容器");
 }
 function historyTable(result) {
@@ -1097,6 +1148,9 @@ function showDetail(title, subtitle, body, options) {
   show(`<div class="detail-heading"><h2>${esc(title)}</h2><small>${esc(subtitle)}</small></div>
     <div class="detail-scroll" tabindex="0">${body}</div>`, options);
 }
+const managementViews = createManagementViews({api, showDetail, hasPermission, getState:() => state,
+  escapeHTML:esc, formatDate:date, formatBytes:bytes,
+  renderBackupSummary:row => remoteBackupSummary(row, {historical:true})});
 const cdnNames = {cloudflare:"Cloudflare", fastly:"Fastly", cloudfront:"Amazon CloudFront", akamai:"Akamai"};
 const cdnLabel = loc => cdnNames[loc.cdn] || loc.cdn;
 const regions = typeof Intl.DisplayNames === "function" ? new Intl.DisplayNames(["zh-CN"], {type:"region"}) : null;
@@ -1283,12 +1337,12 @@ function remoteBackupReason(dashboard, n, r, identity) {
     return "此节点已有备份请求未结束，请等待后刷新。";
   return "";
 }
-function remoteBackupSummary(summary) {
+function remoteBackupSummary(summary, {historical = false} = {}) {
   if (!summary) return "<small>暂无远程备份请求记录。</small>";
   const [label, tone] = Object.hasOwn(remoteBackupStatuses, summary.status) ? remoteBackupStatuses[summary.status] : ["状态未知", "warn"];
   const artifact = summary.status === "succeeded" ? summary.artifact : null;
   return `<div class="remote-backup-summary">
-    <div class="row annotation-heading"><b>最近记录（可能来自此前的请求）</b>${tag(label, tone)}</div>
+    <div class="row annotation-heading"><b>${historical ? "所选历史任务回执" : "最近记录（可能来自此前的请求）"}</b>${tag(label, tone)}</div>
     ${summary.id != null ? `<small>请求 ID：${esc(summary.id)}</small>` : ""}
     ${summary.created ? `<small>创建时间：${esc(date(summary.created))}</small>` : ""}
     ${summary.finished ? `<small>结束时间：${esc(date(summary.finished))}</small>` : ""}
@@ -1309,7 +1363,7 @@ function remoteBackupPanel(n, r, i) {
     <small>主控仅提交异步请求，由被控 Agent 执行。提交或领取不代表备份成功。</small>
     ${remoteBackupSummary(r.remote_backup)}
     <div class="control-buttons"><button type="button" data-action="remoteBackup" data-id="${i}" ${reason ? "disabled" : ""}>请求备份</button>
-    ${identity ? btn("刷新备份状态", "refreshRemoteBackup", i) : ""}</div>
+    ${identity ? btn("刷新备份状态", "refreshRemoteBackup", i) + btn("此实例备份历史", "instanceBackupHistory", i) : ""}</div>
     ${reason ? `<small>${esc(reason)}</small>` : ""}
     ${n.remote_backup_ready !== true ? "<small>请在被控宿主机运行 <kbd>sudo iaudit container-backup-config</kbd> 和 <kbd>sudo iaudit remote-backup-enable</kbd>。远程备份通常要求关闭本机控制授权。</small>" : ""}</section>`;
 }
@@ -1805,6 +1859,7 @@ function agents() {
     <div class="row agent-heading"><div><b>验证 Agent 连接</b><small>以最近认证上报为准。Agent 0.4.0 起失败后每 30 秒重试，成功后恢复原周期。</small></div><div class="spacer"></div>${btn("采集周期", "interval", n.id)}${btn("验证连接", "verify", n.id, "primary")}</div>
     </section>` : "";
   return title("被控主动上报，主控不在宿主机执行远程命令。", btn(icon("plus") + "添加节点", "pair", "", "primary")) + summary + (n ? incusStorage(n) + abusePanel(n) : "") +
+    (n && hasPermission("backup") ? `<section class="card row management-actions"><div><h2>容器备份任务</h2><small>按节点、实例身份、状态和创建时间查看保留任务及回执。</small></div><div class="spacer"></div>${btn("备份任务历史", "backupHistory", n.id)}</section>` : "") +
     `${hasPermission("nodes") ? `<div class="agent-steps">
       <section class="card"><small class="step">01 · 安装或重新绑定</small><h2>在被控宿主机执行</h2>
       <p>以 root 运行安装向导，选择原生或 Docker 模式。到达配对提示后再生成一次性配对码。</p>
@@ -2137,6 +2192,61 @@ const aiPresets = {
 };
 const normalizedBase = value => (value || "").trim().replace(/\/+$/, "");
 const presetFor = base => Object.entries(aiPresets).find(([id, p]) => id !== "custom" && p.base === normalizedBase(base))?.[0] || "custom";
+function createAIModelPicker(form) {
+  const picker = form.querySelector("#ai-model-picker"), search = form.querySelector("#ai-model-search"),
+    list = form.querySelector("#ai-model-options"), count = form.querySelector("#ai-model-count"),
+    matches = form.querySelector("#ai-model-match-count"), model = form.elements.AI_MODEL;
+  let models = [];
+  function render() {
+    const query = search.value.trim().toLowerCase();
+    const shown = models.filter(id => id.toLowerCase().includes(query));
+    list.replaceChildren(...shown.map(id => {
+      const option = document.createElement("option");
+      option.value = option.textContent = id;
+      option.title = id;
+      return option;
+    }));
+    // This search is independent of AI_MODEL. An existing/manual model name
+    // must never silently filter out the other choices returned by the API.
+    list.selectedIndex = shown.indexOf(model.value);
+    list.disabled = !shown.length;
+    matches.textContent = shown.length ? `显示 ${shown.length} / ${models.length} 个模型；选择后仍需保存设置。` :
+      "没有匹配的模型；可清空搜索查看全部，或在模型名称中手动输入。";
+  }
+  const clear = () => {
+    models = [];
+    list.replaceChildren();
+    search.value = "";
+    count.textContent = "0";
+    matches.textContent = "";
+    picker.open = false;
+    picker.hidden = true;
+  };
+  search.oninput = render;
+  picker.addEventListener("keydown", event => {
+    // Search/selection confirmation must not trigger the parent form's
+    // implicit submit (which would save integration credentials/settings).
+    if (event.key === "Enter" && (event.target === search || event.target === list)) event.preventDefault();
+  });
+  list.onchange = () => {
+    if (form.busy || !models.includes(list.value)) return;
+    model.value = list.value;
+    model.dispatchEvent(new Event("input", {bubbles:true}));
+  };
+  return {clear, set(values) {
+    clear();
+    models = [...new Set((Array.isArray(values) ? values.slice(0, 1000) : []).filter(id =>
+      typeof id === "string" && id.length > 0 && id.length <= 2048 && id.trim() === id &&
+      !/[\u0000-\u001f\u007f-\u009f]/.test(id)))];
+    if (models.length) {
+      count.textContent = String(models.length);
+      picker.hidden = false;
+      picker.open = true;
+      render();
+    }
+    return models.length;
+  }};
+}
 async function loadAIIntegration() {
   const panel = $("#ai-config");
   if (!panel || !hasPermission(SUPERUSER)) return;
@@ -2161,9 +2271,15 @@ function paintAIIntegration(panel, saved) {
     <div class="ai-options">
       <label><span>服务预设</span><select id="ai-provider">${options(Object.fromEntries(Object.entries(aiPresets).map(([id, p]) => [id, p.label])), presetFor(base))}</select><small>支持 OpenAI、DeepSeek、OpenRouter 及自定义兼容服务（含 Pipio）。</small></label>
       <label><span>OpenAI 兼容 Base URL</span><input type="url" name="AI_BASE_URL" value="${esc(base)}" placeholder="https://api.example.com/v1" maxlength="2048" spellcheck="false" autocomplete="off"><small>仅允许 HTTPS 公网地址；自动追加 /chat/completions 或 /models。</small></label>
-      <label><span>模型名称</span><input name="AI_MODEL" value="${esc(saved.AI_MODEL)}" placeholder="手动输入或读取模型列表" maxlength="2048" spellcheck="false" autocomplete="off" list="ai-models"><datalist id="ai-models"></datalist></label>
+      <label><span>模型名称</span><input name="AI_MODEL" value="${esc(saved.AI_MODEL)}" placeholder="手动输入或从下方已读取列表选择" maxlength="2048" spellcheck="false" autocomplete="off"><small>可手动输入；读取后在下方完整列表中选择，不受当前名称过滤。</small></label>
       <label><span class="ai-key-title">API Key <span id="ai-key-badge" class="badge" ${saved.has_secret ? "" : "hidden"}>已配置</span></span><input type="password" name="AI_API_KEY" placeholder="${saved.has_secret ? "留空则保持现有 Key" : "输入服务商 API Key"}" maxlength="2048" spellcheck="false" autocomplete="new-password"><small id="ai-credential-hint"></small></label>
     </div>
+    <details id="ai-model-picker" class="ai-model-picker" hidden><summary>选择已读取模型（<span id="ai-model-count">0</span>）</summary>
+      <label>搜索已读取模型<input id="ai-model-search" type="search" placeholder="留空显示全部模型" maxlength="2048" autocomplete="off"></label>
+      <label>可用模型列表<select id="ai-model-options" size="6" aria-describedby="ai-model-match-count"></select></label>
+      <small id="ai-model-match-count" aria-live="polite"></small>
+      <small>鼠标或键盘选择会填入上方模型名称，不会自动保存或测试。列表只保留在当前页面；模型访问权限仍以连接测试结果为准。</small>
+    </details>
     <label class="ai-prompt">系统提示词<textarea name="AI_SYSTEM_PROMPT" rows="5" maxlength="2000" placeholder="${esc(defaultAuditPrompt)}">${esc(saved.AI_SYSTEM_PROMPT)}</textarea><small>留空使用默认审计重点（如上占位提示）。内置安全提示始终保留，自定义内容仅作为附加指令。请勿填写密钥或敏感数据。</small></label>
     <details class="ai-prompt-default"><summary>查看完整默认审计重点</summary><p>${esc(defaultAuditPrompt)}</p></details>
     <div class="ai-actions"><button class="primary" value="save" ${state.demo ? "disabled" : ""}>${icon("save")}保存 AI 设置</button><button type="button" value="models" ${state.demo ? "disabled" : ""}>${icon("refresh")}读取模型列表</button><button type="button" value="test" ${state.demo ? "disabled" : ""}>${icon("play")}测试连接</button></div>
@@ -2171,7 +2287,8 @@ function paintAIIntegration(panel, saved) {
     <div class="note" role="status" ${state.demo ? "" : "hidden"}>演示模式仅预览，请勿输入真实凭据。</div><p class="error" role="alert" hidden></p>
     </form>`;
   const f = panel.querySelector("form"), url = f.elements.AI_BASE_URL, key = f.elements.AI_API_KEY, model = f.elements.AI_MODEL;
-  const provider = f.querySelector("#ai-provider"), hint = f.querySelector("#ai-credential-hint"), list = f.querySelector("datalist");
+  const provider = f.querySelector("#ai-provider"), hint = f.querySelector("#ai-credential-hint");
+  f.modelPicker = createAIModelPicker(f);
   const credentialHint = () => {
     const keep = saved.has_secret && normalizedBase(url.value) === normalizedBase(base);
     key.placeholder = keep ? "留空则保持现有 Key" : "输入服务商 API Key";
@@ -2188,7 +2305,7 @@ function paintAIIntegration(panel, saved) {
   function baseChanged() {
     if (normalizedBase(url.value) !== lastBase) {
       key.value = "";
-      list.replaceChildren();
+      f.modelPicker.clear();
       lastBase = normalizedBase(url.value);
     }
     credentialHint();
@@ -2202,7 +2319,7 @@ function paintAIIntegration(panel, saved) {
     baseChanged();
   };
   url.oninput = () => { provider.value = presetFor(url.value); baseChanged(); };
-  key.oninput = () => list.replaceChildren();
+  key.oninput = () => f.modelPicker.clear();
   f.oninput = clearStatus;
   f.querySelectorAll('button[type="button"]').forEach(button => {
     button.onclick = () => updateAIIntegration(f, button, Object.fromEntries(new FormData(f)));
@@ -2216,6 +2333,7 @@ async function updateAIIntegration(f, button, fields) {
   if (action !== "save") delete fields.AI_SYSTEM_PROMPT;
   const inputs = [...f.elements].filter(el => !el.disabled), status = f.querySelector('[role="status"]'), error = f.querySelector(".error");
   f.busy = true;
+  if (action === "models") f.modelPicker.clear();
   inputs.forEach(el => el.disabled = true);
   button.textContent = { models: "获取中…", test: "测试中…", save: "保存中…" }[action];
   error.hidden = status.hidden = true;
@@ -2223,13 +2341,8 @@ async function updateAIIntegration(f, button, fields) {
     const reply = await api("integrations", { service: "ai", action, fields });
     if (!f.isConnected) return;
     if (action === "models") {
-      const models = Array.isArray(reply.models) ? reply.models : [];
-      f.querySelector("datalist").replaceChildren(...models.map(id => {
-        const option = document.createElement("option");
-        option.value = id;
-        return option;
-      }));
-      status.textContent = models.length ? `已获取 ${models.length} 个模型，可在模型名称中选择或手动输入。未保存修改。` : "未返回可用模型，请手动输入模型名称。";
+      const count = f.modelPicker.set(reply.models);
+      status.textContent = count ? `已获取 ${count} 个模型，已展开“选择已读取模型”完整列表；可搜索或手动输入。未保存修改。` : "未返回可用模型，请手动输入模型名称。";
     } else if (action === "test") {
       status.textContent = reply.message + " 测试不会保存修改。";
     } else {
@@ -2403,6 +2516,8 @@ function settings() {
   return title("调整显示偏好；系统、数据和外部服务操作按账号权限开放。") +
     `<section class="card preferences"><label class="row"><b>深色模式</b><input type="checkbox" role="switch" id="night" ${document.documentElement.dataset.theme === "dark" ? "checked" : ""}></label><label class="row"><div><b>自动刷新</b><small>每 5 秒更新页面，不改变节点采样周期</small></div><input type="checkbox" role="switch" id="auto" ${localStorage.pause === "yes" ? "" : "checked"}></label></section>` +
     (full ? `<section class="card row administrator-toolbar"><div><h2>管理员账号</h2><small>添加、删除管理员，或编辑权限和重置密码。</small></div><div class="spacer"></div>${btn("管理账号", "administrators", "", "primary")}</section>` : "") +
+    (full ? `<section class="card row management-actions"><div><h2>系统健康中心</h2><small>主控、数据库、队列、GeoDB、集成配置与归档状态的只读检查。</small></div><div class="spacer"></div>${btn("查看健康快照", "systemHealth")}</section>` : "") +
+    (hasPermission("backup") ? `<section class="card row management-actions"><div><h2>容器备份任务历史</h2><small>与审计数据库备份分开；查询不执行备份或恢复。</small></div><div class="spacer"></div>${btn("查看任务历史", "backupHistory")}</section>` : "") +
     (hasPermission("settings") ? systemSettings(c) : "") +
     (full ? integrationSettings(c) : "") + dataSettings(c) +
     `<section class="card"><div class="row operations-toolbar"><h2>最近操作</h2><div class="spacer"></div>${btn("统一操作记录", "operations")}</div>${state.logs.map((r) => `<div class="line row"><small>${date(r.ts)}</small>${esc(r.action)}</div>`).join("") || empty("暂无操作记录")}</section>`;
@@ -2615,7 +2730,28 @@ document.addEventListener("click", async (e) => {
   const n = state.nodes.find((n) => n.id === +id);
   try {
     if (!hasPermission(actionPermissions[action])) throw permissionDenied();
+    if (await managementViews.handleAction(action, id || "")) return;
     switch (action) {
+      case "instanceDisplay":
+        editInstanceDisplay();
+        return;
+      case "resetInstanceDisplay": {
+        const cleared = clearPreferences(preferenceStorage(), preferenceScope);
+        instancePreferences = defaultPreferences();
+        sort = instancePreferences.sort;
+        descending = instancePreferences.descending;
+        modal.close();
+        render();
+        toast(cleared ? "已恢复默认列表显示。" : "本次已恢复默认，但浏览器未能清除已保存的偏好。");
+        return;
+      }
+      case "instanceBackupHistory": {
+        const n = node(), r = n?.instances[+id];
+        const identity = r && remoteBackupIdentity(n, r);
+        if (!identity) throw Error("实例身份缺失或已变化，请刷新后重试。");
+        await managementViews.openHistory({node:n.id, target:identity.target, uuid:identity.uuid});
+        return;
+      }
       case "logout":
         await api("logout", {});
         location.reload();
@@ -2639,8 +2775,10 @@ document.addEventListener("click", async (e) => {
         go(id);
         return;
       case "sort":
+        if (!INSTANCE_SORT_KEYS.includes(id)) return;
         descending = sort === id ? !descending : true;
         sort = id;
+        if (!persistInstancePreferences()) toast("排序已应用，但浏览器未能保存偏好。");
         $("#sort-bar").innerHTML = sortButtons();
         $(`#sort-bar [data-id="${id}"]`).focus({preventScroll: true});
         $("#instances").innerHTML = instances();
@@ -2816,6 +2954,7 @@ document.addEventListener("submit", async (e) => {
   if (f.inert || (formId !== "sign" && !state)) return;
   if (!hasPermission(formPermissions[formId])) return failure(permissionDenied());
   if (formId === "administrator-form") return submitAdministrator(f);
+  if (formId === "instance-display-form") return saveInstanceDisplay(f);
   if (formId === "remote-backup-form") return submitRemoteBackup(f);
   if (formId === "maintenance-form" || formId === "instance-meta-form") return submitAnnotation(f, e.submitter);
   const d = Object.fromEntries(new FormData(f)),
@@ -2891,6 +3030,7 @@ document.addEventListener("input", (e) => {
   }
 });
 document.addEventListener("change", (e) => {
+  if (managementViews.handleChange(e)) return;
   const { id, value } = e.target;
   if (id === "night") {
     $("#theme").click();

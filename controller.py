@@ -13,6 +13,7 @@ import secrets
 import sys
 import tempfile
 import threading
+import time
 from urllib.parse import urlsplit
 
 from audit import remote_backup
@@ -20,7 +21,7 @@ from audit import store as s
 from audit.services import Services
 from audit.geoip import GeoDB
 from audit.presets import public_presets
-from audit import VERSION, administrators, operations, auth, control, inspection, integrations, storage, abuse, host_history, pool_history, maintenance, instance_meta
+from audit import VERSION, administrators, operations, auth, control, inspection, integrations, storage, abuse, host_history, pool_history, maintenance, instance_meta, health
 
 
 # The shipped Compose deployment exposes only Caddy; its private web network is
@@ -41,7 +42,8 @@ WEB_PERMISSIONS = {
     'maintenance': 'nodes', 'instance-meta': 'nodes',
     'ack': 'alerts', 'settings': 'settings', 'control': 'control', 'abuse/policy': 'control',
     'inspection': 'audit', 'inspection/status': 'audit', 'audit/evidence': 'audit', 'audit': 'audit',
-    'backup': 'backup', 'backup/request': 'backup', 'storage': 'data', 'purge': 'data',
+    'backup': 'backup', 'backup/request': 'backup', 'backup/history': 'backup',
+    'system/health': 'superuser', 'storage': 'data', 'purge': 'data',
     'abuse/coverage': None, 'host-history': None, 'pool-history': None, 'network': None,
 }
 
@@ -108,6 +110,7 @@ def unique_fields(pairs):
 
 class Controller(ThreadingHTTPServer):
     def __init__(self, path, password, port, env=None, demo=False, bind='127.0.0.1'):
+        self.started = time.monotonic()
         env = env or {}
         self.trusted_proxies = tuple(ipaddress.ip_network(cidr.strip()) for cidr in
                                      (env or {}).get('TRUSTED_PROXY_CIDRS', DEFAULT_PROXY_CIDRS).split(',')
@@ -425,6 +428,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/v1/storage':
             with s.connect(app.path) as db:
                 result = storage.preview(db, data)
+            return self.send(result)
+        if path == '/api/v1/backup/history':
+            with s.connect(app.path) as db:
+                self.session(db, permission)
+                result = remote_backup.listing(db, data)
+            return self.send(result)
+        if path == '/api/v1/system/health':
+            s.require(not data)
+            with s.connect(app.path) as db:
+                self.session(db, permission)
+                result = health.snapshot(db, services=app.services, geo=app.geo,
+                                         uptime_seconds=max(0, int(time.monotonic() - app.started)))
             return self.send(result)
         if path == '/api/v1/abuse/coverage':
             with s.connect(app.path) as db:

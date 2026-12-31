@@ -31,6 +31,8 @@
 | POST `/audit/evidence` | `{"id":1}`（报告 ID） → `{"evidence":{...}}`，指标报告的 evidence 为 null。 |
 | POST `/settings` | 如 `{"tcp":1500,"raw_hours":24}`，只更新传入的整数项。`alert_` 后拼 `cpu,memory_pct,disk,processes,tcp,mbps,quota_pct,offline,src_count,dst_count,rate_limit,subnet_scan` 中的类型；值为 `0` 关闭告警、`1` 仅站内、`2` 站内及 Telegram。`alert_memory_pct,alert_src_count,alert_dst_count,alert_rate_limit` 默认 0，`alert_subnet_scan` 默认 1，其他默认 2。支持的字段与范围以 `audit/store.py` 的 RULES 为准 |
 | POST `/backup` | `{}` → `{"name":"incus-audits-....dump"}`，同步上传 |
+| POST `/backup/history` | `backup` 权限；七字段筛选请求 → 远程容器备份保留任务、回执及游标，见备份历史章节。只读，不发起备份或恢复。 |
+| POST `/system/health` | 仅全权账号；`{}` → 系统健康只读快照，见下文。不发起外部探测或维护。 |
 | POST `/storage` | `{"node":1,"start":0,"end":null}` → 只读预览。节点 0 为全部，时间为 `[start,end)`，null 结束时间由服务端填充。返回数据库总字节 `size`、实际 `end`、首尾时间 `first,last` 和 `counts:{samples,hourly,events,reports,abuse_cases}`。只选完整小时、结束时间匹配的事件；无编号的旧报告仅参与全部节点清理。 |
 | POST `/purge` | 传入预览的 `node,start,end`（均为整数）、`counts` 和 `confirm:"清除历史"`。事务内删除记录并核对各类数量，不匹配则回滚。保留当前快照、活动告警、操作日志、配置和备份；重置自动观察窗口、取消未下发自动任务，不删除 Incus 快照。 |
 
@@ -42,10 +44,10 @@
 | `alerts` | `/ack` |
 | `audit` | `/audit`、`/inspection`、`/inspection/status`、`/audit/evidence` |
 | `control` | `/control`、`/abuse/policy` |
-| `backup` | `/backup`、`/backup/request` |
+| `backup` | `/backup`、`/backup/request`、`/backup/history` |
 | `data` | `/storage`、`/purge` |
 | `settings` | `/settings`（含保留期、告警规则、数据库备份调度） |
-| 仅全权账号 | GET/POST `/administrators`、GET/POST `/integrations` |
+| 仅全权账号 | GET/POST `/administrators`、GET/POST `/integrations`、POST `/system/health` |
 
 `dashboard.administrator` 为 `{username,superuser,permissions}`，其中 `permissions` 是有效权限 ID；全权管理员包含表中所有可授予权限及专属能力。登录名不区分 ASCII 大小写。Agent 接口继续使用独立的配对/令牌认证。
 
@@ -65,6 +67,7 @@
 
 ## AI 配置（v0.5.0）
 
+- 管理页读取成功后自动展开「选择已读取模型」完整候选，独立搜索不受当前模型名称过滤；选择仅回填 `AI_MODEL`，不自动保存或测试。搜索与选择控件不进入请求字段，也不新增接口；保留手动输入，空结果、读取失败或凭据变化会清除旧候选。
 - `save` 持久化配置并返回 `{"enabled":true}`（实际为当前可用配置状态）；省略 `AI_ENABLED` 时保存默认开启，开启须具备 HTTPS 地址、模型 ID、API Key。关闭可保存未配置完整的草稿。仅保存开关时保留已有非密钥字段；空密钥仅在规范化后的 Base URL 相同（包括路径）时复用，模型变化不必重填。更换地址且开启或测试时须重新提供密钥。无开关的旧完整配置视为启用。
 - `disable` 传 `{"service":"ai","action":"disable","confirm":"ai"}`，设置开关为 false 而保留 AI 地址、模型、密钥、提示词；TG/DAV 则清除对应配置。TG/DAV 密钥留空仅用于未更改其他配置字段的服务。
 - `models` 示例：`{"service":"ai","action":"models","fields":{"AI_BASE_URL":"https://example.com/v1","AI_API_KEY":"..."}}`。服务端使用 Bearer 密钥向 `<Base URL>/models` 发 GET，返回 `{"models":["example"]}`（有效 ID 去重排序、最多 1000 个，无 provider 原始响应）；不要求模型字段。`test` 要求模型 ID、地址、密钥，POST `<Base URL>/chat/completions` 发送固定测试提示并返回 `{message}`。二者均不修改已保存配置，不发送审计指标，也不受已保存 AI 开关限制；仅 HTTPS，无带账户、查询参数或锚点的地址，不跟随重定向。演示模式拒绝配置和外网调用。
@@ -186,7 +189,7 @@ Agent 的实例快照可含 `subnet_scan:{window_seconds:120,port,destinations,s
 
 `host.storage` 可选：`incus_version`（可缺失）、`measured_at`、`host_measured_at`、`logs_measured_at`（最后可缺失；Unix 秒），`status`、`pools_status`、`containers_status`、`logs_status`（`ok/partial/unavailable`），`host_status`（`ok/unavailable`），`host_total,host_used`、`pools:[{name,driver,scope,status,total,used}]`、`container_count,containers_measured,containers_bytes,logs_measured,logs_bytes,logs_fs_total,logs_fs_used`（日志文件系统容量可能缺失）、`limitations` 固定枚举数组。字节值为非负整数或 null；`scope` 为 `local/shared/unknown`，根文件系统、各池、根盘、日志为独立口径。覆盖不完整时显示已测部分；没有可用值不得填零。最多每 5 分钟刷新 Incus 资源，宿主文件系统独立上报。主控验证并保留允许字段，不保存任意宿主机路径、池配置、日志内容或临时身份签名。历史版本不传 `storage` 时不影响既有报表。Docker 日志空间由宿主只读元数据任务最近一次聚合结果支持，不挂载日志文件。
 
-本机独立业务备份没有新增管理 HTTP API 或 Agent 下发任务，配置/凭据不属于 `/integrations`、数据库备份或 Agent token 文件。
+v0.10.0 的本机独立业务备份由宿主机手动运行；后续版本提供独立授权的远程任务接口及只读任务历史（见文末），不将备份执行加入普通心跳采集流程。业务配置/凭据仍不属于 `/integrations`、数据库备份或 Agent token 文件。
 
 
 ## 节点历史资源（下一版本开发）
@@ -241,3 +244,57 @@ PostgreSQL 使用只读、可重复读快照；不新增存储或迁移，不写
 - `POST /backup/claim`：被控 Bearer，`{ready:true}` 更新就绪并一次性领取匹配当前实例的任务，`{ready:false}` 清除就绪。不取消已领取任务。响应为 `{job:null}` 或 `{job:{id,target,uuid,allow_stop}}`；此处 `id` 为任务 UUID。超过 100 秒未报告就绪即失效。回包丢失不会再次投递同一任务。
 - `POST /backup/result`：同一被控 Bearer，`{id,status,error}`；`status:"succeeded"` 要求 `error:null` 并附 `artifact:{object_name,size_bytes,sha256}`。`failed` 仅接受 `preflight` 或 `backup_failed`，`uncertain` 仅接受 `needs_review`。仅允许已领取任务提交，重传必须与已记录结果一致。不存在的任务或其他节点任务不会披露信息；未收到有效回执的任务超时记不确定。
 - `GET /dashboard` 的节点含布尔 `remote_backup_ready` 与 `remote_backup_busy`，实例可含最新 `remote_backup:{id,status,created,finished,error,artifact}`。不提供归档下载地址或业务 WebDAV 配置；作业表和就绪表不随审计数据库恢复重放。
+
+### 容器备份任务历史
+
+`POST /api/v1/backup/history` 需要已登录账号的 `backup` 权限、同源 `X-Audit: 1` 和 JSON 对象。请求必须且只能有以下七个字段（不过滤时也须显式传 `null` 或空字符串）：
+
+```json
+{"node":null,"target":null,"uuid":null,"status":"","hours":720,"before":null,"limit":25}
+```
+
+| 字段 | 约束与含义 |
+|---|---|
+| `node` | `null` 为全部当前节点，或已存在节点的正整数 ID；节点离线、当前实例已消失不妨碍读取保留记录。 |
+| `target`、`uuid` | 均为 `null`，或在指定 `node` 后同时提供 `project/name` 与非零、标准连字符 UUID。按这三个字段匹配任务身份，不混合同名重建实例。 |
+| `status` | 空字符串为全部，或 `pending/claimed/succeeded/failed/uncertain/expired`；按下述有效状态筛选。 |
+| `hours` | 整数 `24/168/720`；按任务创建时间筛选闭区间 `[generated_at - hours * 3600, generated_at]`，排除未来创建记录。 |
+| `before` | 首次为 `null`，后续使用 `next_before` 正整数游标；只返回 `seq < before`。 |
+| `limit` | 整数 `1–100`，网页使用 25；按任务 `seq` 倒序，不按创建时间排序。 |
+
+返回 `{generated_at,retention_days:30,rows,next_before}`。每行恰含 `seq,id,node,node_name,target,uuid,allow_stop,status,created,claimed,finished,error,artifact`：`id` 为任务 UUID，`node_name` 为当前节点名称；`allow_stop` 是当时请求的布尔停机授权，领取和结束时间可为 `null`。没有下一页时 `next_before:null`；翻页保持筛选条件，刷新从第一页开始，每页有各自的查询时间。
+
+`pending` 到达领取期限时只读投影为 `expired`，`finished` 为领取截止时间、`error:"not_claimed"`；`claimed` 达到领取后 52 小时仍无有效结果时投影为 `uncertain`，`finished` 为该超时边界、`error:"needs_review"`。筛选、翻页使用同一投影语义，查询不更新任务表、不触发过期维护或删除。`claimed` 不表示正在停机、快照或上传；`succeeded` 是被控确认的完成回执，仍不证明归档可恢复。其他错误仅投影 `preflight/backup_failed/needs_review/not_claimed` 或 `null`，不返回原始异常。
+
+`artifact` 为 `null` 或白名单 `{object_name,size_bytes,sha256}`：对象名须为 `ia-backup-<64 位小写十六进制>.tar.gz`，大小为 `1..2**40` 字节整数，摘要为 64 位小写十六进制；格式不合格或带额外字段的归档信息不投影。它们是被控上报值，不是远端文件存在性或完整性的独立证明。接口不读取业务 WebDAV 配置、远端对象列表或业务内容，不提供下载链接。
+
+仅查询当前节点仍保留的远程请求，实例筛选不要求该实例仍在当前快照中。已结束任务由既有维护按结束时间约保留 30 天，查询窗口另按创建时间限制；节点重绑/撤销会清除该节点任务和就绪记录，数据库归档排除这些表数据。因此历史不是永久备份目录，也不包含本机手动回执或审计数据库归档。接口不需要 `node_revision`，不发起备份、重试或恢复。
+
+## 系统健康只读快照
+
+`POST /api/v1/system/health` 仅全权账号可读，遵循 Web 会话、同源及 `X-Audit: 1` 要求，正文必须为 `{}`。在调用方现有数据库连接中读取快照，不新增表或迁移，不写操作记录或其他数据，不启动线程、GeoDB 刷新、队列过期清理、采集或外网请求。
+
+返回 `{generated_at,checks,nodes,nodes_total,nodes_truncated}`。`generated_at` 为查询时 Unix 秒；`checks[]` 每项为 `{id,label,status,summary,details:[字符串...]}`，中文文案仅使用固定文本和规范化数字，`status` 为 `ok/warn/unknown/disabled`。`ok` 的含义限于下列各项实际读取的证据，不是端到端服务健康证明：
+
+| 固定检查 ID | 读取范围与状态边界 |
+|---|---|
+| `controller` | 本进程运行时间、配置锁及本次返回节点的心跳/采样状态；清单截断时，其余节点状态未知。 |
+| `database` | 只读 `SELECT 1`；PostgreSQL 使用 `pg_database_size(current_database())`，SQLite 使用 `page_count/page_size/freelist_count` 只读 PRAGMA。容量不是宿主磁盘剩余空间，不返回数据库名、路径或版本明细。 |
+| `notifications` | 现有 outbox 的条数和最早入队时间、store `mute`（静音截止）、`tg_expired_count`，以及通知配置布尔值和本进程锁。队列大于 0 为 `warn`，不删除过期消息；累计数缺失为未记录，不伪造 0。未配置不宣称送达，空队列也不证明已送达。 |
+| `geodb` | 仅调用 `geo.lookup(set())`，读取城市/ASN 库 `checked/edition`、固定 CDN 提供商 `checked/prefixes`、ip2region 双地址族 `ready/checked/updated`。忽略额外元信息，不查询 IP。时效与文件时间规则见下段。 |
+| `integrations` | `services.enabled` 的配置就绪布尔值及本进程锁；不返回环境变量、服务地址、凭据或连接测试结果。 |
+| `backup` | 仅主控数据库归档的 `backup_ts`（上传完成）、`attempt`（调度尝试）、`backup_hours` 与 `services.backup_lock`。没有恢复验证时间，明确为未知，上传不等于可恢复；不读取业务 WebDAV 配置或业务对象名。 |
+
+地理库的 `checked` 是最近检查时间：缺失、未来或距今**超过** 48 小时会提示；ip2region 的 `updated` 是文件更新时间，仅缺失或未来会提示，不套用 48 小时时效。上游返回未修改（304）会刷新检查时间而不改文件时间，因此 30 天前的文件若刚检查且其余元信息就绪，不因文件年龄判错。库缺失或未就绪显示未知，不伪装正常；DB-IP 版本月份不是更新时间，也不因新月份版本尚未发布而报错。所有锁只表示本进程忙/空闲，不验证 Worker 存活。
+
+`nodes[]` 按 ID 升序最多 200 条，仅投影 `{id,name,online,seen,sampled,interval,heartbeat_age,clock_skew,status}`。`online` 沿用 `store.online`：存在 `seen` 且 `generated_at - seen <= max(60, interval * 3 + 15)`；未来心跳可能仍满足这个布尔规则，必须同时看 `status`。`heartbeat_age = generated_at - seen`、`clock_skew = sampled - seen`，均为有符号秒数，不是精确网络延迟。零或缺失时间戳归一化为 `null`，相应年龄/偏差也为 `null`；离线、未来接收/采样或绝对偏差大于 90 秒为 `warn`，在线但缺少采样为 `unknown`。节点状态只反映心跳与采样时间，不含主机资源容量检查。
+
+`nodes_total` 通常为登记节点总数，`nodes_truncated` 表示清单不完整；总数读取失败时，整数总数字段仅退回本次已读条数，同时以详情明确实际总数未知并标记截断，不能当作精确登记数。读取失败使用固定未知/失败说明，不返回原始异常。此接口不需要 `node_revision`，与容器备份历史、本机备份回执、Telegram `/health` 分别保持各自的权限与数据范围。
+
+## 实例列表显示偏好（仅前端）
+
+排序和列显隐没有新增 HTTP 接口。前端以登录账号的规范化用户名为本浏览器 `localStorage` 分区，键为 `incus:instance-preferences:v1:<小写用户名>`，只保存 `{version:1,sort,descending,columns}`；账号键仅用于显示偏好隔离，不是权限边界，也不提供跨浏览器同步或服务端修改记录。
+
+`sort` 白名单为 `speed/risk_count/connections/src_count/dst_count/rx/tx/rx_rate/tx_rate/tcp/cpu/memory/disk`，`descending` 为布尔值；默认当前速率降序。列白名单为 `identity/resources/disk/speed/connections/peers/traffic/control`，默认全部显示，`identity` 固定显示，列按既定顺序呈现。缺失排序值置后，有效同值按目标名及 UUID 排序；排序不改采集、告警或访问权限。
+
+读取限长 4096 字符；损坏 JSON、不支持版本或无法读取时使用默认偏好，未知字段不持久化。保存失败仍在本次页面生效并提示；恢复默认只删除当前账号的这份键。不会保存会话、密码、搜索词或实例数据，不将偏好写入主控数据库或发送给 Agent/外部服务。

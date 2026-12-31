@@ -78,9 +78,21 @@ class CaddyIngress(unittest.TestCase):
                              'IA_PROXY_TOKEN': 'a' * 64, 'TRUSTED_PROXY_CIDRS': '127.0.0.0/8'}) as app:
                 thread = threading.Thread(target=app.serve_forever, daemon=True)
                 thread.start()
-                with socket.socket() as reserve:
-                    reserve.bind(('127.0.0.1', 0))
-                    origin_port = reserve.getsockname()[1]
+                # Caddy enables QUIC as well as TCP. Windows may allow an
+                # ephemeral TCP port but reserve the same UDP port for WSL/
+                # Hyper-V. Select a port usable by both; do not mask startup
+                # failures or disable the deployed protocol configuration.
+                for _ in range(32):
+                    with socket.socket() as reserve, socket.socket(type=socket.SOCK_DGRAM) as udp:
+                        reserve.bind(('127.0.0.1', 0))
+                        origin_port = reserve.getsockname()[1]
+                        try:
+                            udp.bind(('127.0.0.1', origin_port))
+                        except OSError:
+                            continue
+                        break
+                else:
+                    self.fail('No loopback port available for both TCP and UDP')
                 config['admin'] = {'disabled': True}
                 config['storage'] = {'module': 'file_system', 'root': str(folder / 'caddy-data')}
                 tls_cert, = config['apps']['tls']['certificates']['load_files']

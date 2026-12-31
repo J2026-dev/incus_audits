@@ -14,11 +14,12 @@ import shutil
 import subprocess
 import tempfile
 from threading import Barrier
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from audit import administrators, operations, abuse, control, inspection, storage, host_history, pool_history, maintenance, instance_meta, remote_backup, store as s
+from audit import administrators, operations, abuse, control, inspection, storage, host_history, pool_history, maintenance, instance_meta, remote_backup, health, store as s
 from audit.database import dump_postgres
 from audit.services import evidence, telegram_command
 from test_pool_history import pool, storage as pool_storage
@@ -591,6 +592,54 @@ class PostgreSQL(unittest.TestCase):
             remote_backup.result(db,self.token,dict(id=job['id'],status='failed',error='preflight'))
         with s.connect(None) as db:
             self.assertEqual(db.execute('SELECT status FROM remote_backup_jobs WHERE id=?',(job['id'],)).fetchone()[0], 'failed')
+
+    def test_read_only_backup_history_filters_and_pagination(self):
+        self.seed_control()
+        original_uuid = self.instance['uuid']
+        replacement_uuid = str(uuid4())
+        query = dict(node=1, target='p/ct', uuid=original_uuid, status='expired',
+                     hours=24, before=None, limit=1)
+        with s.connect(None, True) as db:
+            for node, uuid, created, expires in (
+                (1, original_uuid, self.ts, self.ts),
+                (1, replacement_uuid, self.ts, self.ts),
+                (2, original_uuid, self.ts, self.ts),
+                (1, original_uuid, self.ts - 86401, self.ts),
+                (1, original_uuid, self.ts, self.ts + 1),
+                (1, original_uuid, self.ts + 1, self.ts),
+                (1, original_uuid, self.ts, self.ts - 1),
+            ):
+                db.execute('INSERT INTO remote_backup_jobs(id,node,target,uuid,allow_stop,status,created,expires) '
+                           "VALUES(?,?,?,?,?,'pending',?,?)",
+                           (str(uuid4()), node, 'p/ct', uuid, 0, created, expires))
+        with s.connect(None) as db:
+            db.execute('SET TRANSACTION READ ONLY')
+            first = remote_backup.listing(db, query)
+            self.assertEqual(len(first['rows']), 1)
+            self.assertEqual(first['rows'][0]['status'], 'expired')
+            self.assertIsNotNone(first['next_before'])
+            second = remote_backup.listing(db, query | {'before': first['next_before']})
+            self.assertEqual(len(second['rows']), 1)
+            self.assertLess(second['rows'][0]['seq'], first['rows'][0]['seq'])
+            self.assertIsNone(second['next_before'])
+            self.assertEqual(db.execute("SELECT count(*) FROM remote_backup_jobs WHERE status='pending'").fetchone()[0], 7)
+            self.assertEqual(db.execute('SELECT count(*) FROM remote_backup_jobs WHERE finished IS NOT NULL').fetchone()[0], 0)
+
+    def test_read_only_system_health_postgres_capacity(self):
+        self.seed_control()
+        services = SimpleNamespace(enabled={'tg': False, 'ai': False, 'dav': False})
+        geo = SimpleNamespace(lookup=lambda ips: {'databases': {}})
+        with s.connect(None) as db:
+            db.execute('SET TRANSACTION READ ONLY')
+            before = db.execute('SELECT count(*) FROM logs').fetchone()[0]
+            result = health.snapshot(db, services=services, geo=geo, uptime_seconds=60)
+            checks = {item['id']: item for item in result['checks']}
+            self.assertEqual(set(checks), {'controller', 'database', 'notifications', 'geodb', 'integrations', 'backup'})
+            self.assertEqual(checks['database']['status'], 'ok')
+            self.assertTrue(any('数据库容量：' in line for line in checks['database']['details']))
+            self.assertEqual(result['nodes_total'], 2)
+            self.assertFalse(result['nodes_truncated'])
+            self.assertEqual(db.execute('SELECT count(*) FROM logs').fetchone()[0], before)
 
     def test_operations_preserve_terminal_result_across_rebind(self):
         self.seed_control()

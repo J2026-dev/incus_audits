@@ -21,7 +21,7 @@ const LABELS = ['CPU（整机）', '内存', '宿主机锚点文件系统',
   '默认路由网卡 · 下行', '默认路由网卡 · 上行', '运行中实例', '全部实例'];
 const KEYS = ['cpu', 'memory_pct', 'disk_pct', 'rx_rate', 'tx_rate', 'running', 'instances'];
 const LEGACY = '旧主控未提供原始采样极值与观测时间';
-const files = Object.fromEntries(['index.html', 'app.js', 'api.js', 'style.css']
+const files = Object.fromEntries(['index.html', 'app.js', 'api.js', 'management.js', 'preferences.js', 'style.css']
   .map(name => [name, fs.readFileSync(path.join(ROOT, 'frontend', name), 'utf8')]));
 const hashes = Object.fromEntries(Object.entries(files).map(([name, source]) =>
   [name, crypto.createHash('sha256').update(source).digest('hex')]));

@@ -72,8 +72,68 @@ def _summary(row, ts):
         status, finished, error = 'expired', row['expires'], 'not_claimed'
     elif status == 'claimed' and row['claimed'] + RESULT_SECONDS <= ts:
         status, finished, error = 'uncertain', row['claimed'] + RESULT_SECONDS, 'needs_review'
+    if error not in ('preflight', 'backup_failed', 'needs_review', 'not_claimed'):
+        error = None
+    artifact = None
+    if row['artifact']:
+        try:
+            artifact = json.loads(row['artifact'])
+            _artifact(artifact)
+        except (ValueError, TypeError):
+            artifact = None
     return dict(id=row['id'], status=status, created=row['created'], finished=finished, error=error,
-                artifact=json.loads(row['artifact']) if row['artifact'] else None)
+                artifact=artifact)
+
+
+def listing(db, data):
+    """Read current nodes' job history without expiring or maintaining jobs."""
+    s.require(isinstance(data, dict) and
+              set(data) == {'node', 'target', 'uuid', 'status', 'hours', 'before', 'limit'})
+    ident = None if data['node'] is None else s.number(data['node'], 1)
+    before = None if data['before'] is None else s.number(data['before'], 1)
+    limit = s.number(data['limit'], 1, 100)
+    hours = s.number(data['hours'], 1, 720)
+    s.require(hours in (24, 168, 720))
+    status = data['status']
+    s.require(isinstance(status, str) and
+              status in ('', 'pending', 'claimed', 'succeeded', 'failed', 'uncertain', 'expired'))
+    target, uuid = data['target'], data['uuid']
+    s.require((target is None) == (uuid is None))
+    if target is not None:
+        s.require(ident is not None)
+        target = s.text(target, 257)
+        parts = target.split('/')
+        s.require(len(parts) == 2 and all(NAME.fullmatch(part) and '..' not in part for part in parts))
+        uuid = control.identity(uuid)
+        s.require(uuid)
+    if ident is not None:
+        s.require(db.execute('SELECT 1 FROM nodes WHERE id=?', (ident,)).fetchone(), '节点不存在')
+
+    ts = s.now()
+    conditions = ['j.created>=?', 'j.created<=?']
+    args = [ts - hours * 3600, ts]
+    if ident is not None:
+        conditions.append('j.node=?')
+        args.append(ident)
+    if target is not None:
+        conditions.extend(('j.target=?', 'j.uuid=?'))
+        args.extend((target, uuid))
+    if status:
+        conditions.append("CASE WHEN j.status='pending' AND j.expires<=? THEN 'expired' "
+                          "WHEN j.status='claimed' AND j.claimed<=? THEN 'uncertain' ELSE j.status END=?")
+        args.extend((ts, ts - RESULT_SECONDS, status))
+    if before is not None:
+        conditions.append('j.seq<?')
+        args.append(before)
+    records = db.execute('SELECT j.seq,j.id,j.node,n.name AS node_name,j.target,j.uuid,j.allow_stop,'
+                         'j.status,j.created,j.expires,j.claimed,j.finished,j.error,j.artifact '
+                         'FROM remote_backup_jobs j JOIN nodes n ON n.id=j.node WHERE ' +
+                         ' AND '.join(conditions) + ' ORDER BY j.seq DESC LIMIT ?', (*args, limit + 1)).fetchall()
+    rows = [dict(seq=row['seq'], node=row['node'], node_name=row['node_name'], target=row['target'],
+                 uuid=row['uuid'], allow_stop=bool(row['allow_stop']), claimed=row['claimed'], **_summary(row, ts))
+            for row in records[:limit]]
+    return dict(generated_at=ts, retention_days=30, rows=rows,
+                next_before=rows[-1]['seq'] if len(records) > limit else None)
 
 
 def enqueue(db, data):

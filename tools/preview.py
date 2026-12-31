@@ -8,7 +8,10 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'),
-         '/api.js': ('api.js', 'text/javascript'), '/style.css': ('style.css', 'text/css')}
+         '/api.js': ('api.js', 'text/javascript'),
+         '/management.js': ('management.js', 'text/javascript'),
+         '/preferences.js': ('preferences.js', 'text/javascript'),
+         '/style.css': ('style.css', 'text/css')}
 
 
 class Handler(BaseHTTPRequestHandler):
