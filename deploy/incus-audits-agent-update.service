@@ -1,0 +1,15 @@
+[Unit]
+Description=Incus Audits host Agent automatic update
+After=network-online.target
+ConditionPathExists=/etc/incus-audits/agent-auto-update.json
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/incus-audits
+ExecStart=/usr/bin/python3 -B /opt/incus-audits/agent_update.py run
+TimeoutStartSec=20min
+UMask=0077
+StandardOutput=null
+StandardError=null

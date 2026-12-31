@@ -16,6 +16,26 @@ TIMELINE_PHASES = ('preflight', 'stop', 'snapshot', 'export', 'recovery', 'uploa
 TIMELINE_STATUSES = frozenset(('not_attempted', 'skipped', 'confirmed', 'failed', 'uncertain'))
 TIMELINE_MAX_MS = 52 * 3600 * 1000
 
+PROGRESS_FIELDS = frozenset(('version', 'seq', 'phase', 'status', 'elapsed_ms'))
+PROGRESS_STATUSES = frozenset(('running', 'confirmed', 'skipped', 'failed', 'uncertain'))
+PROGRESS_MAX_BYTES = 1024
+
+
+def validate_backup_progress(raw):
+    """Detach one bounded observation; no outcome, permission or retry advice."""
+    def require(condition):
+        if not condition:
+            raise ValueError('Invalid backup progress')
+
+    require(type(raw) is dict and raw.keys() == PROGRESS_FIELDS)
+    require(type(raw['version']) is int and raw['version'] == 1)
+    require(type(raw['seq']) is int and 1 <= raw['seq'] <= 64)
+    require(type(raw['phase']) is str and raw['phase'] in TIMELINE_PHASES)
+    require(type(raw['status']) is str and raw['status'] in PROGRESS_STATUSES)
+    require(raw['status'] != 'skipped' or raw['phase'] in ('stop', 'recovery', 'cleanup'))
+    require(type(raw['elapsed_ms']) is int and 0 <= raw['elapsed_ms'] <= TIMELINE_MAX_MS)
+    return dict(raw)
+
 
 def validate_backup_timeline(raw, *, outcome=None):
     """Return detached final stage metadata, or reject without echoing input.

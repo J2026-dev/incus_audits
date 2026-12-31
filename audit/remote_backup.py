@@ -4,7 +4,8 @@ import re
 from uuid import uuid4
 
 from . import control, store as s
-from backup_status import validate_backup_timeline
+from backup_status import (PROGRESS_MAX_BYTES, TIMELINE_PHASES, validate_backup_progress,
+                           validate_backup_timeline)
 
 READY_SECONDS = 100
 START_SECONDS = 300
@@ -16,7 +17,8 @@ SCHEMA = '''
 CREATE TABLE IF NOT EXISTS remote_backup_workers(node INTEGER PRIMARY KEY, seen INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS remote_backup_jobs(seq INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE,node INTEGER NOT NULL,target TEXT NOT NULL,
  uuid TEXT NOT NULL,allow_stop INTEGER NOT NULL,status TEXT NOT NULL,created INTEGER NOT NULL,
- expires INTEGER NOT NULL,claimed INTEGER,finished INTEGER,error TEXT,artifact TEXT,timeline TEXT);
+ expires INTEGER NOT NULL,claimed INTEGER,finished INTEGER,error TEXT,artifact TEXT,timeline TEXT,
+ progress TEXT,progress_at BIGINT);
 CREATE INDEX IF NOT EXISTS remote_backup_jobs_node ON remote_backup_jobs(node,status);
 CREATE INDEX IF NOT EXISTS remote_backup_jobs_target ON remote_backup_jobs(node,target,uuid,seq);
 CREATE INDEX IF NOT EXISTS remote_backup_jobs_finished ON remote_backup_jobs(finished);
@@ -67,11 +69,34 @@ def _expire(db, ts, ident=None):
                "WHERE status='claimed' AND claimed<=?" + scope, (ts, ts - RESULT_SECONDS, *node_arg))
 
 
+def _active_claim(row, ts):
+    claimed = row['claimed']
+    return (row['status'] == 'claimed' and row['finished'] is None and
+            type(claimed) is int and 0 <= claimed <= ts < claimed + RESULT_SECONDS)
+
+
+def _stored_progress(raw):
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError('Invalid backup progress')
+            value[key] = item
+        return value
+
+    try:
+        if type(raw) is str and len(raw) <= PROGRESS_MAX_BYTES and len(raw.encode('utf-8')) <= PROGRESS_MAX_BYTES:
+            return validate_backup_progress(json.loads(raw, object_pairs_hook=unique))
+    except (ValueError, TypeError, RecursionError):
+        pass
+    return None
+
+
 def _summary(row, ts):
     status, finished, error = row['status'], row['finished'], row['error']
     if status == 'pending' and row['expires'] <= ts:
         status, finished, error = 'expired', row['expires'], 'not_claimed'
-    elif status == 'claimed' and row['claimed'] + RESULT_SECONDS <= ts:
+    elif status == 'claimed' and type(row['claimed']) is int and row['claimed'] + RESULT_SECONDS <= ts:
         status, finished, error = 'uncertain', row['claimed'] + RESULT_SECONDS, 'needs_review'
     if error not in ('preflight', 'backup_failed', 'needs_review', 'not_claimed'):
         error = None
@@ -84,6 +109,10 @@ def _summary(row, ts):
             artifact = None
     summary = dict(id=row['id'], status=status, created=row['created'], finished=finished, error=error,
                    artifact=artifact)
+    if _active_claim(row, ts) and {'progress', 'progress_at'} <= set(row.keys()):
+        value, received = _stored_progress(row['progress']), row['progress_at']
+        if value is not None and type(received) is int and row['claimed'] <= received <= ts:
+            summary.update(progress=value, progress_at=received)
     raw = row['timeline']
     if type(raw) is str and len(raw) <= 4096 and status in ERRORS:
         try:
@@ -134,7 +163,8 @@ def listing(db, data):
         conditions.append('j.seq<?')
         args.append(before)
     records = db.execute('SELECT j.seq,j.id,j.node,n.name AS node_name,j.target,j.uuid,j.allow_stop,'
-                         'j.status,j.created,j.expires,j.claimed,j.finished,j.error,j.artifact,j.timeline '
+                         'j.status,j.created,j.expires,j.claimed,j.finished,j.error,j.artifact,j.timeline,'
+                         'j.progress,j.progress_at '
                          'FROM remote_backup_jobs j JOIN nodes n ON n.id=j.node WHERE ' +
                          ' AND '.join(conditions) + ' ORDER BY j.seq DESC LIMIT ?', (*args, limit + 1)).fetchall()
     rows = [dict(seq=row['seq'], node=row['node'], node_name=row['node_name'], target=row['target'],
@@ -231,6 +261,35 @@ def result(db, token, data):
                    (status, ts, error, artifact, job))
     else:
         s.require((row['status'], row['error'], row['artifact']) == (status, error, artifact))
+    return {'ok': True}
+
+
+def record_progress(db, token, data):
+    """Called under the existing write transaction; never maintain or dispatch jobs."""
+    s.require(type(data) is dict and data.keys() == {'id', 'progress'})
+    ident = control.identity(data['id'])
+    s.require(ident)
+    value = validate_backup_progress(data['progress'])
+    encoded = json.dumps(value, sort_keys=True, separators=(',', ':'))
+    s.require(len(encoded.encode('utf-8')) <= PROGRESS_MAX_BYTES)
+    node = _authenticated_node(db, token)
+    row = db.execute('SELECT * FROM remote_backup_jobs WHERE node=? AND id=?', (node['id'], ident)).fetchone()
+    if not row:
+        raise s.Denied
+    ts = s.now()
+    s.require(_active_claim(row, ts), '备份任务不在活动领取窗口内')
+    if row['progress'] is not None:
+        previous = _stored_progress(row['progress'])
+        s.require(previous is not None, '已保存的备份进度无效')
+        if value['seq'] < previous['seq']:
+            return {'ok': True}
+        if value['seq'] == previous['seq']:
+            s.require(value == previous, '相同序号的备份进度不能替换')
+            return {'ok': True}
+        s.require(TIMELINE_PHASES.index(value['phase']) >= TIMELINE_PHASES.index(previous['phase']) and
+                  value['elapsed_ms'] >= previous['elapsed_ms'], '备份进度不能倒退')
+    db.execute('UPDATE remote_backup_jobs SET progress=?,progress_at=? WHERE node=? AND id=?',
+               (encoded, ts, node['id'], ident))
     return {'ok': True}
 
 

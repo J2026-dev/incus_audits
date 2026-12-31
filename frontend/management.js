@@ -3,7 +3,7 @@
 export function createManagementViews({api, showDetail, hasPermission, getState,
   escapeHTML: esc, formatDate: date, formatBytes: bytes, renderBackupSummary}) {
   const $ = selector => document.querySelector(selector);
-  const statuses = {pending:"待领取", claimed:"已领取 · 阶段未确认", succeeded:"被控确认成功",
+  const statuses = {pending:"待领取", claimed:"已领取 · 结果待确认", succeeded:"被控确认成功",
     failed:"失败", uncertain:"结果未确认", expired:"未领取已过期"};
   const healthLabels = {ok:"检查通过", warn:"需关注", unknown:"未确认", disabled:"未启用"};
   const safeTime = ts => Number.isSafeInteger(ts) && ts > 0 ? esc(date(ts)) : "—";
@@ -74,6 +74,7 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
           (data.next_before !== null && (!Number.isSafeInteger(data.next_before) || data.next_before < 1)))
         throw Error("主控未提供有效的备份任务历史，请确认已更新主控。");
       panel.rows = data.rows;
+      panel.snapshotAt = data.generated_at;
       panel.innerHTML = `<small>查询于 ${safeTime(data.generated_at)} · 每页最多 ${query.limit} 条 · ${query.before ? "后续页" : "第一页"}</small>
         <div class="management-history-list">${data.rows.map((row, index) => `<article class="management-history-card"><div class="row"><b>${esc(row.node_name)} · ${esc(row.target)}</b><div class="spacer"></div>
           ${badge(statuses[row.status] || "状态未知", ["failed","uncertain","expired"].includes(row.status) ? "warn" : row.status === "succeeded" ? "ok" : "unknown")}</div>
@@ -110,8 +111,8 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
       if (!row) return true;
       if (action === "backupHistoryOnly") await openHistory({node:row.node, target:row.target, uuid:row.uuid});
       else showDetail("备份任务回执", `${row.node_name} · ${row.target}`,
-        `${button("返回任务历史", "backupHistoryBack")}<p>实例 UUID：${esc(row.uuid)}</p><p>领取时间：${safeTime(row.claimed)}</p>${renderBackupSummary(row)}
-        <p class="note">已领取不代表正在停机或上传；阶段时间线是可选的最终回执元数据，可能晚于任务终态送达，不是实时进度。归档信息与阶段确认由被控报告，并非远端对象或可恢复性的独立验证。网页恢复尚未开放。</p>`, {readOnly:true});
+        `${button("返回任务历史", "backupHistoryBack")}<p>实例 UUID：${esc(row.uuid)}</p><p>领取时间：${safeTime(row.claimed)}</p>${renderBackupSummary(row, {snapshotAt:$("#backup-history-view").snapshotAt})}
+        <p class="note">已领取不代表正在停机或上传；最近阶段观测仅为查询快照，窗口保留旧数据不保证实时连接。阶段时间线是可选的最终回执元数据，可能晚于任务终态送达。归档信息与阶段确认由被控报告，并非远端对象或可恢复性的独立验证。网页恢复尚未开放。</p>`, {readOnly:true});
     } else if (action === "instanceBackupHistory") return false; // The owning page resolves the live instance identity.
     else return false;
     return true;

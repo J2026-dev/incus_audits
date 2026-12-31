@@ -4,6 +4,22 @@
 
 状态：`[x]` 已实现并至少有本地验证；`[ ]` 待完成或仅有设计；实机验收单独标记，不以合成结果替代。严重性：P0 安全/错误处置，P1 准确性/可解释性，P2 体验/扩展。
 
+## 本轮：progress 与 Agent 自动更新安全边界（本地验收完成，实机待办）
+
+以下依据工作区 `backup_status.py`、`audit/remote_backup.py`、`agent_backup.py`、`remote_backup_worker.py`、`agent_update.py` 和安装/维护入口记录代码边界；本地离线、独立 PostgreSQL 和替身浏览器回归结果见 [VALIDATION](VALIDATION.md)，不能替代目标环境实机验收。协议细节见 [API](API.md#活动任务阶段观测非百分比非心跳)，备份协作见 [BACKUP_DESIGN](BACKUP_DESIGN.md#本轮代码边界agent-自动更新与备份互斥)。
+
+代码中的 progress 约束：Agent-only Bearer、同节点活动 `claimed`、未结束且领取后不足 52 小时；严格五字段 `version/seq/phase/status/elapsed_ms`，无凭据或自由文本。每任务只保存最新不超过 1024 字节的观测和服务器接收时间。小序号只确认忽略，同序号仅同值幂等且不刷新时间；大序号的阶段/累计耗时倒退才拒绝。52 小时为接收窗口，网页 120 秒提示为观测新鲜度，两者都不证明真实当前状态。progress 不续期、不更新心跳、不改结果；发送线程有界可丢弃，不等待网络完成再恢复容器。终态 result 与其后可选 timeline 独立，缺失不得推造，上传确认仍不等于可恢复。
+
+代码中的更新约束：默认关闭且升级保留选择；交互确认 `ENABLE AGENT AUTO UPDATE` 表示信任固定官方 GitHub main 的未来代码以 root 执行，当前没有独立发布签名。root/0700 配置目录、0600 配置文件；固定官方、干净 main、快进、相同 major.minor 且版本不降级。备份忙则 defer，停止/未启用服务与手动/自动封禁控制授权均阻止自动更新，不自动撤权或启动服务。共享维护锁覆盖安装及回退，内部安装器继承同一 FD 9，并验证 inode、root/0600、普通文件和单硬链接；不授予 Docker 采样器 Docker socket。
+
+更新先快照再修改，持久 `in_progress` 防止崩溃后悄悄再试；`update_failed/rollback_failed/needs_review` 熔断，遗留 `in_progress` 转 `needs_review`。回退依赖原子 rename，安装前 `ensure_atomic_rollback` 要求 `BASE`、`BASE.parent`、`STATE_DIR/rollback` 与 `STATE_DIR/rollback/runtime` 的 `st_dev` 相同；不满足的跨文件系统或分区布局不支持自动更新，在调用安装器前拒绝。人工核验后 root 再 enable，不把回退尝试当作成功恢复；无人值守不得补装环境、修改 DNS、重新配对或启动未启用服务。源码暂不可用和条件不满足的 defer 不等于已经执行安装。服务 stdout/stderr 为 null；本机 JSON 状态只保存固定枚举、提交 ID 和 UTC 秒，不回显子进程输出。**本机 probe 通过不代表主控收到新心跳，不构成部署端到端验收。**
+
+- [x] 在隔离 Linux/SQLite/PostgreSQL 分别记录鉴权、跨节点、终态/52 小时边界、重复/乱序/倒退、1 KiB 与严格类型的实际运行结果；确认 progress 不改变心跳、就绪、任务结果或审计归档范围。
+- [x] 合成断网、旧端点、畸形确认、发送线程失败及结果先到/在途观测后到：确认安全恢复不等待遥测，不重放业务操作，最终时间线仍独立；前端缺失/过期/未来时间及手动刷新保持未知语义。
+- [x] native/Docker 模拟安装及升级（仅临时文件与命令替身）：缺失/错误/符号链接/硬链接 FD 9、备份占锁、服务停止/未启用、控制授权、跨系列/降级/脏源码/非快进；核对配对、本机权限、DNS、timer 选择及 revision 保留。
+- [x] 通过合成安装器执行安装失败、超时/中断、配置变化、probe 失败与回退失败演练；确认熔断不自动重试，人工核验后才能重新 enable，卸载/停用不会中断备份恢复。
+- [ ] 新主控/被控滚动升级与实际部署验收单独记录：本机 probe 和主控认证接受更新后新心跳分别取证。既有版本基线、合成测试或代码审阅不能替代本轮结果，专用外部业务 WebDAV 与归档恢复验证仍另行进行。
+
 ## 本轮：最终备份时间线的隔离边界
 
 - [x] 单调时钟和记录器完全为可选遥测，故障不打断安全 finally、不授予启动权限、不重放停机/快照/导出/上传；七阶段顺序、52 小时边界和中断/清理失败有合成回归。

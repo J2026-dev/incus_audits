@@ -32,7 +32,8 @@ from audit import VERSION, administrators, operations, auth, control, inspection
 # an empty string disables forwarding trust. Never publish API port 9786.
 DEFAULT_PROXY_CIDRS = '127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7'
 AGENT_ROUTES = frozenset(('/api/v1/enroll', '/api/v1/report', '/api/v1/control/result', '/api/v1/inspection/result',
-                          '/api/v1/backup/claim', '/api/v1/backup/result', '/api/v1/backup/timeline'))
+                          '/api/v1/backup/claim', '/api/v1/backup/result', '/api/v1/backup/timeline',
+                          '/api/v1/backup/progress'))
 
 # Every browser POST other than login/logout has an explicit policy. None
 # means read-only monitoring. The Agent bearer protocol is separate.
@@ -384,6 +385,8 @@ class Handler(BaseHTTPRequestHandler):
                     operations.preserve_result(db, s.now(), 'backup/request', data['id'])
                 elif path == '/api/v1/backup/timeline':
                     result = remote_backup.record_timeline(db, bearer[7:], data)
+                elif path == '/api/v1/backup/progress':
+                    result = remote_backup.record_progress(db, bearer[7:], data)
                 else:
                     result = inspection.result(db, bearer[7:], data)
                     operations.preserve_result(db, s.now(), 'inspection', data['id'])

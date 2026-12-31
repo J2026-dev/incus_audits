@@ -10,18 +10,23 @@ independent acquisitions. External Incus writers still need coordination.
 import argparse
 from contextlib import contextmanager
 from dataclasses import replace
+import http.client
+import inspect
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import stat
 import sys
 import tempfile
+import threading
+from urllib.parse import urlsplit
 
 import agent
 from agent_backup import BackupTarget, load_config, probe_local_incus, run_backup
 from agent_backup_cli import CONF, CONFIG, PAIR, control_disabled, private_config_slot
-from backup_status import validate_backup_timeline
+from backup_status import validate_backup_progress, validate_backup_timeline
 
 AUTH = CONF / 'remote-backup.json'
 LOCK = CONF / 'backup-maintenance.lock'
@@ -29,6 +34,8 @@ AUTH_LIMIT = 1024
 CLAIM = '/api/v1/backup/claim'
 RESULT = '/api/v1/backup/result'
 TIMELINE = '/api/v1/backup/timeline'
+PROGRESS = '/api/v1/backup/progress'
+PROGRESS_TIMEOUT = 2
 CONSENT = 'AUTHORIZE REMOTE BACKUP'
 JOB_FIELDS = {'id', 'target', 'uuid', 'allow_stop'}
 OBJECT_NAME = re.compile(r'ia-backup-[0-9a-f]{64}\.tar\.gz')
@@ -170,6 +177,118 @@ def _post(pair, path, data):
     return agent.post(pair['url'], path, pair['token'], data)
 
 
+def _post_progress(pair, data):
+    """One short, bounded-response request; no redirects, retries or diagnostics.
+
+    Separate from agent.post so the sampler's legacy call/timeout is unchanged.
+    This runs only in the disposable daemon, never in lifecycle/safety code.
+    """
+    url = pair['url']
+    if (type(url) is not str or not url or not url.isprintable() or
+            any(c.isspace() for c in url) or any(c in url for c in ('?', '#', '\\'))):
+        raise ValueError('Invalid progress origin')
+    dest = urlsplit(url)
+    if (not dest.hostname or dest.username is not None or dest.password is not None or
+            dest.path not in ('', '/') or
+            not re.fullmatch(r'(?:\[[0-9a-fA-F:.]+\]|[^:\[\]@%]+)(?::[0-9]+)?', dest.netloc)):
+        raise ValueError('Invalid progress origin')
+    port = dest.port
+    if port == 0 or (dest.scheme != 'https' and not
+                    (dest.scheme == 'http' and dest.hostname in ('127.0.0.1', 'localhost', '::1'))):
+        raise ValueError('Invalid progress origin')
+    cls = http.client.HTTPSConnection if dest.scheme == 'https' else http.client.HTTPConnection
+    conn = cls(dest.hostname, port, timeout=PROGRESS_TIMEOUT)
+    try:
+        conn.request('POST', PROGRESS, json.dumps(data, separators=(',', ':')).encode('ascii'),
+                     {'Authorization': 'Bearer ' + pair['token'], 'Content-Type': 'application/json'})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError('Progress unconfirmed')
+        body = response.read(1025)
+        if len(body) > 1024:
+            raise ValueError('Progress unconfirmed')
+        return json.loads(body)
+    finally:
+        conn.close()
+
+
+class _ProgressSender:
+    """One in-flight request and at most one waiting event; never join or replay."""
+
+    def __init__(self, pair, ident):
+        self.pair, self.ident = dict(pair), ident
+        self.pending = queue.Queue(maxsize=1)
+        self.stopped = threading.Event()
+        # Start before entering run_backup, so observer/safety callbacks only
+        # offer to the single slot and never wait for thread startup.
+        self.thread = threading.Thread(target=self._send, name='backup-progress', daemon=True)
+        try:
+            self.thread.start()
+        except BaseException:
+            self.close()
+            raise
+
+    def offer(self, raw):
+        try:
+            if self.stopped.is_set():
+                return
+            value = validate_backup_progress(raw)
+            try:
+                self.pending.put_nowait(value)
+            except queue.Full:
+                try:
+                    self.pending.get_nowait()
+                except queue.Empty:
+                    pass
+                self.pending.put_nowait(value)
+        except BaseException:
+            self.close()
+
+    def close(self):
+        # A request already in flight may finish later. The controller rejects
+        # observations after result/expiry; queued observations are discarded.
+        try:
+            self.stopped.set()
+            try:
+                self.pending.get_nowait()
+            except queue.Empty:
+                pass
+        except BaseException:
+            pass
+
+    def _send(self):
+        try:
+            while not self.stopped.is_set():
+                try:
+                    value = self.pending.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if self.stopped.is_set():
+                    return
+                acknowledgment = _post_progress(self.pair, dict(id=self.ident, progress=value))
+                if (type(acknowledgment) is not dict or acknowledgment.keys() != {'ok'} or
+                        acknowledgment['ok'] is not True):
+                    return
+        except BaseException:
+            pass  # First unsupported/error response permanently disables this run.
+        finally:
+            self.close()
+
+
+def _run_observed_backup(config, target, *, allow_stop, incus_socket, observer):
+    # Explicit capability detection also keeps older/opaque engine adapters
+    # compatible. Never retry a call after TypeError: it may have had effects.
+    kwargs = dict(allow_stop=allow_stop, incus_socket=incus_socket)
+    try:
+        parameter = inspect.signature(run_backup).parameters.get('observer')
+        if parameter is not None and parameter.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+            kwargs['observer'] = observer
+    except BaseException:
+        pass
+    return run_backup(config, target, **kwargs)
+
+
 def _worker_once():
     # Called with the maintenance lock. Do not make a network request when
     # opted out, busy or misconfigured; stale readiness expires server-side.
@@ -223,8 +342,22 @@ def _worker_once():
     except Exception:
         payload = dict(id=ident, status='failed', error='preflight')
     else:
+        sender = None
         try:
-            outcome = run_backup(exec_config, target, allow_stop=allow_stop, incus_socket=socket_path)
+            sender = _ProgressSender(pair, ident)
+        except BaseException:
+            pass
+        try:
+            try:
+                outcome = _run_observed_backup(exec_config, target, allow_stop=allow_stop,
+                                               incus_socket=socket_path,
+                                               observer=sender.offer if sender is not None else None)
+            finally:
+                if sender is not None:
+                    try:
+                        sender.close()
+                    except BaseException:
+                        pass
             payload = _outcome(ident, outcome)
             # Observational metadata must never alter the backup's outcome or
             # make an older controller reject its legacy final result.

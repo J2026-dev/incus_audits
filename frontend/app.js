@@ -1150,7 +1150,7 @@ function showDetail(title, subtitle, body, options) {
 }
 const managementViews = createManagementViews({api, showDetail, hasPermission, getState:() => state,
   escapeHTML:esc, formatDate:date, formatBytes:bytes,
-  renderBackupSummary:row => remoteBackupSummary(row, {historical:true})});
+  renderBackupSummary:(row, options) => remoteBackupSummary(row, {...options, historical:true})});
 const cdnNames = {cloudflare:"Cloudflare", fastly:"Fastly", cloudfront:"Amazon CloudFront", akamai:"Akamai"};
 const cdnLabel = loc => cdnNames[loc.cdn] || loc.cdn;
 const regions = typeof Intl.DisplayNames === "function" ? new Intl.DisplayNames(["zh-CN"], {type:"region"}) : null;
@@ -1350,6 +1350,52 @@ function remoteBackupElapsed(ms) {
   const seconds = ms % 60000 / 1000;
   return `${hours ? hours + "小时 " : ""}${minutes ? minutes + "分 " : ""}${seconds || !hours && !minutes ? seconds + "秒" : ""}`.trim();
 }
+const remoteBackupProgressStatuses = {
+  running: ["执行中（被控报告）", "gray"], confirmed: ["已确认（被控报告）", "gray"],
+  skipped: ["已跳过（被控报告）", "gray"], failed: ["失败（被控报告）", "warn"],
+  uncertain: ["不确定（被控报告）", "warn"],
+};
+function validRemoteBackupProgress(progress) {
+  const keys = ["version", "seq", "phase", "status", "elapsed_ms"];
+  return progress !== null && typeof progress === "object" && !Array.isArray(progress) &&
+    Object.keys(progress).length === keys.length && keys.every(key => Object.hasOwn(progress, key)) &&
+    progress.version === 1 && Number.isSafeInteger(progress.seq) && progress.seq >= 1 && progress.seq <= 64 &&
+    typeof progress.phase === "string" && remoteBackupPhases.some(([phase]) => phase === progress.phase) &&
+    typeof progress.status === "string" && Object.hasOwn(remoteBackupProgressStatuses, progress.status) &&
+    Number.isSafeInteger(progress.elapsed_ms) && progress.elapsed_ms >= 0 && progress.elapsed_ms <= 187200000 &&
+    (progress.status !== "skipped" || ["stop", "recovery", "cleanup"].includes(progress.phase));
+}
+function remoteBackupObservation(summary, {snapshotAt, historical}) {
+  if (summary.status !== "claimed") return "";
+  const progress = summary.progress, valid = validRemoteBackupProgress(progress);
+  const snapshotNote = `窗口保留的是查询快照，不保证实时连接；${historical ? "请返回任务历史手动刷新以读取新报告。" : "请使用“刷新备份状态”读取新报告。"}`;
+  if (!valid) return `<section class="remote-backup-observation" aria-label="阶段观测提示">
+    <b>尚未收到有效阶段观测</b><small>${progress == null ?
+      "尚未收到阶段观测：可能为旧版 Agent 未提供或字段缺失。" :
+      "阶段观测格式无效或版本不受支持，未采用其中的阶段、状态或耗时。"}已领取不能用于推断当前阶段。</small>
+    <small>${snapshotNote}</small></section>`;
+  // Compare controller timestamps only. No browser-clock extrapolation, timer,
+  // inferred phases or locally accumulated elapsed time belongs in this view.
+  const validTime = value => Number.isSafeInteger(value) && value > 0 && value <= 8640000000000;
+  const received = validTime(summary.progress_at), queried = validTime(snapshotAt);
+  const age = received && queried ? snapshotAt - summary.progress_at : null;
+  const freshness = age === null ? "无法判断是否过期：服务器接收时间或查询时间缺失、无效。" :
+    age < 0 ? "接收时间晚于本次查询，时序异常；当前阶段需核实。" :
+    age > 120 ? `观测已过期（本次查询距接收 ${remoteBackupElapsed(age * 1000)}）；当前阶段需重新核实。` :
+    `本次查询时尚未过期（距接收 ${remoteBackupElapsed(age * 1000)}）。`;
+  const [label, tone] = remoteBackupProgressStatuses[progress.status];
+  const title = remoteBackupPhases.find(([phase]) => phase === progress.phase)[1];
+  return `<section class="remote-backup-observation" aria-label="最近阶段观测">
+    <div class="row"><b>最近阶段观测</b>${tag(label, tone)}</div>
+    <dl><div><dt>报告阶段</dt><dd>${esc(title)}</dd></div>
+      <div><dt>被控相对耗时</dt><dd>${esc(remoteBackupElapsed(progress.elapsed_ms))}<small>自本次备份开始起，由被控报告；不是本阶段耗时。</small></dd></div>
+      <div><dt>服务器接收时间</dt><dd>${received ? esc(date(summary.progress_at)) : "未提供有效时间"}</dd></div>
+      <div><dt>本次查询服务器时间</dt><dd>${queried ? esc(date(snapshotAt)) : "未提供有效时间"}</dd></div></dl>
+    <small class="${age === null || age < 0 || age > 120 ? "control-error" : ""}">${esc(freshness)}</small>
+    <small>按本次查询时间判断，超过 120 秒标为过期；过期不代表任务失败。${snapshotNote}</small>
+    <small>这是单次阶段观测，不是完成百分比或已完成备份；其他阶段未知。阶段确认不等于任务成功，上传确认不等于已验证可恢复。</small>
+  </section>`;
+}
 function validRemoteBackupTimeline(timeline, outcome) {
   // Match the strict final-metadata contract, including outcome consistency.
   // Validation can reject a receipt; it must never manufacture stage outcomes.
@@ -1401,7 +1447,7 @@ function remoteBackupTimeline(timeline, outcome) {
     <small>阶段状态仅为被控报告。上传确认不等于已验证可恢复；恢复原状态不等于当前仍在运行，也不是从归档还原。</small>
   </section>`;
 }
-function remoteBackupSummary(summary, {historical = false} = {}) {
+function remoteBackupSummary(summary, {historical = false, snapshotAt = historical ? null : state?.ts} = {}) {
   if (!summary) return "<small>暂无远程备份请求记录。</small>";
   const [label, tone] = Object.hasOwn(remoteBackupStatuses, summary.status) ? remoteBackupStatuses[summary.status] : ["状态未知", "warn"];
   const artifact = summary.status === "succeeded" ? summary.artifact : null;
@@ -1417,6 +1463,7 @@ function remoteBackupSummary(summary, {historical = false} = {}) {
       ${Number.isSafeInteger(artifact.size_bytes) && artifact.size_bytes >= 0 ? `<small>归档大小：${artifact.size_bytes.toLocaleString()} 字节</small>` : ""}
       ${typeof artifact.sha256 === "string" && /^[0-9a-f]{64}$/i.test(artifact.sha256) ? `<div><small>SHA-256</small>${commandBox(esc(artifact.sha256), "remote-backup-sha256")}</div>` : ""}
       <small>此记录不代表归档已验证可恢复。</small></div>` : ""}
+    ${remoteBackupObservation(summary, {snapshotAt, historical})}
     ${remoteBackupTimeline(summary.timeline, summary.status)}</div>`;
 }
 function remoteBackupPanel(n, r, i) {

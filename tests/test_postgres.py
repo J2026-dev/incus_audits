@@ -186,6 +186,8 @@ class PostgreSQL(unittest.TestCase):
             db.execute('ALTER TABLE outbox DROP COLUMN kind')
             db.execute('ALTER TABLE events DROP COLUMN end_reason')
             db.execute('ALTER TABLE remote_backup_jobs DROP COLUMN timeline')
+            db.execute('ALTER TABLE remote_backup_jobs DROP COLUMN progress')
+            db.execute('ALTER TABLE remote_backup_jobs DROP COLUMN progress_at')
         s.init(None)
         with s.connect(None, True) as db:
             self.assertEqual(db.execute('SELECT current_database()').fetchone()[0], 'ia_test')
@@ -626,6 +628,45 @@ class PostgreSQL(unittest.TestCase):
             self.assertIsNone(second['next_before'])
             self.assertEqual(db.execute("SELECT count(*) FROM remote_backup_jobs WHERE status='pending'").fetchone()[0], 7)
             self.assertEqual(db.execute('SELECT count(*) FROM remote_backup_jobs WHERE finished IS NOT NULL').fetchone()[0], 0)
+
+    def test_backup_progress_concurrent_sequences_and_terminal_isolation(self):
+        self.seed_control()
+        job = str(uuid4())
+        with s.connect(None, True) as db:
+            db.execute('INSERT INTO remote_backup_jobs('
+                       'id,node,target,uuid,allow_stop,status,created,expires,claimed) '
+                       "VALUES(?,?,?,?,?,'claimed',?,?,?)",
+                       (job, 1, 'p/ct', self.instance['uuid'], 0, self.ts - 20,
+                        self.ts + 300, self.ts - 10))
+        gate = Barrier(4)
+
+        def write(seq):
+            gate.wait(timeout=8)
+            value = dict(version=1, seq=seq, phase='export', status='running', elapsed_ms=seq)
+            with s.connect(None, True) as db:
+                return remote_backup.record_progress(db, self.token, dict(id=job, progress=value))
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(list(pool.map(write, (2, 4, 1, 3))), [{'ok': True}] * 4)
+        s.init(None)  # Nullable-column migrations remain idempotent with observations.
+        query = dict(node=1, target='p/ct', uuid=self.instance['uuid'], status='', hours=24, before=None, limit=25)
+        value = dict(version=1, seq=4, phase='export', status='running', elapsed_ms=4)
+        with s.connect(None) as db:
+            row, = remote_backup.listing(db, query)['rows']
+            self.assertEqual(row['progress'], value)
+            self.assertEqual(row['progress_at'], self.ts)
+        with s.connect(None, True) as db:
+            self.assertEqual(remote_backup.record_progress(db, self.token, dict(id=job, progress=value)), {'ok': True})
+            with self.assertRaises(ValueError):
+                remote_backup.record_progress(db, self.token, dict(id=job, progress=value | {'elapsed_ms': 5}))
+            remote_backup.result(db, self.token, dict(id=job, status='failed', error='backup_failed'))
+            with self.assertRaises(ValueError):
+                remote_backup.record_progress(db, self.token, dict(id=job, progress=value))
+        with s.connect(None) as db:
+            row, = remote_backup.listing(db, query)['rows']
+            self.assertEqual(row['status'], 'failed')
+            self.assertNotIn('progress', row)
+            self.assertNotIn('progress_at', row)
 
     def test_final_backup_timeline_concurrent_attachment_and_readonly_history(self):
         self.seed_control()

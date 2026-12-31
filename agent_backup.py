@@ -125,7 +125,7 @@ class _BackupTimeline:
     PHASES = ('preflight', 'stop', 'snapshot', 'export', 'recovery', 'upload', 'cleanup')
     MAX_MS = 52 * 60 * 60 * 1000
 
-    def __init__(self):
+    def __init__(self, observer=None):
         self.valid = True
         self.origin = time.monotonic_ns()
         if type(self.origin) is not int:
@@ -133,6 +133,8 @@ class _BackupTimeline:
         self.previous = self.origin
         self.active = None
         self.last = -1
+        self.observer = observer
+        self.seq = 0
         self.rows = [dict(phase=phase, status='not_attempted', started_ms=None, finished_ms=None)
                      for phase in self.PHASES]
 
@@ -150,7 +152,8 @@ class _BackupTimeline:
         if status == 'skipped' and row['status'] != 'not_attempted':
             return
         now = self._offset()
-        if row['status'] == 'not_attempted':
+        starting = row['status'] == 'not_attempted'
+        if starting:
             if index <= self.last:
                 raise ValueError()
             self._close(now)
@@ -161,11 +164,25 @@ class _BackupTimeline:
                 raise ValueError()
             row.update(status=status, finished_ms=now)
         self.active = index if status == 'uncertain' else None
+        self._emit(phase, 'running' if starting and status == 'uncertain' else status, now)
+
+    def _emit(self, phase, status, elapsed):
+        # Observers receive fixed metadata only. Their own failures (including
+        # process-control exceptions) must not invalidate the final timeline.
+        try:
+            if self.observer is not None and self.seq < 64:
+                self.seq += 1
+                self.observer(dict(version=1, seq=self.seq, phase=phase,
+                                   status=status, elapsed_ms=elapsed))
+        except BaseException:
+            self.observer = None
 
     def _close(self, now):
         if self.active is not None:
-            self.rows[self.active]['finished_ms'] = now
+            row = self.rows[self.active]
+            row['finished_ms'] = now
             self.active = None
+            self._emit(row['phase'], 'uncertain', now)
 
     def fail_preflight(self):
         if self.active == 0:
@@ -780,18 +797,21 @@ def _work(config, target, result, directory, dav, *, allow_stop=True, incus_sock
 
 
 def run_backup(config: BackupConfig, target: BackupTarget, *, allow_stop: bool = True,
-               incus_socket: str | None = None) -> BackupResult:
+               incus_socket: str | None = None, observer=None) -> BackupResult:
     """Run exactly one explicit backup. Never raise raw operational exceptions.
 
     Caller sets the two in-memory maintenance flags only after establishing
     exclusion. Caller must have exclusive maintenance access and treat uncertain results
     as manual reconciliation, not retry instructions. A SIGKILL/host crash cannot
     return a result or guarantee restart; inspect the host before doing anything.
+    Optional observer(progress) is synchronous and must return promptly (e.g.
+    a nonblocking queue offer). It grants no permissions and must never do I/O
+    on this thread. Observer faults disable only further live observations.
     """
     result = BackupResult()
     timeline = None
     try:
-        timeline = _BackupTimeline()
+        timeline = _BackupTimeline(observer=observer)
     except BaseException:
         pass
     _timeline_call(timeline, 'mark', 'preflight', 'uncertain')

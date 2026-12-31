@@ -663,12 +663,17 @@ class Services:
                         dest.execute('DELETE FROM pairing')
                         dest.execute('DELETE FROM outbox')
                         # A restored snapshot must never replay queued container operations.
-                        for table in ('commands', 'inspection_jobs', 'abuse_observations'):
+                        for table in ('commands', 'inspection_jobs', 'abuse_observations',
+                                      'backup_latest', 'maintenance_holds',
+                                      'remote_backup_jobs', 'remote_backup_workers'):
                             if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                                 dest.execute('DELETE FROM ' + table)
                         if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='abuse_policies'").fetchone():
                             dest.execute('UPDATE abuse_policies SET enabled=0,last_sampled=NULL')
                         dest.commit()
+                        # Rebuild only the export: source freelist pages may
+                        # still contain previously deleted credentials/jobs.
+                        dest.execute('VACUUM')
                         if dest.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                             raise OSError('Snapshot check failed')
                     finally:

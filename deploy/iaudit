@@ -7,8 +7,10 @@ conf=/etc/incus-audits
 export IA_CONF="$conf"
 unit=incus-audits-agent.service
 remote_backup_timer=incus-audits-remote-backup.timer
+agent_update_timer=incus-audits-agent-update.timer
 cmd=${1:-menu}
 if [[ $cmd == probe-install ]]; then
+    [[ $# == 2 && ( $2 == native || $2 == docker ) ]] || { echo '无效的安装探测参数。' >&2; exit 1; }
     mode=$2; cmd=probe
 else
     mode=$(cat "$conf/mode")
@@ -19,6 +21,15 @@ if [[ $cmd == up && ${2:-} == --maintenance-lock-fd ]]; then
     # and start only the sampler, leaving the timer's existing state unchanged.
     [[ $mode == docker && $# == 3 && $3 == 9 ]] || { echo '无效的安装器维护锁参数。' >&2; exit 1; }
     installer_up=yes
+fi
+# Internal descriptors are accepted only by the exact installer entry point.
+for arg in "${@:2}"; do
+    if [[ $arg == --maintenance-lock-fd* || $arg == --unattended-update* || $arg == --authorized-install* ]]; then
+        [[ $installer_up == yes ]] || { echo '无效的内部维护参数。' >&2; exit 1; }
+    fi
+done
+if [[ $cmd == up && $installer_up == no && $# -gt 1 ]]; then
+    echo '无效的启动参数。' >&2; exit 1
 fi
 if [[ $mode != controller && -s $conf/agent-socket.env ]]; then
     IA_INCUS_SOCKET=$(sed -n 's/^IA_INCUS_SOCKET=//p' "$conf/agent-socket.env")
@@ -42,7 +53,8 @@ controller_compose() {
 # This does not lock external Incus writers; the operator must pause those.
 maintenance_lock() {
     local lock=$conf/backup-maintenance.lock
-    if [[ -L $lock || ( -e $lock && ( ! -f $lock || $(stat -c '%u:%a:%h' -- "$lock") != 0:600:1 ) ) ]]; then
+    if [[ -L $conf || ! -d $conf || $(stat -c '%u:%a' -- "$conf") != 0:700 ||
+          -L $lock || ( -e $lock && ( ! -f $lock || $(stat -c '%u:%a:%h' -- "$lock") != 0:600:1 ) ) ]]; then
         echo '维护锁路径不安全。' >&2; exit 1
     fi
     command -v flock >/dev/null || { echo '维护命令需要 util-linux 中的 flock。' >&2; exit 1; }
@@ -52,6 +64,7 @@ maintenance_lock() {
         exec 9>>"$lock"
     fi
     flock -n 9 || { echo '已有容器备份或授权维护任务，请等待完成。' >&2; exit 1; }
+    [[ /proc/$$/fd/9 -ef $lock ]] || { echo '维护锁路径已变化。' >&2; exit 1; }
 }
 pause_remote_backup() {
     # Stop only the timer, never a worker that may be recovering a guest.
@@ -102,6 +115,7 @@ if [[ $cmd == menu ]]; then
         echo '19 容器备份配置   20 容器备份   21 容器备份状态   22 删除独立备份配置'
         if [[ $mode == docker ]]; then echo '23 启用日志容量元数据   24 停用日志容量元数据'; fi
         echo '25 授权远程容器备份   26 撤销远程容器备份授权'
+        echo '27 自动更新状态   28 启用自动更新   29 停用自动更新'
     fi
     read -rp '请选择 [1]: ' choice
     case $choice in
@@ -111,7 +125,8 @@ if [[ $cmd == menu ]]; then
         17) cmd=auto-ban-enable;; 18) cmd=auto-ban-disable;; 19) cmd=container-backup-config;;
         20) cmd=container-backup;; 21) cmd=container-backup-status;; 22) cmd=container-backup-disable;;
         23) cmd=storage-meta-enable;; 24) cmd=storage-meta-disable;;
-        25) cmd=remote-backup-enable;; 26) cmd=remote-backup-disable;; *) exit 1;;
+        25) cmd=remote-backup-enable;; 26) cmd=remote-backup-disable;;
+        27) cmd=agent-update-status;; 28) cmd=agent-update-enable;; 29) cmd=agent-update-disable;; *) exit 1;;
     esac
 fi
 if [[ $cmd == logs && $mode != controller ]]; then
@@ -119,6 +134,15 @@ if [[ $cmd == logs && $mode != controller ]]; then
     exit 0
 fi
 case $cmd in
+    agent-update-status|agent-update-enable|agent-update-disable)
+        [[ $mode == docker || $mode == native ]] || { echo '该命令仅限被控宿主机'; exit 1; }
+        [[ $# -le 1 ]] || { echo "用法：sudo iaudit $cmd" >&2; exit 1; }
+        if [[ $cmd == agent-update-status ]]; then
+            python3 -B agent_update.py status
+        else
+            maintenance_lock
+            python3 -B agent_update.py "${cmd#agent-update-}" --maintenance-lock-fd 9
+        fi;;
     start|up|stop|restart|status|logs)
         if [[ $mode != controller && $cmd != status && $cmd != logs ]]; then
             if [[ $installer_up == yes ]]; then
@@ -148,6 +172,8 @@ case $cmd in
                     if [[ $mode == controller ]]; then
                         "${dc[@]}" up -d --wait postgres
                         "${dc[@]}" up --build -d --force-recreate --wait --wait-timeout 150 --no-deps api frontend
+                    elif [[ $installer_up == yes ]]; then
+                        "${dc[@]}" up -d --force-recreate --wait --wait-timeout 150 --no-deps agent
                     else
                         "${dc[@]}" up -d --force-recreate --wait --wait-timeout 150
                     fi;;
@@ -266,6 +292,12 @@ case $cmd in
         else
             read -rp '移除本机 Agent 服务、远程备份授权、配对令牌和快捷命令，保留源码、Docker 与 Incus。输入 REMOVE 确认：' confirm
             [[ $confirm == REMOVE ]] || exit 1
+            # Disable the timer under the shared lock; never stop a backup worker.
+            python3 -B agent_update.py disable --maintenance-lock-fd 9
+            if [[ -f /etc/systemd/system/$agent_update_timer ]]; then
+                systemctl disable --now "$agent_update_timer"
+            fi
+            rm -f -- /etc/systemd/system/incus-audits-agent-update.{service,timer}
             withdraw_remote_backup
             rm -f -- /etc/systemd/system/incus-audits-remote-backup.{service,timer}
             if [[ $mode == docker ]]; then
@@ -374,6 +406,7 @@ PY
         echo '仅被控: iaudit container-backup-config | container-backup-status | container-backup [项目 容器 UUID] | container-backup-disable'
         echo '仅被控手动发布: sudo iaudit container-backup-publish-status | container-backup-unpublish-status'
         echo '仅被控: sudo iaudit remote-backup-enable | remote-backup-disable（默认关闭，启用需本机确认）'
+        echo '仅被控: sudo iaudit agent-update-status | agent-update-enable | agent-update-disable（默认关闭，启用需信任官方 GitHub main 的 root 代码）'
         echo 'Docker 被控: iaudit storage-meta-enable | storage-meta-disable'
         echo '仅主控: iaudit config | iaudit passwd [用户名] | iaudit backup | iaudit dav | iaudit restore [/绝对路径.dump]'
         exit 1;;

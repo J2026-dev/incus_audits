@@ -94,7 +94,9 @@ async function main() {
   fs.mkdirSync(OUTPUT,{recursive:true});
   const report={started:new Date().toISOString(),fixtureOnly:true,sourceHashes:hashes(),cases:[]};
   const channel=process.argv.includes('--channel')?process.argv[process.argv.indexOf('--channel')+1]:'chrome';
-  const browser=await chromium.launch(channel==='chromium'?{headless:true}:{channel,headless:true});
+  const browser=await chromium.launch({headless:true,...(channel==='chromium'?{}:{channel}),args:[
+    '--disable-background-networking','--disable-component-update','--disable-domain-reliability','--disable-sync',
+    '--no-first-run','--no-default-browser-check','--host-resolver-rules=MAP * ~NOTFOUND']});
   report.browserVersion=browser.version();
   async function test(name,run,width=1440) {
     const h=await harness(browser,width), result={name,status:'passed'};
@@ -116,6 +118,35 @@ async function main() {
       await h.list.selectOption(MODELS[3]);await expect(h.model).toHaveValue(MODELS[3]);
       await expect(h.list.locator('option')).toHaveCount(4);h.noSave();
     });
+    for(const width of [1440,320])await test('01b-filled-gpt-model-full-list-expanded-'+width,async h=>{
+      const candidates=['gpt-6.1-sol',...MODELS.slice(1)]; // Synthetic IDs, no provider request.
+      h.saved.AI_MODEL=candidates[0];h.modelReply={models:candidates};
+      await h.page.reload();await expect(h.model).toHaveValue('gpt-6.1-sol');
+      await expect(h.page.locator('datalist')).toHaveCount(0);
+      assert.equal(await h.model.getAttribute('list'),null);
+      await h.fetch();await expect(h.picker).toBeVisible();await expect(h.picker).toHaveAttribute('open','');
+      await expect(h.picker.locator('summary')).toHaveText('选择已读取模型（4）');
+      await expect(h.list).toBeVisible();await expect(h.list).toHaveAttribute('size','6');
+      await expect(h.search).toHaveValue('');assert.deepEqual(await h.list.locator('option').allTextContents(),candidates);
+      await expect(h.form.locator('[role=status]')).toContainText('已展开“选择已读取模型”完整列表');
+      await expect(h.form.locator('[role=status]')).not.toContainText('已读取4个模型，可在模型名称中选择或手动输入');
+      await h.model.fill('manual-name-with-no-matching-candidate');
+      assert.deepEqual(await h.list.locator('option').allTextContents(),candidates);
+      await h.search.fill('beta');await expect(h.list.locator('option')).toHaveCount(1);
+      await h.picker.locator('summary').click();await expect(h.picker).not.toHaveAttribute('open','');
+      await h.model.fill('gpt-6.1-sol');await h.fetch();
+      await expect(h.picker).toHaveAttribute('open','');await expect(h.search).toHaveValue('');
+      assert.deepEqual(await h.list.locator('option').allTextContents(),candidates);
+      await h.picker.scrollIntoViewIfNeeded();
+      const geometry=await h.list.evaluate(list=>{
+        const box=list.getBoundingClientRect();return {top:box.top,bottom:box.bottom,
+          options:[...list.options].map(option=>{const rect=option.getBoundingClientRect();
+            return {top:rect.top,bottom:rect.bottom,height:rect.height};})};
+      });
+      assert.equal(geometry.options.length,4);
+      assert.ok(geometry.options.every(option=>option.height>0&&option.top>=geometry.top&&option.bottom<=geometry.bottom),JSON.stringify(geometry));
+      h.noSave();
+    },width);
     await test('02-search-keyboard-enter-and-manual',async h=>{
       await h.fetch();await h.search.fill('BETA');await expect(h.list.locator('option')).toHaveText(['qa-beta']);
       await h.search.press('Enter');h.noSave();

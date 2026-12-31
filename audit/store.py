@@ -95,6 +95,8 @@ def init(path):
                                      ('reports', 'node', 'BIGINT'), ('reports', 'evidence', 'TEXT'),
                                      ('nodes', 'coverage_since', 'BIGINT'), ('nodes', 'management_revision', 'TEXT'),
                                      ('remote_backup_jobs', 'timeline', 'TEXT'),
+                                     ('remote_backup_jobs', 'progress', 'TEXT'),
+                                     ('remote_backup_jobs', 'progress_at', 'BIGINT'),
                                      ('abuse_observations', 'cadence', 'BIGINT'),
                                      ('abuse_observations', 'prior_sampled', 'BIGINT')]:
             columns = db.execute(f'SELECT * FROM {table} LIMIT 0').description

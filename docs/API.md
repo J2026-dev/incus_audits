@@ -243,8 +243,39 @@ PostgreSQL 使用只读、可重复读快照；不新增存储或迁移，不写
 - `POST /backup/request`：管理员会话及同源 `X-Audit: 1`。请求恰含 `{id,target,uuid,confirm,allow_stop}`；`id` 为节点 ID，`confirm` 等于完整 `project/name`，`uuid` 来自当前实例，`allow_stop` 为显式布尔。拒绝演示模式、无近期上报/未就绪节点、身份变更、封禁或允许封禁的实例及同节点冲突作业。请求 300 秒未领取即过期。
 - `POST /backup/claim`：被控 Bearer，`{ready:true}` 更新就绪并一次性领取匹配当前实例的任务，`{ready:false}` 清除就绪。不取消已领取任务。响应为 `{job:null}` 或 `{job:{id,target,uuid,allow_stop}}`；此处 `id` 为任务 UUID。超过 100 秒未报告就绪即失效。回包丢失不会再次投递同一任务。
 - `POST /backup/result`：同一被控 Bearer，`{id,status,error}`；`status:"succeeded"` 要求 `error:null` 并附 `artifact:{object_name,size_bytes,sha256}`。`failed` 仅接受 `preflight` 或 `backup_failed`，`uncertain` 仅接受 `needs_review`。仅允许已领取任务提交，重传必须与已记录结果一致。不存在的任务或其他节点任务不会披露信息；未收到有效回执的任务超时记不确定。
+- `POST /backup/progress`：仅被控 Bearer 的可选阶段观测，正文恰为 `{id,progress}`，只接受同节点仍在活动领取窗口内的任务；网页 Cookie 或 `backup` 权限不能写入。详见下节。
 - `POST /backup/timeline`：同一被控 Bearer 的可选最终阶段元数据，正文恰为 `{id,timeline}`，仅在旧协议 `/backup/result` 已成功确认后单独发送，见下节。普通网页账号不能写入此端点。
-- `GET /dashboard` 的节点含布尔 `remote_backup_ready` 与 `remote_backup_busy`，实例可含最新 `remote_backup:{id,status,created,finished,error,artifact}`，以及可选 `timeline`。不提供归档下载地址或业务 WebDAV 配置；作业表和就绪表不随审计数据库恢复重放。
+- `GET /dashboard` 的节点含布尔 `remote_backup_ready` 与 `remote_backup_busy`，实例可含最新 `remote_backup:{id,status,created,finished,error,artifact}`，以及活动任务可选的 `progress,progress_at`、终态可选的 `timeline`。不提供归档下载地址或业务 WebDAV 配置；作业表和就绪表不随审计数据库恢复重放。
+
+### 活动任务阶段观测（非百分比、非心跳）
+
+完整路径为 `POST /api/v1/backup/progress`，使用当前配对节点的 `Authorization: Bearer ...` 和 JSON 正文。示例：
+
+```json
+{"id":"11111111-1111-4111-8111-111111111111","progress":{"version":1,"seq":4,"phase":"export","status":"running","elapsed_ms":12500}}
+```
+
+`id` 是既有远程备份任务 UUID；`progress` 必须且只能含以下五个字段，不接收自由文本、路径、URL、凭据、业务内容或百分比：
+
+| 字段 | 类型与边界 |
+|---|---|
+| `version` | 整数，固定为 `1`。 |
+| `seq` | 整数 `1..64`，同一任务的观测序号；不是阶段编号或完成比例。 |
+| `phase` | `preflight/stop/snapshot/export/recovery/upload/cleanup`，按此顺序比较。 |
+| `status` | `running/confirmed/skipped/failed/uncertain`；`skipped` 仅限 `stop/recovery/cleanup`。 |
+| `elapsed_ms` | 整数 `0..187200000`，被控单调时钟测得的自本次备份开始起的累计相对毫秒数；不是本阶段耗时或墙钟时间戳。 |
+
+布尔值不视为整数。接收时必须同时满足任务属于当前认证节点、数据库状态仍为 `claimed`、`finished` 为空，以及服务端时间 `0 <= claimed <= now < claimed + 52*3600`。这 **52 小时是任务接收窗口**，不是观测在页面上的新鲜度保证；终态或超窗后即使尚有在途请求也不再接收。进度端点不创建、领取、重试或完成任务，不刷新 Worker 就绪、节点心跳或领取期限，不改变最终结果。
+
+每任务只保存最新一份规范化 `progress` JSON（最多 **1024 UTF-8 字节**）及主控接收时间 `progress_at`（Unix 秒），没有事件流水。顺序处理如下：
+
+- 较小的 `seq` 返回 `{ok:true}` 并忽略；不覆盖记录，也不刷新 `progress_at`。
+- 相同 `seq` 仅在五字段完全一致时幂等返回 `{ok:true}`；内容不同则拒绝，不刷新接收时间。
+- 较大 `seq` 允许跳号，但阶段顺序和 `elapsed_ms` 都不得倒退；倒退或其他字段非法则拒绝。通过后原子替换最新观测及接收时间。
+
+仪表板和历史查询仅在同一活动领取窗口内、元数据合法且 `claimed <= progress_at <= 查询时间` 时投影 `progress,progress_at`；缺失、旧版或坏数据均省略，不能由 `claimed` 推断阶段。网页展示查询快照中的“最近阶段观测”，用主控查询时间与接收时间比较，超过 120 秒标为过期；不使用浏览器时钟累加耗时，不自动推进阶段。尚未过期也只代表最近收到报告，不证明 Worker 存活、任务持续推进或容器的真实当前状态；过期同样不证明任务失败。阶段确认不等于备份成功，上传确认不等于归档已验证可恢复。
+
+Worker 使用独立可丢弃发送线程，至多一份在途请求及一份待发最新观测，连接/套接字超时为 2 秒（不是 DNS 或整个请求的总时长保证）；阶段/安全回调只非阻塞入队。首个失败、不支持端点或非严格 `{ok:true}` 确认即停用本次观测发送，不重试、不重放业务操作，也不等待线程结束。结束时丢弃待发观测；最终结果仍由 `/backup/result` 独立确认，随后才可补发 `/backup/timeline`。旧主控或旧 Worker 缺少此能力时保持原有 claim/result 语义。
 
 ### 最终阶段时间线（非实时进度）
 
@@ -254,7 +285,7 @@ PostgreSQL 使用只读、可重复读快照；不新增存储或迁移，不写
 
 接收要求该任务属于当前认证节点，已经领取且已记录 `succeeded/failed/uncertain` 终态。首份元数据只在服务端终态时间后 **300 秒内**接收；写入后不可替换，同值规范化重传在任务仍保留时幂等。端点不创建、领取、重试任务，不改结果、终态时间、就绪状态或操作记录；单份规范化 JSON 限 4096 字符，无路径、名称、URL、凭据、错误原文或业务内容。
 
-Worker 先发送原有终态，仅收到严格的 `{ok:true}` JSON 对象确认后才尽力补发一次时间线；结果未确认时不补发，也不重试备份或结果。时间线确认同样要求严格的 `{ok:true}`；该补发未确认只记录固定提示，不重新运行备份或改变总体退出结果。新 Worker 对旧主控不支持端点的情况仅记录固定的元数据未确认提示；旧 Worker 不发送此字段仍可使用现有协议。元数据缺失、丢失、时间过窗或格式异常均不从总体结果补造阶段；历史/仪表板仅在字段有效时投影，否则省略。新增 `remote_backup_jobs.timeline` 可空列由启动迁移补齐；随该任务清除，继续随任务表一起排除数据库归档/恢复重放。没有新增后台线程、实时上报、阶段百分比或网页恢复入口。
+Worker 先发送原有终态，仅收到严格的 `{ok:true}` JSON 对象确认后才尽力补发一次时间线；结果未确认时不补发，也不重试备份或结果。时间线确认同样要求严格的 `{ok:true}`；该补发未确认只记录固定提示，不重新运行备份或改变总体退出结果。新 Worker 对旧主控不支持端点的情况仅记录固定的元数据未确认提示；旧 Worker 不发送此字段仍可使用现有协议。元数据缺失、丢失、时间过窗或格式异常均不从总体结果或活动 `progress` 补造阶段；历史/仪表板仅在字段有效时投影，否则省略。新增 `remote_backup_jobs.timeline` 可空列由启动迁移补齐；随该任务清除，继续随任务表一起排除数据库归档/恢复重放。最终时间线与活动观测独立，不提供阶段百分比或网页恢复入口。
 
 ### 容器备份任务历史
 
@@ -273,13 +304,25 @@ Worker 先发送原有终态，仅收到严格的 `{ok:true}` JSON 对象确认�
 | `before` | 首次为 `null`，后续使用 `next_before` 正整数游标；只返回 `seq < before`。 |
 | `limit` | 整数 `1–100`，网页使用 25；按任务 `seq` 倒序，不按创建时间排序。 |
 
-返回 `{generated_at,retention_days:30,rows,next_before}`。每行包含固定字段 `seq,id,node,node_name,target,uuid,allow_stop,status,created,claimed,finished,error,artifact`，可另含上述有效的最终 `timeline`：`id` 为任务 UUID，`node_name` 为当前节点名称；`allow_stop` 是当时请求的布尔停机授权，领取和结束时间可为 `null`。没有下一页时 `next_before:null`；翻页保持筛选条件，刷新从第一页开始，每页有各自的查询时间。
+返回 `{generated_at,retention_days:30,rows,next_before}`。每行包含固定字段 `seq,id,node,node_name,target,uuid,allow_stop,status,created,claimed,finished,error,artifact`，可另含活动任务的 `progress,progress_at` 或上述有效的最终 `timeline`：`id` 为任务 UUID，`node_name` 为当前节点名称；`allow_stop` 是当时请求的布尔停机授权，领取和结束时间可为 `null`。行级 `seq` 是任务分页序号，与 `progress.seq` 的任务内观测序号独立。没有下一页时 `next_before:null`；翻页保持筛选条件，刷新从第一页开始，每页有各自的查询时间。
 
 `pending` 到达领取期限时只读投影为 `expired`，`finished` 为领取截止时间、`error:"not_claimed"`；`claimed` 达到领取后 52 小时仍无有效结果时投影为 `uncertain`，`finished` 为该超时边界、`error:"needs_review"`。筛选、翻页使用同一投影语义，查询不更新任务表、不触发过期维护或删除。`claimed` 不表示正在停机、快照或上传；`succeeded` 是被控确认的完成回执，仍不证明归档可恢复。其他错误仅投影 `preflight/backup_failed/needs_review/not_claimed` 或 `null`，不返回原始异常。
 
 `artifact` 为 `null` 或白名单 `{object_name,size_bytes,sha256}`：对象名须为 `ia-backup-<64 位小写十六进制>.tar.gz`，大小为 `1..2**40` 字节整数，摘要为 64 位小写十六进制；格式不合格或带额外字段的归档信息不投影。它们是被控上报值，不是远端文件存在性或完整性的独立证明。接口不读取业务 WebDAV 配置、远端对象列表或业务内容，不提供下载链接。
 
 仅查询当前节点仍保留的远程请求，实例筛选不要求该实例仍在当前快照中。已结束任务由既有维护按结束时间约保留 30 天，查询窗口另按创建时间限制；节点重绑/撤销会清除该节点任务和就绪记录，数据库归档排除这些表数据。因此历史不是永久备份目录，也不包含本机手动回执或审计数据库归档。接口不需要 `node_revision`，不发起备份、重试或恢复。
+
+## Agent 本机自动更新（非 HTTP 接口）
+
+自动更新只由被控宿主机 root 管理，不是主控下发的 Agent 作业，也不开放网页、AI 或 TG 启用入口。维护命令为 `sudo iaudit agent-update-status|agent-update-enable|agent-update-disable`，对应本机 `python3 -B agent_update.py status|enable|disable`；定时服务调用 `run`。默认关闭，升级保留原选择，不自动开启。启用需交互输入 **`ENABLE AGENT AUTO UPDATE`**，明确接受固定官方仓库 `https://github.com/J2026-dev/incus_audits.git` 的 `main` 分支未来代码以 root 执行；没有独立发布签名，40 位 Git 提交 ID 不等于签名或可信发布证明。
+
+配置为 `/etc/incus-audits/agent-auto-update.json`，root 所有目录 `0700`、文件 `0600`。`status` 返回 JSON；状态记录仅含版本、固定状态枚举、UTC Unix 秒 `checked_at` 和可空的 40 位小写十六进制 `from_revision/to_revision`，不保存原始异常或日志。update service 为 root oneshot，20 分钟超时，标准输出/错误均为 `null`；timer 为 `OnBootSec=15min`、`OnUnitActiveSec=6h`、`RandomizedDelaySec=30min`、`Persistent=false`，安装 units 不代表启用。
+
+Worker 与备份、授权维护共用 `/etc/incus-audits/backup-maintenance.lock`。整个准备、安装、检查和回退过程持锁；调用不可变提交解包目录的 `deploy/install.sh --upgrade native|docker --maintenance-lock-fd 9 --unattended-update` 时继承同一 FD 9，不重新打开独立锁描述。锁须与路径为同一 inode、root 所有、`0600`、普通文件且单硬链接。wrapper 的 enable/disable 同样持锁传 FD 9；status 不需要继承锁。`--authorized-install` 只供首次安装已完成上述确认后调用 enable，且必须有有效继承 FD 9，不能作为普通维护命令绕过确认。
+
+候选仅来自受保护、干净且位于 `main` 的固定官方源码目录；要求已安装提交和当前源码 HEAD 都是候选祖先，并核对候选 `agent.py` 的版本。只接受启用时记录的相同 major.minor 系列且版本不降级，不自动跨系列。服务停止或未启用时跳过；存在本机手动/自动封禁控制授权时跳过且不代为撤销；备份或其他维护占锁时直接退出，不干扰持锁者或写其状态。无人值守安装只升级已有完整 Agent，保留配对、DNS、本机权限及定时器选择，不安装 APT/Docker 等前置环境、不重新配对或启动未启用服务。解包源码没有 `.git` 时安装器不伪造或覆盖旧 `installed-revision`，由 Worker 在成功后写入已验证的候选提交。
+
+安装前保存本机安装快照与配置摘要，首次修改前记录 `in_progress`；安装/配置核对/本机 probe 失败后尝试回退。`update_failed`、`rollback_failed`、`needs_review` 均熔断后续自动执行；遗留 `in_progress` 下次运行转为 `needs_review`。root 必须核验文件、配置、服务状态和所需回退，再交互 enable 重新授权；定时器继续触发不会自动清除熔断。服务/控制/版本条件不满足的 defer 和获取源码失败与上述安装后熔断区分。`iaudit probe` 成功只是被控本机检查，**不证明主控已经收到更新后的心跳，也不等于部署端到端验收**。
 
 ## 系统健康只读快照
 

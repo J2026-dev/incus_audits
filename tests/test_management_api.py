@@ -112,6 +112,65 @@ class ManagementAPI(unittest.TestCase):
             started_ms=index * 2, finished_ms=index * 2 + 1)
             for index, phase in enumerate(TIMELINE_PHASES)])
 
+    def active_progress(self):
+        job = '33333333-3333-4333-8333-000000000001'
+        with s.connect(self.path, True) as db:
+            db.execute("UPDATE remote_backup_jobs SET status='claimed',finished=NULL,error=NULL,claimed=? WHERE id=?",
+                       (s.now(), job))
+        return dict(id=job, progress=dict(version=1, seq=1, phase='export', status='running', elapsed_ms=10))
+
+    def test_progress_agent_only_auth_strict_body_and_idempotency_over_http(self):
+        payload = self.active_progress()
+        before = self.database_state()
+        for cookie in (None, self.full, self.backup, self.monitor):
+            self.request('backup/progress', 401, payload, cookie)
+        self.request('backup/progress', 401, payload,
+                     headers={'Authorization': 'Bearer ' + self.other_agent})
+        headers = {'Authorization': 'Bearer ' + self.agent, 'X-Audit': None, 'Origin': None}
+        for bad in ({}, payload | {'secret': 'synthetic'},
+                    payload | {'progress': payload['progress'] | {'seq': True}},
+                    payload | {'progress': payload['progress'] | {'phase': 'unknown'}},
+                    payload | {'progress': payload['progress'] | {'url': 'https://private.invalid'}}):
+            self.request('backup/progress', 400, bad, headers=headers)
+        raw = json.dumps(payload).replace('"seq": 1', '"seq": 1, "seq": 2')
+        self.request('backup/progress', 400, payload, headers=headers, raw=raw)
+        self.assertEqual(self.database_state(), before)
+        self.request('backup/progress', 200, payload, headers=headers)
+        frozen = self.database_state()
+        self.request('backup/progress', 200, payload, headers=headers)
+        self.assertEqual(self.database_state(), frozen)
+        self.request('backup/progress', 400, payload | {
+            'progress': payload['progress'] | {'elapsed_ms': 11}}, headers=headers)
+        self.assertEqual(self.database_state(), frozen)
+        history, _ = self.request('backup/history', 200, HISTORY, self.backup)
+        row = next(row for row in history['rows'] if row['id'] == payload['id'])
+        self.assertEqual(row['progress'], payload['progress'])
+        self.assertIs(type(row['progress_at']), int)
+        self.assertEqual(self.database_state(), frozen)
+
+    def test_progress_after_result_is_rejected_and_not_projected(self):
+        payload = self.active_progress()
+        headers = {'Authorization': 'Bearer ' + self.agent}
+        self.request('backup/progress', 200, payload, headers=headers)
+        self.request('backup/result', 200, dict(id=payload['id'], status='failed', error='backup_failed'),
+                     headers=headers)
+        before = self.database_state()
+        self.request('backup/progress', 400, payload, headers=headers)
+        history, _ = self.request('backup/history', 200, HISTORY, self.backup)
+        row = next(row for row in history['rows'] if row['id'] == payload['id'])
+        self.assertEqual(row['status'], 'failed')
+        self.assertNotIn('progress', row)
+        self.assertNotIn('progress_at', row)
+        self.assertEqual(self.database_state(), before)
+
+    def test_progress_demo_mode_denies_even_valid_agent(self):
+        payload = self.active_progress()
+        self.api.demo = True
+        before = self.database_state()
+        self.request('backup/progress', 401, payload,
+                     headers={'Authorization': 'Bearer ' + self.agent})
+        self.assertEqual(self.database_state(), before)
+
     def test_final_timeline_agent_auth_and_browser_readonly_projection(self):
         job = '33333333-3333-4333-8333-000000000001'
         payload = dict(id=job, timeline=self.timeline())
