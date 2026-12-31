@@ -33,11 +33,14 @@ class SnapshotIncus(FakeIncus):
         self.keep_marker = False
         self.events = []
 
-    def request(self, method, path, sock, data=None, etag=None, timeout=15):
+    def request(self, method, path, sock, data=None, etag=None, timeout=15, max_bytes=None):
         url = urlsplit(path)
         if '/snapshots' in url.path:
             self.assert_target(url)
             if method == 'GET':
+                if url.path.endswith('/snapshots'):
+                    assert timeout == 3 and max_bytes == 1024 * 1024
+                    return {'metadata': [url.path + '/' + name for name in self.snapshots]}, None
                 snapshot = self.snapshots.get(url.path.rsplit('/', 1)[-1])
                 if snapshot is None:
                     raise agent.IncusHTTPError(404)
@@ -109,6 +112,29 @@ class AutomaticBan(unittest.TestCase):
         self.assertEqual(api.auto(), expected)
         self.assertEqual(len(api.snapshots), 1)
         self.assertEqual(len(api.events), 6)
+
+    def test_auto_snapshot_count_cap_does_not_touch_instance(self):
+        api = SnapshotIncus()
+        api.snapshots.update({'iaudit-auto-' + str(i): {} for i in range(agent.AUTO_SNAPSHOT_MAX_PER_INSTANCE)})
+        api.snapshots['operator-manual'] = {}
+        self.assertEqual(api.auto()['error'], 'snapshot_budget_exhausted')
+        self.assertEqual(api.events, [])
+        self.assertEqual(api.item['status'], 'Running')
+        self.assertEqual(len(api.snapshots), agent.AUTO_SNAPSHOT_MAX_PER_INSTANCE + 1)
+        del api.snapshots['iaudit-auto-0']
+        self.assertTrue(api.auto()['ok'])
+        # Exact previously owned snapshot remains replayable at the limit.
+        self.assertTrue(api.auto()['ok'])
+        self.assertEqual(api.events.count('snapshot'), 1)
+
+    def test_auto_snapshot_blocks_when_inventory_cannot_be_verified(self):
+        for value in ({}, ['wrong/instance'], [None], ['http://example.invalid/']):
+            with self.subTest(value=value), patch('agent.storage_get', return_value=value):
+                api = SnapshotIncus()
+                self.assertEqual(api.auto()['error'], 'snapshot_inventory_unavailable')
+                self.assertEqual(api.events, [])
+        with patch('agent.storage_get', side_effect=OSError('private')):
+            self.assertEqual(SnapshotIncus().auto()['error'], 'snapshot_inventory_unavailable')
 
     def test_snapshot_failure_does_not_ban(self):
         api = SnapshotIncus()

@@ -19,11 +19,13 @@ BUDGET_SECONDS = 3
 CALL_TIMEOUT = 1
 MAX_POOLS = 64
 MAX_CONTAINERS = 5000
+MAX_BREAKDOWN_ENTRIES = 1024
+MAX_BREAKDOWN_CALLS = 24
 MAX_LOG_DIRS = 256
 MAX_LOG_ENTRIES = 4096
 MAX_BYTES = 2**63 - 1
 LOCAL_DRIVERS = {'dir', 'btrfs', 'lvm', 'zfs'}
-SHARED_DRIVERS = {'ceph', 'cephfs', 'cephobject', 'lvmcluster'}
+SHARED_DRIVERS = {'ceph', 'cephfs', 'cephobject', 'lvmcluster', 'linstor', 'truenas'}
 STANDARD_SOCKETS = {'/var/lib/incus/unix.socket', '/run/incus/unix.socket'}
 HOST_LOG_META_DIR = '/etc/incus-audits/sampler/storage-meta'
 DOCKER_LOG_META_DIR = '/etc/incus-audits/storage-meta'
@@ -53,7 +55,7 @@ def coverage(measured, count, complete=True):
     return 'partial' if measured else 'unavailable'
 
 
-def root_usage(item):
+def root_device(item):
     # State.disk keys are device names, which need not be "root". Do not
     # count attached/shared custom volumes or paths mounted from the host.
     roots = [(name, device) for name, device in mapping(item.get('expanded_devices')).items()
@@ -63,7 +65,12 @@ def root_usage(item):
     name, device = roots[0]
     if not safe_name(device.get('pool')) or device.get('source'):
         return None
-    disk = mapping(mapping(mapping(item.get('state')).get('disk')).get(name))
+    return device['pool'], name
+
+
+def root_usage(item):
+    root = root_device(item)
+    disk = mapping(mapping(mapping(item.get('state')).get('disk')).get(root[1])) if root else {}
     return byte_count(disk.get('usage'))
 
 
@@ -417,6 +424,7 @@ class StorageSampler:
                 limitations.add('logs_incomplete')
         else:
             limitations.add('logs_unavailable')
+        self.breakdown(pools, entries, local, inventory_complete, member, info, deadline)
         self.cached = dict(measured_at=measured_at, pools=pools, pools_status=pools_status,
                            container_count=count, containers_bytes=containers_bytes,
                            containers_measured=measured, containers_status=containers_status,
@@ -443,17 +451,120 @@ class StorageSampler:
             limitations.add('logs_incomplete')
         return dict(base, **logs, limitations=sorted(limitations))
 
-    def pools(self, member, deadline, limitations):
-        def get(path):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            try:
-                return self.get(path, min(CALL_TIMEOUT, remaining))
-            except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
-                return None
+    def bounded_get(self, path, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            result = self.get(path, min(CALL_TIMEOUT, remaining))
+            return result if time.monotonic() <= deadline else None
+        except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+            return None
 
-        inventory = get('/1.0/storage-pools?recursion=1')
+    def breakdown(self, pools, entries, local, inventory_complete, member, info, deadline):
+        # Only numbers leave this method. No volume names, projects, config,
+        # filesystem paths, contents, or recursive walks are sent to controller.
+        trusted = (info.get('auth') == 'trusted' and
+                   mapping(info.get('environment')).get('server') == 'incus')
+        extensions = info.get('api_extensions')
+        extensions = {e for e in extensions if isinstance(e, str)} if isinstance(extensions, list) else set()
+        observed = {p['name']: p for p in pools}
+        if not observed:
+            return
+        roots = {name: UsageGroup(inventory_complete) for name in observed}
+        for item in local.values():
+            root = root_device(item) if item is not None else None
+            if root and root[0] in roots:
+                roots[root[0]].add(root_usage(item))
+            elif not root:
+                for group in roots.values():
+                    group.complete = False
+        # Cluster-local instance records; shared volume inventory does not mean
+        # we should read another member's instance snapshot.
+        instances = {}
+        if trusted and 'storage_volumes_all_projects' in extensions:
+            for item in entries:
+                if not isinstance(item, dict) or item.get('type') not in ('container', 'virtual-machine'):
+                    continue
+                if member is not None and item.get('location') != member:
+                    continue
+                project, name = item.get('project'), item.get('name')
+                if not safe_name(project) or not safe_name(name):
+                    continue
+                key = (item['type'], project, name)
+                instances[key] = item if key not in instances else None
+                if len(instances) >= MAX_CONTAINERS:
+                    break
+        config = info.get('config')
+        logs_config = config.get('storage.logs_volume', '') if trusted and isinstance(config, dict) else None
+        logs_key = logs_config.split('/') if isinstance(logs_config, str) and logs_config else []
+        logs_known = logs_config == '' or (len(logs_key) == 2 and all(map(safe_name, logs_key)))
+        calls = MAX_BREAKDOWN_CALLS
+
+        def fetch(path, **query):
+            nonlocal calls
+            if calls <= 0:
+                return None
+            calls -= 1
+            if member is not None:
+                query['target'] = member
+            return self.bounded_get(path + ('?' + urlencode(query) if query else ''), deadline)
+
+        # List inventories before spending the remaining budget on volume details.
+        jobs = []
+        for pool in pools:
+            name, scope = pool['name'], pool['scope']
+            prefix = '/1.0/storage-pools/' + name + '/volumes'
+            listing = None
+            if (trusted and pool['status'] == 'ok' and scope != 'unknown' and
+                    'storage_volumes_all_projects' in extensions):
+                listing = fetch(prefix, recursion=1, **{'all-projects': 'true'})
+            volumes, complete = volume_inventory(listing, member, scope)
+            logs_here = logs_known and bool(logs_key) and logs_key[0] == name
+            # Without a trusted log-volume assignment the custom figures cannot
+            # reliably exclude the logging volume.
+            custom = UsageGroup(complete and logs_known)
+            snaps = UsageGroup(complete)
+            logs = UsageGroup(logs_here)
+            jobs.append((prefix, volumes, logs_here, custom, snaps, logs))
+            pool['breakdown'] = dict(roots=roots[name].wire())
+
+        # Every GET is bounded by the existing overall sampler deadline and an
+        # independent call cap. Inventories and snapshot counts are finite too.
+        for pool, (prefix, volumes, logs_here, custom, snaps, logs) in zip(pools, jobs):
+            if logs_here:
+                path = prefix + '/custom/' + logs_key[1] + '/state'
+                logs.add(volume_usage(fetch(path, project='default'))
+                         if ('custom', 'default', logs_key[1]) in volumes and 'storage_volume_state' in extensions else None)
+            for kind, project, name in volumes:
+                path = f'{prefix}/{kind}/{name}'
+                if kind == 'custom':
+                    if logs_known and not (logs_here and project == 'default' and logs_key[1] == name):
+                        custom.add(volume_usage(fetch(path + '/state', project=project))
+                                   if 'storage_volume_state' in extensions else None)
+                    snapshot_path = path + '/snapshots'
+                    records = (fetch(snapshot_path, project=project)
+                               if 'storage_api_volume_snapshots' in extensions else None)
+                else:
+                    item = instances.get((kind, project, name))
+                    root = root_device(item) if item is not None else None
+                    records = item.get('snapshots') if root and root[0] == pool['name'] else None
+                    if root and root[0] == pool['name'] and 'snapshots' in item and records is None:
+                        records = []  # Incus encodes an empty full snapshot list as null.
+                names, complete = snapshot_names(records, snapshot_path + '/' if kind == 'custom' else None)
+                snaps.complete &= complete
+                for snap in names:
+                    value = None
+                    if kind != 'custom' and 'snapshot_disk_usage' in extensions:
+                        result = fetch(f'/1.0/instances/{name}/snapshots/{snap}', project=project)
+                        value = byte_count(mapping(result).get('size'))
+                    elif kind == 'custom' and 'storage_volume_snapshot_state' in extensions:
+                        value = volume_usage(fetch(path + f'/snapshots/{snap}/state', project=project))
+                    snaps.add(value)
+            pool['breakdown'].update(custom=custom.wire(), snapshots=snaps.wire(), logs=logs.wire())
+
+    def pools(self, member, deadline, limitations):
+        inventory = self.bounded_get('/1.0/storage-pools?recursion=1', deadline)
         if not isinstance(inventory, list):
             limitations.add('pool_inventory_unavailable')
             return [], 'unavailable'
@@ -477,7 +588,7 @@ class StorageSampler:
             path = '/1.0/storage-pools/' + quote(name, safe='') + '/resources'
             if member is not None:
                 path += '?' + urlencode({'target': member})
-            space = mapping(mapping(get(path)).get('space'))
+            space = mapping(mapping(self.bounded_get(path, deadline)).get('space'))
             total = byte_count(space.get('total'))
             # Incus encodes Used with omitempty: absent is zero only when a
             # usable positive total confirms a real resource result.
@@ -489,6 +600,81 @@ class StorageSampler:
         if status != 'ok':
             limitations.add('pool_usage_incomplete')
         return pools, status
+
+
+class UsageGroup:
+    def __init__(self, complete):
+        self.complete = complete
+        self.count = self.measured = self.used = 0
+
+    def add(self, value):
+        if self.count >= MAX_CONTAINERS:
+            self.complete = False
+            return
+        self.count += 1
+        if value is not None and self.used + value <= MAX_BYTES:
+            self.measured += 1
+            self.used += value
+
+    def wire(self):
+        status = coverage(self.measured, self.count, self.complete)
+        return dict(bytes=self.used if self.measured or status == 'ok' else None,
+                    measured=self.measured, count=self.count if self.complete else None, status=status)
+
+
+def volume_usage(raw):
+    # Incus omits both zero and unavailable usage. Never substitute total/quota.
+    return byte_count(mapping(mapping(raw).get('usage')).get('used'))
+
+
+def volume_inventory(raw, member, scope):
+    if not isinstance(raw, list):
+        return [], False
+    entries, duplicate = set(), set()
+    complete = len(raw) <= MAX_BREAKDOWN_ENTRIES
+    for entry in raw[:MAX_BREAKDOWN_ENTRIES]:
+        entry = mapping(entry)
+        kind, project, name = (entry.get(k) for k in ('type', 'project', 'name'))
+        if kind == 'image':
+            continue  # image caches aren't one of our categories
+        if kind not in ('custom', 'container', 'virtual-machine') or not all(map(safe_name, (project, name))):
+            complete = False
+            continue
+        location = entry.get('location')
+        if member is not None and location != (member if scope == 'local' else ''):
+            if scope != 'local' or not location:
+                complete = False
+            continue
+        key = kind, project, name
+        if key in entries or key in duplicate:
+            complete = False
+            entries.discard(key)
+            duplicate.add(key)
+            continue
+        entries.add(key)
+    return sorted(entries), complete
+
+
+def snapshot_names(raw, prefix=None):
+    if not isinstance(raw, list):
+        return [], False
+    names, duplicate = set(), set()
+    complete = len(raw) <= MAX_BREAKDOWN_ENTRIES
+    for item in raw[:MAX_BREAKDOWN_ENTRIES]:
+        if prefix is None:
+            name = mapping(item).get('name')
+        else:
+            name = item[len(prefix):] if isinstance(item, str) and item.startswith(prefix) else None
+        if not safe_name(name):
+            complete = False
+            continue
+        if name in names or name in duplicate:
+            complete = False
+            names.discard(name)
+            duplicate.add(name)
+            continue
+        names.add(name)
+    return sorted(names), complete
 
 
 def with_host_capacity(storage, host):

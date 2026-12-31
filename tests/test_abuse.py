@@ -10,7 +10,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import agent
-from audit import abuse, control, storage, store as s
+from audit import abuse, control, operations, storage, store as s
 from test_agent_abuse import mapped_peer_fixture
 
 
@@ -112,6 +112,20 @@ class AutomaticAbuse(unittest.TestCase):
         self.assertEqual(cmd['uuid'], a['uuid'])
         self.assertEqual(self.budget()['daily'], 1)
 
+    def test_auto_admission_and_result_visible_in_unified_operations(self):
+        self.save(self.short_tcp_policy())
+        self.assertNotIn('command', self.push(tcp=900))
+        task = self.push(tcp=900)['command']
+        with s.connect(self.path) as db:
+            row = operations.listing(db, self.clock)['operations'][0]
+            self.assertEqual((row['actor'], row['action'], row['job'], row['status']),
+                             ('system', 'control/auto_ban', task['id'], 'sent'))
+        self.ack(task, ok=False, error='snapshot_budget_exhausted')
+        with s.connect(self.path, True) as db:
+            s.update_node(db, dict(id=1, confirm='Test node'))
+            row = operations.listing(db, self.clock)['operations'][0]
+            self.assertEqual((row['status'], row['finished']), ('failed', self.clock))
+
     def test_budget_multiple_rules_on_one_instance_are_not_a_shared_burst(self):
         p = self.short_tcp_policy()
         p['rules']['src'].update(enabled=True, observations=1)
@@ -177,6 +191,53 @@ class AutomaticAbuse(unittest.TestCase):
         self.assertEqual(self.budget()['daily'], abuse.NODE_DAILY_LIMIT)
         self.assertNotIn('command', self.push(tcp=900, advance=first+abuse.NODE_DAILY_WINDOW-1-self.clock))
         self.assertIn('command', self.push(tcp=900, advance=1))
+
+    def test_fleet_budget_blocks_multi_node_admissions_and_survives_revoke(self):
+        agents = []
+        with s.connect(self.path, True) as db:
+            for name in ('fleet-one', 'fleet-two', 'fleet-three', 'fleet-four'):
+                token = s.enroll(db, s.issue(db, name))
+                ident = db.execute('SELECT id FROM nodes WHERE name=?', (name,)).fetchone()[0]
+                abuse.configure(db, dict(id=ident, confirm=name, policy=self.short_tcp_policy()))
+                agents.append((token, ident, name))
+        for attempt, (token, ident, name) in enumerate(agents, 1):
+            row = dict(self.row, uuid=str(uuid4()), tcp=900)
+            self.assertNotIn('command', self.push_rows([row], token=token))
+            result = self.push_rows([row], token=token)
+            if attempt <= 3:
+                self.assertIn('command', result)
+                with s.connect(self.path, True) as db:
+                    s.update_node(db, dict(id=ident, confirm=name))
+            else:
+                self.assertNotIn('command', result)
+                self.assertEqual(self.cases()[-1]['error'], 'fleet_action_budget')
+        with s.connect(self.path, True) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM abuse_admissions').fetchone()[0], 3)
+            self.assertEqual(abuse.fleet_budget(db, self.clock)['fleet_budget_windows'], [300])
+            self.assertEqual(abuse.fleet_budget(db, self.clock + 300)['fleet_budget_windows'], [])
+            abuse.prune_fleet_budget(db, self.clock + 7 * 86400)
+            self.assertEqual(db.execute('SELECT count(*) FROM abuse_admissions').fetchone()[0], 0)
+
+    def test_fleet_budget_upgrades_old_admissions_without_counting_manual_commands(self):
+        with s.connect(self.path, True) as db:
+            db.execute('DROP TABLE abuse_admissions')
+            db.execute("DELETE FROM kv WHERE key='abuse_fleet_budget_migrated'")
+            for i, action in enumerate(('auto_ban', 'ban', 'unban')):
+                db.execute('INSERT INTO commands(id,node,target,uuid,action,status,created,expires) VALUES(?,?,?,?,?,?,?,?)',
+                           (str(i), 1, 'p/ct', self.row['uuid'], action, 'cancelled', self.clock, self.clock + 600))
+        s.init(self.path)
+        s.init(self.path)
+        with s.connect(self.path) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT id FROM abuse_admissions')], ['0'])
+
+    def test_fleet_budget_counts_open_start_and_excludes_own_reservation(self):
+        with s.connect(self.path, True) as db:
+            for i in range(40):
+                age = 0 if i < 3 else 400 if i < 12 else 90000
+                db.execute('INSERT INTO abuse_admissions VALUES(?,?)', (str(i), self.clock - age))
+            self.assertEqual(abuse.fleet_budget(db, self.clock)['fleet_budget_windows'], [300, 86400, 604800])
+            self.assertEqual(abuse.fleet_budget(db, self.clock, exclude_id='0')['fleet_budget_windows'], [])
+            self.assertEqual(abuse.fleet_budget(db, self.clock + 300)['fleet_budget_windows'], [86400, 604800])
 
     def test_budget_survives_history_purge_or_missing_command(self):
         p = self.short_tcp_policy()

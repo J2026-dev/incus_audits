@@ -16,7 +16,8 @@ from audit.database import initialize
 
 TRANSIENT = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations',
              'backup_latest', 'maintenance_holds', 'remote_backup_jobs', 'remote_backup_workers',
-             'remote_restore_jobs', 'remote_restore_workers', 'backup_schedules', 'backup_schedule_slots')
+             'remote_restore_jobs', 'remote_restore_workers', 'backup_schedules', 'backup_schedule_slots',
+             'tg_capacity_breaches')
 DAV = dict(DAV_URL='https://dav.invalid/private-backup', DAV_USER='export-private-user',
            DAV_PASSWORD='export-private-password')
 INTEGRATIONS = dict(AI_BASE_URL='https://ai.invalid/v1', AI_MODEL='test-model',
@@ -42,6 +43,8 @@ class BackupExportIsolation(unittest.TestCase):
                         password_hash=self.marker('password_hash'), revision='revision', superuser=1, permissions='[]')
             self.insert(db, 'pairing', hash=self.marker('pairing'), name='unclaimed-node', expires=self.ts + 600)
             self.insert(db, 'outbox', ts=self.ts, body=self.marker('outbox'), kind='disk')
+            self.insert(db, 'tg_capacity_breaches', node=1, epoch='epoch', pool='pool',
+                        series=self.marker('capacity_breach'))
             self.insert(db, 'commands', id=self.marker('command'), node=1, target='p/ct', uuid=UUID,
                         action='ban', status='pending', created=self.ts, expires=self.ts + 300)
             self.insert(db, 'inspection_jobs', id=self.marker('inspection'), node=1, target='p/ct', uuid=UUID,

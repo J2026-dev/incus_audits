@@ -111,6 +111,7 @@ const date = (t) =>
 const SUPERUSER = "superuser";
 const actionPermissions = {
   pair: "nodes", cancelPair: "nodes", rebind: "nodes", rename: "nodes", interval: "nodes", revoke: "nodes",
+  nodeOrder: "nodes", moveNodeOrder: "nodes",
   nodeMaintenance: "nodes", instanceMaintenance: "nodes", instanceMeta: "nodes",
   ack: "alerts", review: "audit", riskAudit: "audit", loadEvidence: "audit",
   containerControl: "control", abusePolicy: "control",
@@ -127,12 +128,13 @@ const actionPermissions = {
 };
 const formPermissions = {
   pair: "nodes", rebind: "nodes", rename: "nodes", interval: "nodes", revoke: "nodes",
-  "maintenance-form": "nodes", "instance-meta-form": "nodes", review: "audit",
+  "maintenance-form": "nodes", "instance-meta-form": "nodes", "node-order-form": "nodes", review: "audit",
   "container-control-form": "control", "abuse-policy-form": "control", "remote-backup-form": "backup",
   policies: "settings", config: "settings", purge: "data",
   "data-preview-form": "data", "data-clean-form": "data",
   "data-global-policy-form": SUPERUSER, "data-node-policy-form": "data",
-  integration: SUPERUSER, "ai-integration": SUPERUSER, "administrator-form": SUPERUSER,
+  integration: SUPERUSER, "ai-integration": SUPERUSER, "administrator-form": SUPERUSER, "telegram-schedule": SUPERUSER,
+  "telegram-notifications": SUPERUSER,
 };
 const hasPermission = (permission, dashboard = state) => {
   const administrator = dashboard?.administrator;
@@ -277,7 +279,7 @@ async function refresh() {
     if (state) {
       dashboardReady = false;
       document.querySelectorAll("[data-action=riskAudit]").forEach(b => { b.disabled = true; b.title = "主控连接中断，请刷新后重试。"; b.setAttribute("aria-disabled", "true"); });
-      document.querySelectorAll("[data-action=containerControl], [data-action=abusePolicy], [data-action=nodeMaintenance], [data-action=instanceMaintenance], [data-action=instanceMeta]").forEach(b => { b.disabled = true; b.title = "主控连接中断"; });
+      document.querySelectorAll("[data-action=containerControl], [data-action=abusePolicy], [data-action=nodeMaintenance], [data-action=instanceMaintenance], [data-action=instanceMeta], [data-action=nodeOrder]").forEach(b => { b.disabled = true; b.title = "主控连接中断"; });
       if ($("[data-abuse-local]")) $("[data-abuse-local]").textContent = "数据过期，本机能力待核实";
       if ($("[data-abuse-health]")) $("[data-abuse-health]").textContent = "待核实";
       const poolPanel = $("#pool-history-result");
@@ -463,9 +465,13 @@ function hostPanel(n) {
   const span = h.uptime == null ? "—" : `${Math.floor(h.uptime / 86400)} 天 ${Math.floor(h.uptime / 3600) % 24} 时 ${Math.floor(h.uptime / 60) % 60} 分`;
   const ratio = k => h[k] == null || !h[k + "_total"] ? null : h[k] / h[k + "_total"] * 100;
   const resource = (name, k) => [name, k === "swap" && h.swap_total === 0 ? "未启用" : unit(ratio(k), "%"), `${bytes(h[k])} / ${bytes(h[k + "_total"])}`, ratio(k)];
+  const inodeRatio = h.disk_inodes_used == null || !h.disk_inodes_total ? null : h.disk_inodes_used / h.disk_inodes_total * 100;
+  const inodeCount = value => new Intl.NumberFormat("zh-CN").format(value);
   const values = [
     ["CPU", unit(h.cpu, "%"), unit(h.cores, " 个逻辑核心"), h.cpu],
-    resource("内存", "memory"), resource("系统盘", "disk"), resource("Swap", "swap"),
+    resource("内存", "memory"), resource("系统盘", "disk"),
+    ["系统文件系统 inode", unit(inodeRatio, "%"), inodeRatio == null ? "未取得 · 不代表 0" : `${inodeCount(h.disk_inodes_used)} / ${inodeCount(h.disk_inodes_total)} 已用 / 总量`, inodeRatio],
+    resource("Swap", "swap"),
     ["系统负载", [h.load1, h.load5, h.load15].map(x => unit(x)).join(" / "), "1 / 5 / 15 分钟"],
     ["下行", h.rx_rate == null ? "—" : bytes(h.rx_rate)+"/s", "默认出口网卡"],
     ["上行", h.tx_rate == null ? "—" : bytes(h.tx_rate)+"/s", "默认出口网卡"],
@@ -649,6 +655,26 @@ function storageRatio(used,total) {
 }
 const storagePools = n => Array.isArray(n?.host?.storage?.pools) ? n.host.storage.pools : [];
 const storagePoolScopes = new Map([["local", "本地驱动"], ["shared", "共享后端"], ["unknown", "后端归属未确定"]]);
+const storageFreshSeconds = 900;
+const poolBreakdownCategories = [
+  ["roots", "本地容器根盘", "仅本地容器根盘报告，不含附加盘。"],
+  ["custom", "自定义卷", "不含日志卷；卷可能由多个实例共享。"],
+  ["snapshots", "快照", "驱动报告值，不是去重后的实际占用。"],
+  ["logs", "专用日志卷", "仅统计已确认的 Incus 专用日志卷；宿主机实例日志另列。"],
+];
+function poolBreakdown(breakdown) {
+  const rows = poolBreakdownCategories.map(([key, label, note]) => {
+    const item = breakdown?.[key];
+    if (!item || typeof item !== "object") return "";
+    const coverage = item.count == null ? `${unit(item.measured)} 项 · 总数未知` : `${unit(item.measured)} / ${unit(item.count)} 项`;
+    return `<li><div class="row capacity-label"><b>${label}</b>${storageBadge(item.status)}</div>
+      <div class="row capacity-breakdown-values"><strong>${bytes(item.bytes)}</strong><small>已测 ${coverage}</small></div>
+      <small>${note}</small></li>`;
+  }).join("");
+  return `<div class="capacity-breakdown"><b>分类占用</b>${rows ? `<ul class="capacity-breakdown-list">${rows}</ul>
+    <small>各类口径可能重叠，不相加、不计算池占比；未取得或未上报不代表 0。</small>` :
+    `<small>未上报分类数据（旧版 Agent 可能不支持），不代表 0。</small>`}</div>`;
+}
 function resetPoolHistory() {
   poolHistorySelection = null;
   poolHistoryRequest = null;
@@ -740,9 +766,36 @@ function poolHistoryChart(data, rows) {
     ${axis}
     <div class="pool-history-legend"><small><i class="host-history-gap"></i>缺采样</small><small><i class="pool-history-unavailable"></i>容量不可用</small><small>断线不补零、不跨口径</small></div>`;
 }
+function poolHistoryForecast(data, currentPool, n) {
+  const f = data.forecast, latest = data.latest;
+  const validDays = d => d === null || (Number.isFinite(d) && d >= 0 && d <= 30);
+  const valid = f && Number.isInteger(f.bytes_per_day) && Number.isInteger(f.samples) && f.samples > 0 &&
+    Number.isInteger(f.span_seconds) && f.span_seconds > 0 && validDays(f.days_to_90) && validDays(f.days_to_full);
+  // A ready history response survives dashboard polls. Do not reuse its estimate
+  // once the current snapshot is stale, no longer comparable, or has advanced.
+  const current = dashboardReady && n.online && currentPool?.status === "ok" && latest?.status === "ok" &&
+    Number.isFinite(latest.measured_at) && state.ts - latest.measured_at <= storageFreshSeconds &&
+    latest.measured_at >= (n.host?.storage?.measured_at ?? 0) &&
+    latest.driver === currentPool.driver && latest.scope === currentPool.scope && latest.total === currentPool.total;
+  if (!valid || !current) {
+    const guidance = valid ? "当前容量观测已更新、延迟或不可用；请在节点有新鲜采样时刷新历史。" :
+      data.forecast === undefined ? "当前主控未返回预测；可更新主控后刷新历史。" :
+      "预测需要同一总容量下足够、近期且持续增长的观测。请检查明细保留设置，或等待更多采样后刷新历史。";
+    return `<div class="pool-history-forecast pool-history-message"><b>容量预测暂不可用</b><small>${guidance}</small></div>`;
+  }
+  const rate = `${f.bytes_per_day < 0 ? "−" : f.bytes_per_day > 0 ? "+" : ""}${bytes(Math.abs(f.bytes_per_day))} / 天`;
+  const target = d => d === null ? "30 天内无预计时间" : d === 0 ? "已达到" : d < 0.01 ? "＜0.01 天" : unit(d, " 天");
+  return `<div class="pool-history-forecast pool-history-summary"><b>容量预测 · 未来 30 天</b>
+    <dl class="pool-history-forecast-values">
+      <div><dt>已用变化速率</dt><dd>${rate}</dd></div>
+      <div><dt>预计到达 90%</dt><dd>${target(f.days_to_90)}</dd></div>
+      <div><dt>预计到达 100%</dt><dd>${target(f.days_to_full)}</dd></div>
+    </dl>
+    <small>依据 ${unit(f.samples)} 次观测，跨度 ${poolHistoryDuration(f.span_seconds)}。预测采样不受图表时段限制，按查询时趋势估算，仅供参考。</small></div>`;
+}
 function poolHistoryResult() {
   const request = poolHistoryRequest;
-  if (!poolHistorySelection) return '<small class="pool-history-message">选择一个存储池后加载历史。</small>';
+  if (!poolHistorySelection) return '<small class="pool-history-message">选择一个存储池后查看容量历史和预测。</small>';
   if (!request || request.status === "loading") return '<p class="pool-history-message" role="status">正在读取存储池历史…</p>';
   if (request.status === "error") return `<div class="pool-history-message" role="alert"><b>历史加载失败</b><small>${esc(request.error)} · 可刷新重试。</small></div>`;
   const data = request.data, latest = data.latest;
@@ -760,6 +813,7 @@ function poolHistoryResult() {
       <div class="pool-history-values"><strong>${latestRatio === null ? "—" : storageRatio(latest.used, latest.total)}</strong><small>已用 / 总量：${latestRatio === null ? "— / —" : `${bytes(latest.used)} / ${bytes(latest.total)}`}</small></div>
       <small>${latest ? `${esc(latest.driver || "—")} · ${esc(storagePoolScopes.get(latest.scope) || latest.scope || "—")} · 采集于 ${poolHistoryTime(latest.measured_at)}${latest.status === "unavailable" ? " · 容量不可用" : ""}` : "暂无原始观测"}</small>
       <small>容量压力仅作查询时的只读提示（≥80% 偏高，≥90% 紧张），不发送通知。</small></div>
+    ${poolHistoryForecast(data, currentPool, n)}
     <small class="pool-history-caption">去重观测 ${unit(historyNumber(data.samples))} 次 · 有观测 ${unit(historyNumber(data.observed_buckets))} 桶${unavailable ? ` · 容量不可用 ${unit(unavailable)} 桶` : ""} · 每桶 ${poolHistoryDuration(data.step)} 仅取最近观测</small>
     ${poolHistoryChart(data, rows)}
     <small class="pool-history-caption">名义采集间隔 ${poolHistoryDuration(data.interval)} · 保留 ${unit(historyNumber(data.retention), " 小时")} · 本序列始于 ${poolHistoryTime(data.series_started_at)}</small>
@@ -774,7 +828,7 @@ function incusStorage(n) {
   const limitations = Array.isArray(s.limitations) ? s.limitations.map(k=>storageLimit[k]).filter(Boolean) : [];
   const age = s.measured_at && Number.isFinite(state.ts) ? Math.max(0,state.ts-s.measured_at) : null;
   return `<section class="card incus-capacity" id="incus-storage">
-    <div class="row capacity-heading">${head("Incus 存储与占用")}<div class="spacer"></div>${s.incus_version ? tag("Incus v"+s.incus_version,"gray") : ""}${storageBadge(s.status)}${!n.online || age > 900 ? tag("历史 / 延迟快照","warn") : ""}</div>
+    <div class="row capacity-heading">${head("Incus 存储与占用")}<div class="spacer"></div>${s.incus_version ? tag("Incus v"+s.incus_version,"gray") : ""}${storageBadge(s.status)}${!n.online || age > storageFreshSeconds ? tag("历史 / 延迟快照","warn") : ""}</div>
     <small>Incus 采集 ${date(s.measured_at)} · 系统文件系统 ${date(s.host_measured_at)}${s.logs_measured_at ? ` · 日志元数据 ${date(s.logs_measured_at)}` : ""} · 存储池/日志每约 5 分钟刷新</small>
     <div class="capacity-kpis">
       <div><div class="row capacity-label"><small>系统文件系统</small>${storageBadge(s.host_status)}</div><strong>${bytes(s.host_used)} <span> / ${bytes(s.host_total)}</span></strong>${usageBar(s.host_used,s.host_total)}<small>已用 ${storageRatio(s.host_used,s.host_total)} · 剩余 ${s.host_used == null || s.host_total == null ? "—" : bytes(s.host_total-s.host_used)}</small></div>
@@ -782,7 +836,7 @@ function incusStorage(n) {
       <div><div class="row capacity-label"><small>实例日志已测分配</small>${storageBadge(s.logs_status)}</div><strong>${bytes(s.logs_bytes)}</strong><small>${coverageText(s.logs_measured,s.container_count)} · 仅日志元数据</small><small>${logShare === "—" ? "日志所在盘占比未取得" : `占日志所在文件系统已用 ${logShare}${s.logs_status === "partial" ? "（已测部分）" : ""}`}</small></div>
     </div>
     <div class="row capacity-heading"><b>各存储池</b><small>${pools.filter(p=>p.status === "ok").length} / ${pools.length} 个容量可用</small><div class="spacer"></div>${storageBadge(s.pools_status)}</div>
-    <div class="capacity-pools">${pools.map(p=>`<article class="capacity-pool"><div class="row capacity-heading"><div><b>${esc(p.name)}</b><small>${esc(p.driver)} · ${storagePoolScopes.get(p.scope) || "后端归属未知"}</small></div><div class="spacer"></div>${storageBadge(p.status)}</div><div class="capacity-figures"><span><small>已用</small><b>${bytes(p.used)}</b></span><span><small>总量</small><b>${bytes(p.total)}</b></span><span><small>已用比例</small><b>${storageRatio(p.used,p.total)}</b></span></div>${usageBar(p.used,p.total)}</article>`).join("") || `<div class="note">${s.pools_status === "ok" ? "未发现存储池" : "存储池清单或容量不可用"}</div>`}</div>
+    <div class="capacity-pools">${pools.map(p=>`<article class="capacity-pool"><div class="row capacity-heading"><div><b>${esc(p.name)}</b><small>${esc(p.driver)} · ${storagePoolScopes.get(p.scope) || "后端归属未知"}</small></div><div class="spacer"></div>${storageBadge(p.status)}</div><div class="capacity-figures"><span><small>已用</small><b>${bytes(p.used)}</b></span><span><small>总量</small><b>${bytes(p.total)}</b></span><span><small>已用比例</small><b>${storageRatio(p.used,p.total)}</b></span></div>${usageBar(p.used,p.total)}${poolBreakdown(p.breakdown)}</article>`).join("") || `<div class="note">${s.pools_status === "ok" ? "未发现存储池" : "存储池清单或容量不可用"}</div>`}</div>
     ${poolHistoryControls(pools)}
     ${limitations.length ? `<div class="note capacity-note">${limitations.map(esc).join("；")}。</div>` : ""}
     <small>不同存储池可能共用同一物理后端，不汇总为整机容量。快照、共享卷、数据库及其他文件不按根盘/日志简单拆分；缺少同口径分母时不显示虚假占比。日志不会读取内容。Docker 模式只共享宿主定时任务生成的单次聚合结果，可在本机停用。</small>
@@ -987,6 +1041,65 @@ async function submitAnnotation(f, submitter) {
     buttons.forEach(b => b.disabled = false);
   }
 }
+function nodeOrderButton() {
+  return state.node_order_revision && state.nodes.length > 1 ? btn("节点排序", "nodeOrder") : "";
+}
+function paintNodeOrder(f, focusId, direction) {
+  const items = f.orderDraft;
+  const move = (item, index, step, text) => `<button type="button" data-action="moveNodeOrder" data-id="${item.id}"
+    data-step="${step}" aria-label="${text} ${esc(item.name)}"${items[index + step] ? "" : " disabled"}>${text}</button>`;
+  f.querySelector("ol").innerHTML = items.map((item, i) => `<li><span class="node-order-name">${esc(item.name)}
+    <small>#${item.id}</small></span><div class="row node-order-btns">${move(item, i, -1, "上移")}${move(item, i, 1, "下移")}</div></li>`).join("");
+  f.querySelector('button[type="submit"]').disabled = items.every((item, i) => item.id === f.savedOrder[i]);
+  if (focusId != null) {
+    const buttons = Array.from(f.querySelectorAll('button[data-action="moveNodeOrder"]')).filter(b => Number(b.dataset.id) === focusId && !b.disabled);
+    (buttons.find(b => Number(b.dataset.step) === direction) || buttons[0])?.focus({preventScroll:true});
+    const index = items.findIndex(item => item.id === focusId);
+    f.querySelector("[role=status]").textContent = `${items[index].name} 已移至第 ${index + 1} 位`;
+  }
+}
+function editNodeOrder() {
+  if (!dashboardReady || !state.node_order_revision) throw Error("主控节点列表未就绪，请刷新后重试。");
+  if (state.nodes.length < 2) return;
+  show(`<h2>节点排序</h2><form id="node-order-form"><p>使用上移、下移调整顺序。保存后对所有管理员生效，实例页和节点管理使用同一顺序。</p>
+    <ol class="node-order-list" aria-label="被控节点顺序"></ol><small class="node-order-status" role="status" aria-live="polite"></small>
+    <button type="submit" class="primary" disabled>保存顺序</button></form>`);
+  const f = $("#node-order-form");
+  f.orderRevision = state.node_order_revision;
+  f.orderDraft = state.nodes.map(({id, name}) => ({id, name}));
+  f.savedOrder = f.orderDraft.map(item => item.id);
+  paintNodeOrder(f);
+}
+function moveNodeOrder(b) {
+  const f = b.closest("#node-order-form");
+  if (!f?.orderDraft || f.busy || f.inert) return;
+  const id = Number(b.dataset.id), step = Number(b.dataset.step);
+  const index = f.orderDraft.findIndex(item => item.id === id), next = index + step;
+  if (index < 0 || Math.abs(step) !== 1 || !f.orderDraft[next]) return;
+  [f.orderDraft[index], f.orderDraft[next]] = [f.orderDraft[next], f.orderDraft[index]];
+  paintNodeOrder(f, id, step);
+}
+async function submitNodeOrder(f) {
+  const submit = f.querySelector('button[type="submit"]');
+  if (!f.orderDraft || f.busy || submit.disabled) return;
+  f.busy = submit.disabled = true;
+  try {
+    await api("node/order", {order:f.orderDraft.map(item => item.id), revision:f.orderRevision});
+    if (modal.open && f.isConnected) modal.close();
+    await refresh();
+    if (state) toast("节点顺序已保存。");
+  } catch (err) {
+    if (!modal.open || !f.isConnected) return;
+    if (err.status === 409) {
+      f.inert = true;
+      failure(Error("节点列表或顺序已变化，本次未保存。请关闭窗口，再打开节点排序重试。"));
+      $("#close").focus({preventScroll:true});
+    } else {
+      submit.disabled = false;
+      failure(err);
+    }
+  } finally { f.busy = false; }
+}
 function nodes() {
   const n = node();
   if (!n)
@@ -995,7 +1108,7 @@ function nodes() {
   return (
     title(
       "按项目与实例 ID 区分容器，单击实例所在行查看详情。",
-      tag(localStorage.pause === "yes" ? "已暂停刷新" : "每 5 秒刷新"),
+      `<div class="row node-order-toolbar">${tag(localStorage.pause === "yes" ? "已暂停刷新" : "每 5 秒刷新")}${nodeOrderButton()}</div>`,
     ) +
     `<div class="split"><div class="card nodes">${state.nodes.map((a) => btn(`<span class="node-icon">${icon("nodes")}</span><div>${esc(a.name)}<small class="dot ${a.online ? "" : "off"}">#${a.id} · ${a.instances.length} 实例</small>${nodeRisks(a.id).pending ? `<small class="warn">待处理 ${nodeRisks(a.id).pending}</small>` : ""}</div>`, "select", a.id, n.id === a.id ? "active" : "")).join("")}</div>
   <section class="card"><div class="row">${head(esc(n.name))}<div class="spacer"></div>${status(n)}</div><p>${n.online ? "最近上报" : "以下为历史快照"} · ${date(n.seen)}</p>
@@ -1810,6 +1923,7 @@ const abuseSafetyCauses = {
   auto_action_unresolved:"节点已有未完成的自动处置",
   node_action_spacing:"未达到节点自动处置最小间隔",
   node_daily_budget:"已达到节点每日自动处置预算",
+  fleet_action_budget:"已达到跨节点自动处置预算，需人工复核",
   auto_case_unresolved:"自动处置预约状态不一致，需人工复核",
   observation_coverage:"当前目标缺少同规则的连续有效证据",
 };
@@ -1832,11 +1946,13 @@ function abuseCase(c) {
   const showAI = canAudit && !notRun;
   const caseLabel = coverageCancelled ? "未下发 · 采样覆盖或证据不足" : held ? "未下发 · 维护暂停" : suppressed ? "未执行 · 安全门槛" : knownStatus(abuseCaseLabels, c.status);
   const snapshot = c.snapshot || "—";
+  const caseError = {snapshot_budget_exhausted:"实例已达到自动处置快照数上限；未创建新快照或停止实例",
+    snapshot_inventory_unavailable:"无法核验实例的快照清单；未创建新快照或停止实例"}[c.error] || c.error;
   const failed = !notRun && ["failed", "expired", "snapshot_failed", "stop_failed", "cancelled"].includes(c.status);
   const succeeded = ["succeeded", "banned"].includes(c.status);
   return `<details class="abuse-case"><summary><span><b>${esc(c.target || "未知实例")}</b><small>${esc(abuseTime(c.created))} · #${esc(c.id)}</small></span><span class="abuse-badges">${tag(caseLabel, failed ? "warn" : succeeded ? "" : "gray")}${!canAudit ? "" : notRun ? tag("未请求 AI", "gray") : tag(knownStatus(abuseAILabels, c.ai_status), ["failed", "inspection_failed", "unavailable"].includes(c.ai_status) ? "warn" : "gray")}</span></summary>
-    <div class="abuse-case-body">${evidenceDetail({"记录 ID": c.id, "目标": c.target, "创建时间": abuseTime(c.created), "完成时间": abuseTime(c.finished), "处置状态": caseLabel, ...(notRun ? {"自动任务":"未下发", "AI 状态":"未请求 AI"} : {"处置错误": c.error, "封禁前快照": snapshot, "AI 状态": knownStatus(abuseAILabels, c.ai_status), ...(canAudit ? {"取证错误": c.inspection_error, ...(numericId ? {"AI 报告 ID": reportId} : {})} : {})})})}
-    ${coverageCancelled ? '<p class="note">因连续采样覆盖不足或证据不够新鲜，首发自动封禁预约已取消，未下发，不触发自动 AI。此取消不表示实例已恢复或风险已解除。</p>' : held ? '<p class="note">维护期间取消了尚未下发的自动封禁；不代表风险已解除。</p>' : suppressed ? abuseSafety(c) : c.error ? `<p class="note abuse-error">处置错误：${esc(c.error)}</p>` : ""}
+    <div class="abuse-case-body">${evidenceDetail({"记录 ID": c.id, "目标": c.target, "创建时间": abuseTime(c.created), "完成时间": abuseTime(c.finished), "处置状态": caseLabel, ...(notRun ? {"自动任务":"未下发", "AI 状态":"未请求 AI"} : {"处置错误": caseError, "封禁前快照": snapshot, "AI 状态": knownStatus(abuseAILabels, c.ai_status), ...(canAudit ? {"取证错误": c.inspection_error, ...(numericId ? {"AI 报告 ID": reportId} : {})} : {})})})}
+    ${coverageCancelled ? '<p class="note">因连续采样覆盖不足或证据不够新鲜，首发自动封禁预约已取消，未下发，不触发自动 AI。此取消不表示实例已恢复或风险已解除。</p>' : held ? '<p class="note">维护期间取消了尚未下发的自动封禁；不代表风险已解除。</p>' : suppressed ? abuseSafety(c) : caseError ? `<p class="note abuse-error">处置错误：${esc(caseError)}</p>` : ""}
     ${showAI && c.inspection_error ? `<p class="note abuse-error">取证未完成：${esc(c.inspection_error)}</p>` : ""}
     ${showAI && ["failed", "inspection_failed"].includes(c.ai_status) ? '<p class="note abuse-error">AI 或取证未完成。规则命中记录仍可核查；如已保存进程证据，可继续读取，不代表 AI 已成功或无风险。</p>' : ""}
     <div><b>触发原因 · ${Array.isArray(c.reasons) ? c.reasons.length : 0}</b><div class="abuse-reasons">${Array.isArray(c.reasons) && c.reasons.length ? c.reasons.map(abuseReason).join("") : "<p>未记录触发详情。</p>"}</div></div>
@@ -1987,7 +2103,7 @@ function agents() {
   const pending = hasPermission("nodes") ? state.pending || [] : [];
   const summary = n ? `<section class="card">
     <div class="line row agent-heading"><div><h2>节点管理</h2><small>${total} 个节点 · ${online} 在线 · ${total-online} 离线或等待</small></div><div class="spacer"></div>
-    <select id="agent-select" aria-label="选择管理节点">${state.nodes.map(a=>`<option value="${a.id}" ${a.id === n.id ? "selected" : ""}>${esc(a.name)} · ${a.online ? "在线" : "离线或等待"}</option>`).join("")}</select></div>
+    ${nodeOrderButton()}<select id="agent-select" aria-label="选择管理节点">${state.nodes.map(a=>`<option value="${a.id}" ${a.id === n.id ? "selected" : ""}>${esc(a.name)} · ${a.online ? "在线" : "离线或等待"}</option>`).join("")}</select></div>
     <div class="row agent-heading"><span class="node-icon">${icon("agents")}</span><b>${esc(n.name)}</b>${status(n)}${tag(n.version ? "v"+n.version : "等待上报", n.version === state.version ? "" : "warn")}${n.seen && Math.abs(n.sampled-n.seen)>90 ? tag("时钟偏差", "warn") : ""}<div class="spacer"></div>${btn("整机状态", "select", n.id)}${btn("资源历史", "selectHostHistory", n.id)}${btn("重命名", "rename", n.id)}</div>
     <div class="host-grid agent-metrics">
     <div><small>运行方式</small><b>${mode}</b><small>${esc(n.arch || "—")} · 主控 v${state.version}</small></div>
@@ -2721,7 +2837,29 @@ function integrationSettings(c) {
   return `<section class="card ai-card"><div class="ai-card-header row"><h2>OpenAI 兼容审计</h2><div class="spacer"></div><span class="ai-card-status badge gray">读取中</span>${icon("audit", 21)}</div><div id="ai-config"></div></section>
     <section class="card">${head("外部服务")}<div class="list">${Object.entries(integrations).map(([id, info]) =>
       `<div class="line row service-row"><div><b>${info.title}</b><small>${info.summary}</small>${id === "tg" ? `<small>待发送 ${unit(state.tg_queue?.pending)} · 累计过期未送达 ${unit(c.tg_expired_count || 0)}${state.tg_queue?.oldest ? " · 最早 " + date(state.tg_queue.oldest) : ""}</small>` : ""}</div><div class="spacer"></div>${tag(state.services[id] ? "已配置" : "未配置", state.services[id] ? "" : "gray")}${btn(state.services[id] ? "编辑" : "配置", "integration", id)}</div>`
-    ).join("")}</div></section>`;
+    ).join("")}</div></section>
+    ${telegramSettings(c)}`;
+}
+function telegramSettings(c) {
+  if (!state.services.tg || state.demo) return "";
+  const time = value => Number.isInteger(value) && value >= 0 && value <= 1439
+    ? `${String(Math.floor(value / 60)).padStart(2,"0")}:${String(value % 60).padStart(2,"0")}` : "";
+  const prefs = state.telegram_notifications;
+  return `${prefs ? `<section class="card">${head("Telegram 通知设置")}
+    <form id="telegram-notifications"><div class="fields">
+    <label>Incus 存储池用量阈值（%，0 关闭）<input type="number" name="pool_threshold" required min="0" max="100" step="1" value="${esc(prefs.pool_threshold)}"><small>按单池当前有效用量提醒；持续超限不重复，降至阈值以下后重新触发。</small></label>
+    <label class="remote-backup-consent"><input type="checkbox" name="backup_results" ${prefs.backup_results ? "checked" : ""}><span>推送容器备份结果<br><small>包含节点、实例和结果，不发送备份文件、对象名或凭据。</small></span></label>
+    <label>IANA 时区<input name="timezone" required maxlength="128" value="${esc(prefs.timezone)}" placeholder="例如 Asia/Shanghai"><small>夜间静默使用本地时间，自动处理夏令时。摘要仍按 UTC 调度。</small></label>
+    <label>静默开始<input type="time" name="quiet_start" value="${time(prefs.quiet_start)}"></label>
+    <label>静默结束<input type="time" name="quiet_end" value="${time(prefs.quiet_end)}"></label></div>
+    <div class="row line"><small>支持跨午夜；起止均留空关闭。夜间普通推送无声送达，自动封禁结果及备份失败或结果未确认仍正常推送。手动 /mute 优先。</small><div class="spacer"></div><button class="primary">保存 Telegram 通知设置</button></div></form></section>` : ""}
+    ${Object.hasOwn(c,"tg_digest_daily") ? `<section class="card">${head("Telegram 定时值班摘要")}
+    <form id="telegram-schedule"><div class="fields"><label>日报（UTC，留空关闭）<input type="time" name="tg_digest_daily" value="${time(c.tg_digest_daily)}"></label>
+    <label>周报（每周一 UTC，留空关闭）<input type="time" name="tg_digest_weekly" value="${time(c.tg_digest_weekly)}"></label></div>
+    <div class="row line"><small>仅发送风险、在线及处置数量，不含实例和 IP。手动 /mute 或主控长时间离线时跳过，不补发。</small><div class="spacer"></div><button class="primary">保存摘要设置</button></div></form></section>` : ""}`;
+}
+function telegramMinute(text) {
+  return text ? text.split(":").reduce((h,m) => +h * 60 + +m) : -1;
 }
 function dataSettings(c) {
   const canBackup = hasPermission("backup"), canManageData = hasPermission("data");
@@ -2747,6 +2885,10 @@ function settings() {
 const operationActions = new Map([
   ["rebind", "重新绑定节点"], ["pair", "生成配对码"], ["pair/cancel", "取消配对码"],
   ["node/rename", "重命名节点"], ["node/interval", "修改采集周期"], ["node/revoke", "撤销节点"],
+  ["node/order", "调整节点顺序"],
+  ["tg/ack", "Telegram 确认已阅"], ["tg/mute", "Telegram 暂停推送"], ["tg/unmute", "Telegram 恢复推送"],
+  ["telegram/schedule", "调整 Telegram 值班摘要计划"],
+  ["control/auto_ban", "自动封禁任务"],
   ["maintenance", "修改维护暂停"], ["instance-meta", "编辑实例标签与备注"], ["abuse/policy", "修改自动处置策略"],
   ["control/ban", "请求封禁"], ["control/unban", "请求解封"], ["backup/request", "请求容器备份"],
   ["backup/scheduled", "计划自动触发容器备份"], ["backup/schedule", "配置计划备份"], ["restore/request", "请求恢复到新实例"],
@@ -2964,6 +3106,12 @@ document.addEventListener("click", async (e) => {
     if (await dataViews.handleAction(action, b)) return;
     if (await managementViews.handleAction(action, id || "")) return;
     switch (action) {
+      case "nodeOrder":
+        editNodeOrder();
+        return;
+      case "moveNodeOrder":
+        moveNodeOrder(b);
+        return;
       case "instanceDisplay":
         editInstanceDisplay();
         return;
@@ -3191,6 +3339,7 @@ document.addEventListener("submit", async (e) => {
   if (dataViews.handlesForm(formId)) return dataViews.handleSubmit(f, e.submitter);
   if (formId === "administrator-form") return submitAdministrator(f);
   if (formId === "instance-display-form") return saveInstanceDisplay(f);
+  if (formId === "node-order-form") return submitNodeOrder(f);
   if (formId === "remote-backup-form") return submitRemoteBackup(f);
   if (formId === "maintenance-form" || formId === "instance-meta-form") return submitAnnotation(f, e.submitter);
   const d = Object.fromEntries(new FormData(f)),
@@ -3226,6 +3375,13 @@ document.addEventListener("submit", async (e) => {
           <p>将下方配对码粘贴到终端提示中。关闭后不再显示。</p>${commandBox(esc(res.code), "pair-secret")}`);
         return;
       }
+      case "telegram-schedule":
+        await api("telegram/schedule", {tg_digest_daily:telegramMinute(d.tg_digest_daily), tg_digest_weekly:telegramMinute(d.tg_digest_weekly)});
+        break;
+      case "telegram-notifications":
+        await api("telegram/notifications", {pool_threshold: +d.pool_threshold, backup_results: d.backup_results === "on",
+          timezone: d.timezone.trim(), quiet_start: telegramMinute(d.quiet_start), quiet_end: telegramMinute(d.quiet_end)});
+        break;
       case "policies":
       case "config":
         await api(
@@ -3248,7 +3404,7 @@ document.addEventListener("submit", async (e) => {
     if (formId !== "sign") toast("操作完成");
   } catch (err) {
     if (formId === "sign") $("#error").textContent = err.message;
-    else if (modal.open && f.isConnected) failure(err);
+    else if ((modal.open || formId === "telegram-notifications") && f.isConnected) failure(err);
   } finally {
     b.disabled = false;
     b.textContent = old;

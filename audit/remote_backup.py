@@ -3,7 +3,7 @@ import json
 import re
 from uuid import uuid4
 
-from . import control, store as s
+from . import control, notify, store as s
 from backup_status import (PROGRESS_MAX_BYTES, TIMELINE_PHASES, validate_backup_progress,
                            validate_backup_timeline)
 
@@ -65,13 +65,31 @@ def busy(db, ident, ts):
     return _backup_busy(db, ident, ts) or remote_restore.busy(db, ident, ts)
 
 
+def _notify_enabled(db):
+    row = db.execute('SELECT value FROM kv WHERE key=?', (notify.BACKUP_ENABLED,)).fetchone()
+    return row is not None and row[0] == 1
+
+
+def _queue_result(db, name, target, status, error, ts):
+    db.execute('INSERT INTO outbox(ts,body,kind) VALUES(?,?,?)',
+               (ts, notify.backup_result(name, target, error), notify.BACKUP_RESULT + status))
+
+
 def _expire(db, ts, ident=None):
     scope = '' if ident is None else ' AND node=?'
     node_arg = () if ident is None else (ident,)
-    db.execute("UPDATE remote_backup_jobs SET status='expired',finished=expires,error='not_claimed' "
-               "WHERE status='pending' AND expires<=?" + scope, (ts, *node_arg))
-    db.execute("UPDATE remote_backup_jobs SET status='uncertain',finished=?,error='needs_review' "
-               "WHERE status='claimed' AND claimed<=?" + scope, (ts, ts - RESULT_SECONDS, *node_arg))
+    enabled = _notify_enabled(db)
+    returning = ' RETURNING node,target,status,error,finished' if enabled else ''
+    for query, args in (("UPDATE remote_backup_jobs SET status='expired',finished=expires,error='not_claimed' "
+                         "WHERE status='pending' AND expires<=?", (ts,)),
+                        ("UPDATE remote_backup_jobs SET status='uncertain',finished=?,error='needs_review' "
+                         "WHERE status='claimed' AND claimed<=?", (ts, ts - RESULT_SECONDS))):
+        changed = db.execute(query + scope + returning, (*args, *node_arg))
+        if enabled:
+            for row in changed.fetchall():
+                node = db.execute('SELECT name FROM nodes WHERE id=?', (row['node'],)).fetchone()
+                if node:
+                    _queue_result(db, node['name'], row['target'], row['status'], row['error'], row['finished'])
 
 
 def _active_claim(row, ts):
@@ -236,6 +254,8 @@ def claim(db, token, data):
         return {'job': None}
     if not _eligible(_snapshot(node, row['target'], row['uuid']), bool(row['allow_stop'])):
         db.execute("UPDATE remote_backup_jobs SET status='failed',finished=?,error='preflight' WHERE id=?", (ts, row['id']))
+        if _notify_enabled(db):
+            _queue_result(db, node['name'], row['target'], 'failed', 'preflight', ts)
         return {'job': None}
     # A claim is never served a second time, even when its HTTP response is lost.
     db.execute("UPDATE remote_backup_jobs SET status='claimed',claimed=? WHERE id=?", (ts, row['id']))
@@ -267,6 +287,10 @@ def result(db, token, data):
     if row['status'] == 'claimed' and row['claimed'] + RESULT_SECONDS > ts:
         db.execute('UPDATE remote_backup_jobs SET status=?,finished=?,error=?,artifact=? WHERE id=?',
                    (status, ts, error, artifact, job))
+        # Queue only for the first accepted terminal receipt, in the job write
+        # transaction. Replays, rejected results and optional telemetry do not notify.
+        if _notify_enabled(db):
+            _queue_result(db, node['name'], row['target'], status, error, ts)
     else:
         s.require((row['status'], row['error'], row['artifact']) == (status, error, artifact))
     return {'ok': True}

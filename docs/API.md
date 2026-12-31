@@ -23,6 +23,9 @@
 | GET `/integrations` | 分组返回 `ai,tg,dav` 非密钥字段和 `has_secret` 布尔值，仅管理员；AI 另含 `AI_ENABLED`（布尔）及 `AI_SYSTEM_PROMPT`（字符串） |
 | POST `/integrations` | `{"service":"ai","action":"save","fields":{"AI_ENABLED":true,"AI_BASE_URL":"https://example.com/v1","AI_MODEL":"example","AI_API_KEY":"...","AI_SYSTEM_PROMPT":""}}`；`tg` 用 `TG_USER_ID,TG_TOKEN,TG_TONE`，`dav` 用 `DAV_URL,DAV_USER,DAV_PASSWORD`。除 `AI_ENABLED` 为布尔值外其余配置字段为字符串。支持 `save,test,disable`，AI 额外支持 `models`，详见下文。 |
 | POST `/node` | `{"id":1,"interval":15}` 修改采集周期（5–300），`{"id":1,"name":"new-name"}` 重命名，或 `{"id":1,"confirm":"node-01"}` 撤销 |
+| POST `/node/order` | `{"order":[2,1],"revision":"<node_order_revision>"}`：原子替换全局节点顺序。需要节点管理权限并提交每个现存节点 ID 恰好一次（最多 2000）；列表、顺序、绑定或写入版本已变化时返回 409，不触碰单节点的处置版本。 |
+| POST `/telegram/schedule` | 全权账号设置 `{"tg_digest_daily":480,"tg_digest_weekly":-1}`，UTC 分钟 0–1439；`-1` 为关闭。周报每周一，错过 15 分钟窗口或静音时不补发。返回保存的两个配置值。 |
+| POST `/telegram/notifications` | 仅全权账号。完整设置 `{"pool_threshold":85,"backup_results":true,"quiet_start":1380,"quiet_end":420,"timezone":"Asia/Shanghai"}`；阈值为 0–100（0 关闭）；本地日内分钟 0–1439（可跨午夜，起止不能相同；均为 `-1` 则关闭）。返回保存内容；全权账号也可从 `/dashboard.telegram_notifications` 读取。 |
 | POST `/ack` | `{"id":7}` 确认未恢复且尚未确认的事件 |
 | POST `/control` | `{"id":1,"target":"default/ct-01","uuid":"12345678-1234-4123-8123-123456789abc","action":"ban","confirm":"default/ct-01"}` → `{id,action,status,error,expires}`；`action` 仅 `ban` / `unban`，异步任务，详见下文。 |
 | POST `/abuse/policy` | 管理员保存独立节点自动滥用策略：`{"id":1,"policy":{...},"confirm":"node-01"}` → `{policy}`，启用必须输入完整节点名称。见下文。 |
@@ -42,26 +45,27 @@
 
 | ID | 可操作接口（除特别标注均为 POST） |
 |---|---|
-| `nodes` | `/pair`、`/rebind`、`/pair/cancel`、`/node`、`/maintenance`、`/instance-meta` |
+| `nodes` | `/pair`、`/rebind`、`/pair/cancel`、`/node`、`/node/order`、`/maintenance`、`/instance-meta` |
 | `alerts` | `/ack` |
 | `audit` | `/audit`、`/inspection`、`/inspection/status`、`/audit/evidence` |
 | `control` | `/control`、`/abuse/policy` |
 | `backup` | `/backup`、`/backup/request`、`/backup/history` |
 | `data` | `/data/inventory`、`/data/preview`、`/data/clean`、`/data/retention`、`/data/policy`，以及兼容 `/storage`、`/purge`；日志模式和全局策略写入另需全权 |
 | `settings` | `/settings`（含兼容的全局 `raw_hours`、`trend_days`、`event_days`、告警及数据库备份调度，不接受 `logs_days`、`operations_days`、`cleanup_minute`） |
-| 仅全权账号 | GET/POST `/administrators`、GET/POST `/integrations`、POST `/system/health` |
+| 仅全权账号 | GET/POST `/administrators`、GET/POST `/integrations`、POST `/system/health`、POST `/telegram/schedule`、POST `/telegram/notifications` |
 
 `dashboard.administrator` 为 `{username,superuser,permissions}`，其中 `permissions` 是有效权限 ID；全权管理员包含表中所有可授予权限及专属能力。登录名不区分 ASCII 大小写。Agent 接口继续使用独立的配对/令牌认证。
 
 自 v0.12，`rebind`、`node`、`maintenance`、`instance-meta`、`abuse/policy`、`control`、`backup/request`、`inspection` 请求必须附上确认时使用的 `node_revision`（取自 `dashboard.nodes[].revision`）。节点设置写入、重新绑定准备及实际绑定会更换该版本；普通心跳不更换。服务端在执行写事务内比较，不一致、缺失或节点已撤销返回 `409`，不下发请求；应刷新并重新人工确认，不能取新版本后自动重试。Agent 令牌协议不变。后续各接口的原字段说明省略了这一通用字段。
 
-`GET /operations` 仅全权账号可读，返回最近 100 条、默认保留 90 天（可改 `operations_days`）的 `{operations:[{id,ts,actor,action,node,node_name,target,job,outcome,finished,status}]}`。其中 `outcome` 是网页请求层的 `applied` / `queued` / `rejected` / `failed`；Agent 回执另以 `status` 和 `finished` 表示，`sent`、`claimed`、`expired`、`uncertain`、`unknown` 不代表执行成功或一定没有执行。记录不含密码、配对码、令牌、请求正文、备注、异常文本或 WebDAV 路径。当前覆盖网页写操作、网页发起的 Agent 作业回执、root 密码重置及计划备份下发（附 schedule 来源）；自动封禁策略、Telegram 和其他宿主机命令继续使用原事件或日志，不假冒为网页管理员操作。未回填旧日志。操作记录随审计数据库归档保存，不作为作业恢复或重放依据。
+`GET /operations` 仅全权账号可读，返回最近 100 条、默认保留 90 天（可改 `operations_days`）的 `{operations:[{id,ts,actor,action,node,node_name,target,job,outcome,finished,status}]}`。其中 `outcome` 是请求或任务登记层的 `applied` / `queued` / `rejected` / `failed`；Agent 回执另以 `status` 和 `finished` 表示，`sent`、`claimed`、`expired`、`uncertain`、`unknown` 不代表执行成功或一定没有执行。记录不含密码、配对码、令牌、请求正文、备注、异常文本或 WebDAV 路径。当前覆盖网页写操作、Agent 作业回执、root 密码重置及计划备份下发（附 schedule 来源）。自动封禁任务记为 `system`，Bot 的已阅/静音/恢复记为 `telegram`；自动抑制仍在处置历史查看，其他宿主机命令保留原有记录。未回填旧日志。操作记录随审计数据库归档保存，不作为作业恢复或重放依据。
 
 `dashboard` 顶层键：
 
 - `ts`、`version`、`demo`：服务器时间、主控版本、是否演示；`services: {ai,dav,tg}` 表示本机服务是否已启用且配置齐全（AI 还要求开关为真），不证明实网可用。
 - `pending[]`：待用配对码的 `name,expires`，不含明文或摘要。
-- `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances,host`。`seen` 为最近有效样本的接收时间，`sampled` 为采样时间，未上报可为 null。重复、倒序或超出时钟容差的上报只返回采样间隔，不累加指标、不更新在线时间，也不下发任务；主控和被控应启用时间同步。离线节点保留最后一次快照，不应加入当前实时总速率。实例可含 `uuid,ban,ban_capable,inspect_capable,auto_ban_capable,new_tcp,sample_span`（见被控协议）及最近同节点/目标/UUID 的 `control` 任务摘要。每个节点另含 `abuse_policy`、只读提示 `abuse_policy_capacity`（见下文）和最新 10 条 `abuse_cases`。
+- `node_order_revision`：主控排序的并发校验值；节点成员、顺序或相应配置版本变化后重取，日常心跳不改变该值。
+- `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances,host`，按主控保存的全局顺序返回，默认沿用节点 ID 倒序。`seen` 为最近有效样本的接收时间，`sampled` 为采样时间，未上报可为 null。重复、倒序或超出时钟容差的上报只返回采样间隔，不累加指标、不更新在线时间，也不下发任务；主控和被控应启用时间同步。离线节点保留最后一次快照，不应加入当前实时总速率。实例可含 `uuid,ban,ban_capable,inspect_capable,auto_ban_capable,new_tcp,sample_span`（见被控协议）及最近同节点/目标/UUID 的 `control` 任务摘要。每个节点另含 `abuse_policy`、只读提示 `abuse_policy_capacity`（见下文）和最新 10 条 `abuse_cases`。
 - `trend[]`：最近 168 个 UTC 小时中有数据的桶 `hour,peak,rx,tx`。缺桶不要补零。`active` 为未恢复事件总数，`unacked` 为全库未恢复且尚未确认的数量（导航红点）。
 - `events[]`：活动优先、最多 500 条，字段 `id,node,host,target,kind,severity,detail,first,last,hits,ack,ended,uuid,node_revision`（后两者历史可为 null）。`ack`、`ended` 为时间或 null。`end_reason` 为 `disabled` 表示因策略停用而结束，不代表指标恢复。
 - `reports[]`：最近 30 条 `id,ts,node,host,target,level,body,has_evidence`，模型响应不可信，前端仅安全转义和有限 Markdown 渲染；大证据对象由独立接口按需读取。`logs[]` 为最近 30 条 `{ts,action}`。
@@ -183,7 +187,7 @@ Agent 只执行只读、范围验证的取证；`POST /inspection/result` 要求
 }
 ```
 
-上报可附带 `host`（缺省 `{}`）：`mode` 为 `native` 或 `docker`，`record_peers` 为布尔值，数值字段有 `cpu`（整机 0–100）、`cores,uptime,load1,load5,load15,memory,memory_total,swap,swap_total,disk,disk_total,rx_rate,tx_rate,tcp`。保留最新整机快照，并在主控保存一份限时的数值型整机趋势记录，不叠加至实例流量。常驻 Agent 采集或上报失败后等待 30 秒再采集和上报一次，成功后按主控周期执行；不持久化积压数据。
+上报可附带 `host`（缺省 `{}`）：`mode` 为 `native` 或 `docker`，`record_peers` 为布尔值，数值字段有 `cpu`（整机 0–100）、`cores,uptime,load1,load5,load15,memory,memory_total,swap,swap_total,disk,disk_total,rx_rate,tx_rate,tcp`。可选 `disk_inodes_used`、`disk_inodes_total` 是同一宿主采样文件系统的 inode 计数，不可取得时为 `null`；不代表存储池或全主机总量。保留最新整机快照，并在主控保存一份限时的数值型整机趋势记录，不叠加至实例流量。常驻 Agent 采集或上报失败后等待 30 秒再采集和上报一次，成功后按主控周期执行；不持久化积压数据。
 
 `project,name,status` 必填；未知数值可省略或为 null，禁止用 0 代替未知。`rx/tx` 为网卡累计，`*_bytes` 为本周期增量。`info` 只允许镜像、存储池、配额、CPU、内存和网卡展示字段。主控可补充 `cpu_pct`、`rx_pct`、`tx_pct` 作为套餐占用率。`processes` 为进程数，`tcp` 为 ESTABLISHED，`new_tcp` 是连续有效采样中新增可观察的 ESTABLISHED 套接字数（不是全部真实短连接）；`sample_span` 为本次增量跨度秒数（向上取整，1–600），`tcp_total` 不含监听，`syn` 为握手状态合计，`time_wait` 为等待关闭计时的数量。`listen` 为最多 128 个 TCP 监听端口，`listen_count` 是实际端口数。`src_count`、`dst_count` 为估计来源/去向的不同 IP 数量。仅在被控显式开启时提交 `src`、`dst`（各最多 16 个 IP 到并发数的映射），不提交原始连接表、载荷、密码或完整配置。
 
@@ -211,6 +215,7 @@ Agent 的实例快照可含 `subnet_scan:{window_seconds:120,port,destinations,s
 ## v0.9.0 审计预设、通知与附加取证
 
 - `/dashboard` 新增 `audit_presets`（固定 `{id,label,description,prompt}` 数组），Web 端可预览并在 `/audit` 传 `preset`。接受 `comprehensive` 综合（默认）、`proxy_tunnel` 公共代理与隧道、`scan_bruteforce` 扫描与爆破、`network_attack` 攻击与异常外联、`process_identity` 进程伪装、`resource` 资源与流量、`false_positive` 误判复核。未知 ID 返回 400；不传时兼容旧客户端。选项仅附加模型关注重点，不提升采集权限、不改变处置策略；报告记录选用名称，进程报告证据另存 `audit_preset`。
+- 容量提醒依据已接受的池容量越线，不由预测触发。网页业务备份通知依据 Worker 的可信终态回执或任务超时，重复回执不再次通知；不包含备份对象、凭据或错误原文。夜间静默通过 Telegram 的 `disable_notification` 无声投递普通消息；自动封禁终态、备份失败及无法确认的备份结果不套用夜间无声，手动静音优先。
 - `TG_TONE` 为 `cat`（默认）或 `plain`；仅更新话术不清空 TG 队列或轮询 offset。`/dashboard` 的 `tg_queue` 是 `{pending,oldest}`，`oldest` 为最早待发 Unix 秒或 null；`settings.tg_expired_count` 为累计过期数量。普通通知保留 15 分钟，自动处置终态最长保留 24 小时，晚送保留原始时间；关闭、切换账号或静音按策略清理消息，不能保证外部送达。
 - 进程条目可含 `tcp_activity`：`in_public_peers,out_public_peers,syn_public_peers,in_loopback_sockets,out_loopback_sockets,syn_retransmit_sockets,smtp25_out_public_sockets,smtp25_out_public_peers,smtp25_syn_public_sockets,smtp25_syn_public_peers`，为匿名即时不同地址数或 socket 数（不是客户端/请求/实际邮件数）；`process_resources`：`age_s`、`cpu_avg_millicores`（生命周期平均 CPU，1000=单核 100%）、`rss_kib`。新增标记 `miner_tool,kernel_name_user_exe,ssh_transport_proxy_args`，均是需要复查的线索；缺失的旧 Agent 字段不可当零。
 - 容器行可含 `incarnation`（匿名 64 位十六进制字符串），用于区分启动/命名空间身份。变化使旧观察失效，历史按可用实例 UUID 过滤；采样时间用于历史和小时归属，增量区间超过 600 秒、基线重置或明确重叠时不累计。跨整点增量按终点归属，不是按秒精确拆分；缺测不等于零，统计不是全量网络日志。事件 `end_reason=identity_changed` 指监测对象变化而不是恢复。
@@ -241,6 +246,8 @@ Telegram `/health [页码]` 是已授权私聊中的只读命令，分页输出�
 ## 逐池容量、维护和实例注记
 
 - `POST /pool-history` 需管理员会话，正文 `{node,pool,hours}`；`hours` 接受 1/6/24/72/168/336，受 `raw_hours` 截断。UTC 对齐的 `rows` 每桶只取最近测量（不是平均和峰值），`measured_at` 是观测时刻；`missing` 与 `unavailable` 分列、无效用量为 `null`。`samples` 是去重观测次数，`observed_buckets` 是有观测的桶数，`latest` 是查询窗口内最近原始观测；`series_started_at`、`interval` 标记代际起点和名义缓存周期。各池独立，换口径/确认移除会分代，不承诺识别未观测的同名重建。`pressure` 只反映在线节点新鲜且仍匹配最新心跳的池用量：`normal` / `warning`（≥80%） / `critical`（≥90%），否则 `unknown`；这不是告警，不触发处置或推送。`/storage` 与 `/purge` 的历史计数包含 `pool_samples`，不清理当前节点/池投影或防重放水位。
+- 新 Agent 可在每条 `host.storage.pools[]` 中上报 `breakdown:{roots,custom,snapshots,logs}`，分类的形状为 `{bytes,measured,count,status}`。`count:null` 为清单不完整/未知，`bytes:null` 为未测；`partial` 为已测子集，`ok` 且 `count:0` 才表示经盘点的空集合。只保留分类聚合，不回传卷名、配置、路径或日志内容。分类不代表可相加的物理占用。
+- `/pool-history.forecast` 为 `null` 或 `{bytes_per_day,samples,span_seconds,days_to_90,days_to_full}`。以最新同代际同总量的连续观测计算，排除不可用观测与超过 6 小时的间断；在保留期及最多过去 7 天内，每小时取末次，至少 6 个点、跨度 ≥18 小时，并验证持续上升。预测不受图表时段限制，不触发通知或处置。天数 `0` 表示已达到目标，`null` 表示超过 30 天预测范围。
 - `POST /maintenance` 管理请求 `{node,target,uuid,minutes,reason}`。节点级 `target`/`uuid` 均为 `null`；实例级两者必填且必须指向最新接受清单的唯一身份。`minutes` 为 1–1440 时暂停，`0` 仅清除管理员暂停；原因最多 256 个可打印字符，新增必须非空。主控只暂停自动封禁、清空暂停范围的规则证据并停止尚未首次送达的自动预约；已送达结果仍接受且不再重发。普通告警、取证及手动操作不受暂停影响。一次成功的手动解封另设 30 分钟保护，重复回执不顺延；部署未新增 Agent 权限。`/dashboard` 节点与实例 `maintenance` 为 `null` 或 `{until,reason,source,admin_until,unban_until}`，`until` 显示该范围最晚保护结束；`admin_until` 只表示可单独移除的管理员暂停，`unban_until` 是解封保护的独立期限。普通日志与外部通知不含自由文本理由。
 - `POST /instance-meta` 管理请求 `{node,target,uuid,tags,note}`，最多 8 个非空标签（每个 32 字符）、备注最多 512 个可打印字符；空数组及空字符串清除。返回 `{meta:null}` 或 `{meta:{tags,note,updated}}`，相同字段也出现在对应 `/dashboard` 实例。配对代际、目标名、UUID 都必须匹配。重新绑定、过期身份不沿用；离线与消失不同。注记不进入 Agent、TG、AI、普通日志或实例取证输入；数据库备份可能包含注记，请不要填凭据。
 - Agent 心跳可带 `host.backup_status` v1，仅单份选定回执：`version,outcome,started_at,finished_at,published_at,phases,size_bytes,sha256,manual_reconcile`。不存在或无效时，下一次被接受的新心跳移除可见投影；重放不会覆盖。仅 `/dashboard` 对应节点可见；不进入历史、通用快照、数据库归档或外部通知。上传确认不代表已验证可恢复，离线期间撤回不会马上在主控生效。

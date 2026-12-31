@@ -37,7 +37,7 @@ class ManagementAPI(unittest.TestCase):
         self.api = Controller(self.path, '', 0, {'ADMIN_PASSWORD_HASH': self.password_hash})
         self.addCleanup(self.api.server_close)
         with s.connect(self.path, True) as db:
-            for username, permissions in (('backup', ['backup']), ('monitor', [])):
+            for username, permissions in (('backup', ['backup']), ('monitor', []), ('nodes', ['nodes'])):
                 administrators.change(db, ('create', username, False, permissions, self.password_hash))
             code = s.issue(db, 'management-node')
         serving = Thread(target=self.api.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
@@ -105,6 +105,71 @@ class ManagementAPI(unittest.TestCase):
     def database_state(self):
         with s.connect(self.path) as db:
             return tuple(db.iterdump())
+
+    def test_shared_node_order_permission_staleness_and_new_nodes(self):
+        def dashboard(cookie):
+            return self.request('dashboard', 200, None, cookie, method='GET')[0]
+
+        def ids(state):
+            return [node['id'] for node in state['nodes']]
+
+        first = dashboard(self.full)
+        self.assertEqual(ids(first), [self.other_node, self.node])
+        payload = dict(order=list(reversed(ids(first))), revision=first['node_order_revision'])
+        self.request('node/order', 401, payload)
+        self.request('node/order', 403, payload, self.monitor)
+        manager = self.login('nodes')
+        for invalid in ([self.node], [self.node, self.node], [True, self.other_node], [self.node, 999999]):
+            self.request('node/order', 400, payload | {'order': invalid}, manager)
+        self.assertEqual(ids(dashboard(self.monitor)), ids(first))
+        self.request('node/order', 200, payload, manager)
+        ordered = dashboard(self.monitor)
+        self.assertEqual(ids(ordered), payload['order'])
+        self.assertEqual({n['id']: n['revision'] for n in first['nodes']},
+                         {n['id']: n['revision'] for n in ordered['nodes']})
+        self.assertNotEqual(ordered['node_order_revision'], first['node_order_revision'])
+        self.request('node/order', 409, payload | {'order': ids(first)}, manager)
+        with s.connect(self.path, True) as db:
+            s.enroll(db, s.issue(db, 'third-agent'))
+            s.enroll(db, s.issue(db, 'fourth-agent'))
+        self.request('node/order', 409, dict(order=ids(first), revision=ordered['node_order_revision']), manager)
+        s.init(self.path)
+        latest = dashboard(self.monitor)
+        self.assertEqual([n['name'] for n in latest['nodes']],
+                         ['management-node', 'other-management-node', 'third-agent', 'fourth-agent'])
+        with s.connect(self.path) as db:
+            row = db.execute("SELECT actor,target FROM operations WHERE action='node/order' AND outcome='applied'").fetchone()
+            self.assertEqual(tuple(row), ('nodes', None))
+
+    def test_telegram_schedule_requires_full_admin_and_valid_utc_minutes(self):
+        payload = dict(tg_digest_daily=480, tg_digest_weekly=-1)
+        self.request('telegram/schedule', 401, payload)
+        self.request('telegram/schedule', 403, payload, self.monitor)
+        self.request('telegram/schedule', 400, payload | {'tg_digest_daily': 1440}, self.full)
+        self.request('telegram/schedule', 400, payload | {'tg_digest_daily': True}, self.full)
+        self.request('telegram/schedule', 400, {'tg_digest_daily': 0}, self.full)
+        self.request('telegram/schedule', 200, payload, self.full)
+        self.request('settings', 400, {'tg_digest_daily': 0}, self.full)
+        state, _ = self.request('dashboard', 200, None, self.full, method='GET')
+        self.assertEqual({key: state['settings'][key] for key in payload}, payload)
+        with s.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT outcome FROM operations WHERE action='telegram/schedule' "
+                                        "AND outcome='applied'").fetchone()[0], 'applied')
+
+    def test_node_order_migration_and_heartbeat_do_not_move_nodes(self):
+        with s.connect(self.path, True) as db:
+            db.execute('ALTER TABLE nodes DROP COLUMN display_order')
+        s.init(self.path)
+        first, _ = self.request('dashboard', 200, None, self.full, method='GET')
+        self.assertEqual([r['id'] for r in first['nodes']], [self.other_node, self.node])
+        self.request('report', 200, dict(instances=[], sampled=s.now(), arch='test', version='test',
+                     host=dict(disk_inodes_used=0, disk_inodes_total=2048, unexpected='not stored')),
+                     headers={'Authorization': 'Bearer ' + self.agent, 'X-Audit': None})
+        latest, _ = self.request('dashboard', 200, None, self.monitor, method='GET')
+        self.assertEqual(first['node_order_revision'], latest['node_order_revision'])
+        self.assertEqual(latest['nodes'][1]['host'], dict(disk_inodes_used=0, disk_inodes_total=2048))
+        self.assertEqual(s.clean_host(dict(disk_inodes_used=10, disk_inodes_total=9)),
+                         dict(disk_inodes_used=None, disk_inodes_total=None))
 
     def timeline(self):
         return dict(version=1, duration_ms=14, stages=[dict(

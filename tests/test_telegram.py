@@ -1,11 +1,16 @@
+from io import BytesIO
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch, Mock
 
-from audit import notify, store as s
-from audit.services import Services, telegram_command
+from audit import administrators, notify, store as s
+from audit.services import (Services, configure_telegram_digest, configure_telegram_notifications,
+                            queue_telegram_digests, report_telegram_capacity, telegram_command,
+                            telegram_preferences, telegram_quiet)
+from controller import Controller, Handler
 
 
 class TelegramTests(unittest.TestCase):
@@ -86,6 +91,20 @@ class TelegramTests(unittest.TestCase):
             svc.poll()
             self.assertNotIn('主人', bot.call_args.kwargs['text'])
 
+    def test_telegram_writes_use_unified_deduplicated_operation_history(self):
+        self.event()
+        self.assertIsNone(self.command('/ack 1', chat={'type': 'group', 'id': 7}))
+        self.command('/ack 1')
+        self.command('/ack 1')
+        self.command('/mute 15')
+        self.command('/unmute')
+        self.command('/unmute')
+        with s.connect(self.path) as db:
+            rows = db.execute('SELECT actor,action,node,target FROM operations ORDER BY id').fetchall()
+            self.assertEqual([tuple(row) for row in rows], [
+                ('telegram', 'tg/ack', 1, 'p/ct_1'), ('telegram', 'tg/mute', None, None),
+                ('telegram', 'tg/unmute', None, None)])
+
     def test_digest_access_arguments_help_and_empty_read_only(self):
         db = Mock()
         for msg in (self.message('/digest', chat={'type': 'group', 'id': 7}),
@@ -121,6 +140,47 @@ class TelegramTests(unittest.TestCase):
         week = self.command('/digest 7')
         self.assertIn('历史配置仅保留 2 天，窗口覆盖可能不完整', week)
         self.assertIn('累计过期未送达 0', week)
+
+    def test_scheduled_digest_utc_slots_and_delivery_privacy(self):
+        monday = int(datetime(2026, 1, 5, tzinfo=timezone.utc).timestamp())
+        slot = monday + 8 * 3600
+        self.event(detail='private detail 203.0.113.42')
+        with s.connect(self.path, True) as db:
+            configure_telegram_digest(db, dict(tg_digest_daily=480, tg_digest_weekly=480))
+            for ts in (slot - 1, slot, slot + 10):
+                queue_telegram_digests(db, s.settings(db), ts, 'cat')
+            rows = s.records(db, 'SELECT kind,ts,body FROM outbox ORDER BY id')
+            self.assertEqual([r['kind'] for r in rows], ['tg_digest_daily', 'tg_digest_weekly'])
+            self.assertTrue(all(r['ts'] == slot and '主人，' in r['body'] and '203.0.113.42' not in r['body'] for r in rows))
+            text, selected = notify.batch(rows, self.env, now=slot)
+            self.assertEqual(len(selected), 2)
+            self.assertIn('【值班日报】', text)
+            self.assertIn('【值班周报】', text)
+            # Mute and a missed grace window do not result in catch-up sends.
+            tuesday = slot + 86400
+            s.put(db, 'mute', tuesday + 600)
+            queue_telegram_digests(db, s.settings(db), tuesday + 1, 'plain')
+            s.put(db, 'mute', tuesday + 2)
+            queue_telegram_digests(db, s.settings(db), tuesday + 3, 'plain')
+            queue_telegram_digests(db, s.settings(db), tuesday + 86400 + 900, 'plain')
+            self.assertEqual(db.execute('SELECT count(*) FROM outbox').fetchone()[0], 2)
+            configure_telegram_digest(db, dict(tg_digest_daily=-1, tg_digest_weekly=480))
+            self.assertEqual([r[0] for r in db.execute('SELECT kind FROM outbox')], ['tg_digest_weekly'])
+            s.expire_outbox(db, tuesday)
+            queue_telegram_digests(db, s.settings(db), tuesday + 2 * 86400, 'plain')
+            queue_telegram_digests(db, s.settings(db), slot + 7 * 86400, 'plain')
+            self.assertEqual(db.execute('SELECT kind FROM outbox').fetchone()[0], 'tg_digest_weekly')
+
+    def test_tick_schedules_only_with_configured_telegram(self):
+        monday = int(datetime(2026, 1, 5, tzinfo=timezone.utc).timestamp())
+        with s.connect(self.path, True) as db:
+            configure_telegram_digest(db, dict(tg_digest_daily=0, tg_digest_weekly=-1))
+        with patch('audit.services.s.now', return_value=monday):
+            Services(self.path, {}).tick()
+            self.assertEqual(self.pending(), 0)
+            self.svc.tick()
+            Services(self.path, self.env).tick()
+        self.assertEqual(self.pending(), 1)
 
     def test_digest_event_windows_and_current_heartbeat(self):
         self.ts = 1736380800  # 2025-01-09 00:00:00 UTC
@@ -568,6 +628,200 @@ class TelegramTests(unittest.TestCase):
         self.assertEqual(err.exception.retry_after, 38)
         self.assertNotIn(self.env['TG_TOKEN'], str(err.exception))
         conn.close.assert_called_once()
+
+
+    @staticmethod
+    def prefs(**changes):
+        return dict(pool_threshold=0, backup_results=False, timezone='UTC', quiet_start=-1, quiet_end=-1) | changes
+
+    def configure_notices(self, **changes):
+        with s.connect(self.path, True) as db:
+            return configure_telegram_notifications(db, self.prefs(**changes))
+
+    def test_pool_threshold_only_from_new_current_per_pool_measurements(self):
+        self.enterContext(patch.object(s, 'now', side_effect=lambda: self.ts))
+        self.configure_notices(pool_threshold=90)
+        with s.connect(self.path, True) as db:
+            token = s.enroll(db, s.issue(db, 'capacity-node'))
+        pool = self.health_storage()['pools'][0] | {'total': 10000, 'used': 9000}
+        unavailable = self.health_storage()['pools'][1]
+
+        def report(pools, status='partial', *, measured=None, sampled=None):
+            self.ts += 2
+            storage = self.health_storage(measured_at=self.ts if measured is None else measured,
+                                          pools_status=status, pools=pools)
+            with s.connect(self.path, True) as db:
+                return report_telegram_capacity(db, token, dict(instances=[], version='test', arch='test',
+                                                sampled=self.ts if sampled is None else sampled,
+                                                host={'storage': storage}), response=True)
+
+        report([pool | {'used': 8999}, unavailable])  # do not round up to 90%
+        report([pool], 'ok', measured=self.ts - 700)  # stale cache even with a fresh heartbeat
+        report([pool], 'ok', measured=self.ts + 12, sampled=self.ts + 12)  # future clock skew
+        self.assertEqual(self.pending(), 0)
+        self.ts += 15
+        report([pool, unavailable])  # one valid pool in a partial inventory
+        first = self.ts
+        report([pool, unavailable], sampled=first)  # same report watermark
+        report([pool, unavailable], measured=first)  # new heartbeat, same capacity cache
+        report([pool | {'used': 9850}, unavailable])  # still high
+        report([unavailable], 'unavailable')  # neither absence nor missing measurements re-arm
+        report([pool, unavailable])
+        self.assertEqual(self.pending(), 1)
+        report([pool | {'used': 0}, unavailable])  # current valid low re-arms
+        report([pool, unavailable])
+        report([pool, pool | {'name': 'other-pool'}], 'ok')  # independent pool
+        self.assertEqual(self.pending(), 3)
+        with s.connect(self.path) as db:
+            rows = s.records(db, 'SELECT * FROM outbox ORDER BY id')
+        for row in rows:
+            self.assertEqual(row['kind'], notify.POOL_CAPACITY)
+        text, sent = notify.batch(rows, self.env, 'plain')
+        self.assertEqual(sent, rows)
+        for label in ('capacity-node', 'other-pool', '共享后端', '90.0%', notify.timestamp(first)):
+            self.assertIn(label, text)
+        self.assertNotIn('unknown', text)
+        self.assertNotIn('主人', text)
+        self.configure_notices(pool_threshold=91)
+        self.assertEqual(self.pending(), 0)
+        report([pool | {'used': 9100}, unavailable])
+        self.assertEqual(self.pending(), 1)
+        self.configure_notices()
+        report([pool | {'used': 9900}, unavailable])
+        self.assertEqual(self.pending(), 0)
+
+    def test_quiet_hours_local_boundaries_and_dst(self):
+        def utc(stamp):
+            return int(datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc).timestamp())
+
+        def check(start, end, examples):
+            self.configure_notices(quiet_start=start, quiet_end=end, timezone='America/New_York')
+            with s.connect(self.path) as db:
+                cfg = s.settings(db)
+            for stamp, expected in examples:
+                with self.subTest(stamp=stamp):
+                    self.assertIs(telegram_quiet(cfg, utc(stamp)), expected)
+
+        check(22 * 60, 6 * 60, [('2026-01-12T02:59:59', False), ('2026-01-12T03:00', True),
+                               ('2026-01-12T10:59:59', True), ('2026-01-12T11:00', False),
+                               ('2026-07-12T02:00', True), ('2026-07-12T10:00', False)])
+        check(60, 120, [('2026-11-01T05:30', True), ('2026-11-01T06:30', True), ('2026-11-01T07:00', False)])
+        check(120, 180, [('2026-03-08T06:59:59', False), ('2026-03-08T07:00', False)])
+
+    def test_quiet_hours_delivery_splits_critical_from_silent_and_preserves_manual_mute(self):
+        self.ts = int(datetime(2026, 7, 12, 2, tzinfo=timezone.utc).timestamp())  # 22:00 America/New_York
+        self.configure_notices(timezone='America/New_York', quiet_start=22 * 60, quiet_end=6 * 60)
+        self.enqueue('ordinary')
+        self.enqueue('success', notify.BACKUP_RESULT + 'succeeded')
+        self.enqueue('needs attention', notify.BACKUP_RESULT + 'uncertain')
+        self.enqueue('自动封禁成功 · node', 'abuse:result')
+        self.enqueue('digest', 'tg_digest_daily')
+        with patch.object(s, 'now', side_effect=lambda: self.ts), patch.object(self.svc, 'telegram', return_value=[]) as bot:
+            self.assertIn('夜间静默', self.command('/status'))
+            for _ in range(3):
+                self.svc.poll()
+            self.assertEqual(self.pending(), 0)
+            sends = [call.kwargs for call in bot.call_args_list if call.args[0] == 'sendMessage']
+            first, critical, last = sends
+            self.assertTrue(first['disable_notification'])
+            self.assertIn('备份成功', first['text'])
+            self.assertNotIn('needs attention', first['text'])
+            self.assertNotIn('disable_notification', critical)
+            self.assertIn('备份结果未确认', critical['text'])
+            self.assertIn('封禁成功', critical['text'])
+            self.assertTrue(last['disable_notification'])
+            self.assertIn('值班日报', last['text'])
+            self.command('/mute 1')
+            self.enqueue('manual override', notify.BACKUP_RESULT + 'failed')
+            bot.reset_mock()
+            self.svc.poll()
+            self.assertEqual(self.pending(), 0)
+            self.assertEqual([call.args[0] for call in bot.call_args_list], ['getUpdates'])
+            self.command('/unmute')
+            msg = self.message('/status')
+            bot.side_effect = [[dict(update_id=1, message=msg)], {}]
+            self.svc.poll()
+            self.assertNotIn('disable_notification', bot.call_args.kwargs)  # requested reply
+            bot.side_effect = None
+            self.ts += 8 * 3600  # exact half-open end: 06:00 local
+            self.enqueue('audible again')
+            self.svc.poll()
+            self.assertIn('audible again', bot.call_args.kwargs['text'])
+            self.assertNotIn('disable_notification', bot.call_args.kwargs)
+
+    def test_notification_preferences_http_authorization_validation_and_report_wiring(self):
+        # Drive the real HTTP parser/dispatcher over in-memory byte streams.
+        # The fixture opens no sockets and does not start the Services workers.
+        class MemoryHandler(Handler):
+            def setup(self):
+                self.rfile, self.wfile = self.request
+
+            def finish(self):
+                pass
+
+        env = self.env | {'TG_TOKEN': '123:mock_token'}
+        with patch('controller.ThreadingHTTPServer.__init__', return_value=None):
+            app = Controller(self.path, 'telegram-test-password', 0, env)
+
+        def request(route, status, data=None, **headers):
+            method = 'POST' if data is not None else 'GET'
+            body = json.dumps(data).encode() if data is not None else b''
+            headers = {'Host': 'localhost', 'Origin': 'http://localhost', 'X-Audit': '1',
+                       'Content-Type': 'application/json', 'Content-Length': str(len(body))} | headers
+            crlf = chr(13) + chr(10)
+            raw = crlf.join([f'{method} /api/v1/{route} HTTP/1.1',
+                             *(f'{k}: {v}' for k, v in headers.items()), '', ''])
+            output = BytesIO()
+            MemoryHandler((BytesIO(raw.encode() + body), output), ('127.0.0.1', 0), app)
+            head, payload = output.getvalue().split((crlf * 2).encode(), 1)
+            message = json.loads(payload)
+            self.assertEqual(int(head.split(b' ')[1]), status, message)
+            return message
+
+        with s.connect(self.path, True) as db:
+            root = db.execute("SELECT * FROM administrators WHERE username='incus'").fetchone()
+            administrators.change(db, ('create', 'monitor', False, ['settings'], root['password_hash']))
+            monitor = db.execute("SELECT * FROM administrators WHERE username='monitor'").fetchone()
+            for row in (root, monitor):
+                app.sessions[row['username']] = (self.ts + 3600, row['id'], row['revision'])
+            token = s.enroll(db, s.issue(db, 'api-node'))
+        full, scoped = dict(Cookie='ia=incus'), dict(Cookie='ia=monitor')
+        route = 'telegram/notifications'
+        prefs = self.prefs(pool_threshold=50, backup_results=True, quiet_start=0, quiet_end=1, timezone='Asia/Shanghai')
+        request(route, 401, prefs)
+        request(route, 403, prefs, **scoped)
+        request(route, 401, prefs, **(full | {'Origin': 'http://other.invalid'}))
+        self.assertEqual(request('dashboard', 200, **full)['telegram_notifications'], self.prefs())
+        for bad in ({'timezone': '../localtime'}, {'timezone': 'Unknown/Zone'}, {'quiet_end': -1}, {'quiet_end': 0},
+                    {'pool_threshold': True}, {'pool_threshold': 101}, {'backup_results': 1}, {'TG_TOKEN': 'forbidden'}):
+            with self.subTest(bad=bad):
+                request(route, 400, prefs | bad, **full)
+        self.assertEqual(request(route, 200, prefs, **full), prefs)
+        snapshot = request('dashboard', 200, **full)
+        self.assertEqual(snapshot['telegram_notifications'], prefs)
+        self.assertNotIn('123:mock_token', json.dumps(snapshot))
+        monitor_view = request('dashboard', 200, **scoped)
+        self.assertNotIn('telegram_notifications', monitor_view)
+        self.assertNotIn('Asia/Shanghai', json.dumps(monitor_view))
+        with s.connect(self.path) as db:
+            op = db.execute('SELECT action,target,outcome FROM operations ORDER BY id DESC LIMIT 1').fetchone()
+            self.assertEqual(tuple(op), ('integrations', 'Telegram 通知', 'applied'))
+            self.assertEqual(telegram_preferences(s.settings(db)), prefs)
+        sampled = s.now()
+        pools = self.health_storage()['pools']
+        pools[0]['used'] = 100
+        report = dict(instances=[], version='test', arch='test', sampled=sampled,
+                      host={'storage': self.health_storage(measured_at=sampled, pools=pools)})
+        for _ in range(2):
+            request('report', 200, report, Authorization='Bearer ' + token)
+        self.assertEqual(self.pending(), 1)
+        with patch.object(app.services, 'telegram', return_value=[]) as bot:
+            app.services.poll()
+        self.assertEqual(bot.call_args.args[0], 'sendMessage')
+        self.assertIn('api-node', bot.call_args.kwargs['text'])
+        self.assertEqual(self.pending(), 0)
+        app.demo = True
+        request(route, 400, self.prefs(), **full)
 
 
 if __name__ == '__main__':

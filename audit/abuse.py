@@ -8,7 +8,7 @@ import json
 from collections import Counter
 from uuid import uuid4
 
-from . import control, inspection, maintenance, store as s
+from . import control, inspection, maintenance, operations, store as s
 
 MAX_WINDOW = 1440  # minutes
 DIAGNOSTICS_MAX_ROWS = 4096
@@ -19,6 +19,10 @@ AUTO_TTL = 600
 NODE_ACTION_WINDOW = 1800
 NODE_DAILY_WINDOW = 86400
 NODE_DAILY_LIMIT = 3
+# Controller-wide circuit breaker for correlated incidents across nodes. This
+# non-refundable ledger contains only admitted task IDs and timestamps, not
+# identities or evidence, and is independent of node/history deletion.
+FLEET_BUDGETS = ((300, 3), (86400, 12), (7 * 86400, 40))
 SUPPRESSION_INTERVAL = 1800
 RULES = {
     'traffic': {'enabled': True, 'window_minutes': 60, 'threshold_gb': 50},
@@ -45,6 +49,8 @@ CREATE TABLE IF NOT EXISTS abuse_cases(id TEXT PRIMARY KEY,node INTEGER NOT NULL
 CREATE INDEX IF NOT EXISTS abuse_cases_node ON abuse_cases(node,created);
 CREATE INDEX IF NOT EXISTS abuse_cases_identity ON abuse_cases(node,uuid,created);
 CREATE INDEX IF NOT EXISTS abuse_cases_ai ON abuse_cases(ai_status,finished);
+CREATE TABLE IF NOT EXISTS abuse_admissions(id TEXT PRIMARY KEY, created BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS abuse_admissions_created ON abuse_admissions(created);
 '''
 
 
@@ -421,6 +427,33 @@ def safety_budget(db, node, ts, *, exclude_id=None):
                 daily_window_seconds=NODE_DAILY_WINDOW, daily_limit=NODE_DAILY_LIMIT)
 
 
+def migrate_fleet_budget(db, ts):
+    marker = 'abuse_fleet_budget_migrated'
+    if db.execute('SELECT 1 FROM kv WHERE key=?', (marker,)).fetchone():
+        return
+    # After an upgrade or restoring a legacy archive, existing automatic
+    # admissions also consume budget. Only the newest cap can affect a verdict.
+    window, cap = FLEET_BUDGETS[-1]
+    cutoff = ts - window
+    db.execute("INSERT INTO abuse_admissions(id,created) SELECT id,MAX(created) FROM ("
+               "SELECT id,created FROM abuse_cases WHERE created>? AND status<>'suppressed' "
+               "UNION ALL SELECT id,created FROM commands WHERE created>? AND action='auto_ban'"
+               ') AS known GROUP BY id ORDER BY MAX(created) DESC LIMIT ? ON CONFLICT(id) DO NOTHING',
+               (cutoff, cutoff, cap))
+    s.put(db, marker, 1)
+
+
+def fleet_budget(db, ts, *, exclude_id=None):
+    # Once the largest configured cap is met this can be a bounded index scan:
+    # the newest rows are enough to test each nested window. Never count this
+    # task's own reservation against its first delivery.
+    recent = [row['created'] for row in db.execute(
+        'SELECT created FROM abuse_admissions WHERE created>? AND id<>? ORDER BY created DESC LIMIT ?',
+        (ts - FLEET_BUDGETS[-1][0], exclude_id or '', max(cap for _, cap in FLEET_BUDGETS))).fetchall()]
+    exceeded = [span for span, cap in FLEET_BUDGETS if sum(at > ts - span for at in recent) >= cap]
+    return dict(fleet_budget_windows=exceeded)
+
+
 def safety_causes(safety, qualified_instances):
     causes = []
     if qualified_instances > 1:
@@ -431,6 +464,8 @@ def safety_causes(safety, qualified_instances):
         causes.append('node_action_spacing')
     if safety['daily'] >= NODE_DAILY_LIMIT:
         causes.append('node_daily_budget')
+    if safety.get('fleet_budget_windows'):
+        causes.append('fleet_action_budget')
     return causes
 
 
@@ -449,7 +484,7 @@ def guard_queued(db, node, ts, qualified, *, held_potential=0, coverage_potentia
                         "WHERE c.node=? AND c.action='auto_ban' "
                         "AND c.status='pending' AND c.delivered IS NULL", (ident,)).fetchall()
     for task in queued:
-        safety = safety_budget(db, ident, ts, exclude_id=task['id'])
+        safety = safety_budget(db, ident, ts, exclude_id=task['id']) | fleet_budget(db, ts, exclude_id=task['id'])
         causes = safety_causes(safety, len(qualified) + held_potential + coverage_potential)
         # A missing or inconsistent case is not authorization for first delivery.
         if task['case_status'] != 'pending':
@@ -592,7 +627,7 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
     # instances meeting existing rules are a shared anomaly, not an invitation
     # to pick the first container to stop. Include targets still in cooldown in
     # this check, since a previous disposition does not rule out a shared cause.
-    safety = safety_budget(db, ident, ts)
+    safety = safety_budget(db, ident, ts) | fleet_budget(db, ts)
     causes = safety_causes(safety, len(qualified) + held_potential + coverage_potential)
     safety.update(causes=causes, qualified_instances=len(qualified), phase='admission')
     if held_potential:
@@ -611,6 +646,7 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
         if busy:
             continue
         task_id = str(uuid4())
+        db.execute('INSERT INTO abuse_admissions(id,created) VALUES(?,?)', (task_id, ts))
         expires = ts + max(AUTO_TTL, node['interval'] + 60)
         db.execute('INSERT INTO commands(id,node,target,uuid,action,status,created,expires) VALUES(?,?,?,?,?,?,?,?)',
                    (task_id, ident, target, uuid, 'auto_ban', 'pending', ts, expires))
@@ -618,6 +654,8 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
                    'VALUES(?,?,?,?,?,?,?,?,?)',
                    (task_id, ident, target, uuid, ts, 'pending', dump(policy), dump(context),
                     'pending' if policy['auto_ai'] else 'disabled'))
+        operations.record(db, ts, 'system', 'control/auto_ban', node=ident, node_name=node['name'],
+                          target=target, job=task_id, outcome='queued')
         permit.add(task_id)
         s.log(db, f"自动封禁请求 · {node['name']} · {target} · " + '、'.join(LABELS[r['rule']] for r in context['reasons']))
         busy = True  # Preserve the existing node-level serialization gate.
@@ -636,8 +674,9 @@ def dispatch_info(db, task):
         # Defense in depth for a first delivery; the report path above supplies
         # shared-anomaly cancellation and its audit record. Never gate a valid
         # same-ID retry on its own admission or invalidate a delivered result.
+        ts = s.now()
         if case['status'] != 'pending' or safety_causes(
-                safety_budget(db, task['node'], s.now(), exclude_id=task['id']), 0):
+                safety_budget(db, task['node'], ts, exclude_id=task['id']) | fleet_budget(db, ts, exclude_id=task['id']), 0):
             return None
     return {'inspect': bool(json.loads(case['policy'])['auto_ai'])}
 
@@ -760,8 +799,13 @@ def history_guard(ts):
             (cutoff, cutoff, control.ACK_GRACE, ts))
 
 
+def prune_fleet_budget(db, ts):
+    db.execute('DELETE FROM abuse_admissions WHERE created<=?', (ts - FLEET_BUDGETS[-1][0],))
+
+
 def maintain(db, ts, retention_days):
     reconcile(db, ts)
+    prune_fleet_budget(db, ts)
     db.execute('DELETE FROM abuse_observations WHERE sampled<?', (ts - MAX_WINDOW * 60 - 120,))
     guard, args = history_guard(ts)
     db.execute('DELETE FROM abuse_cases WHERE finished<?' + guard, (ts - retention_days * 86400, *args))

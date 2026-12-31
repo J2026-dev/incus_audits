@@ -135,6 +135,89 @@ class StorageSampling(unittest.TestCase):
         self.assertIsNone(storage.log_dir_name('project', '../escape'))
         self.assertIsNone(storage.log_dir_name('bad_project', 'valid'))
 
+    def test_pool_breakdown_scopes_and_roundtrip(self):
+        from urllib.parse import parse_qs, urlsplit
+        info = dict(INFO, config={'storage.logs_volume': 'p/private-logs'}, api_extensions=[
+            'storage_volumes_all_projects', 'storage_volume_state', 'storage_api_volume_snapshots',
+            'snapshot_disk_usage', 'storage_volume_snapshot_state'])
+        def volume(kind, name, project='default', location='a'):
+            return dict(type=kind, name=name, project=project, location=location, config={'source': '/private'})
+        def query(url, timeout):
+            path = urlsplit(url).path
+            params = parse_qs(urlsplit(url).query)
+            if path == '/1.0/storage-pools':
+                return [{'name': 'p', 'driver': 'zfs'}, {'name': 'shared', 'driver': 'ceph'}]
+            self.assertEqual(params.get('target'), ['a'])
+            if path.endswith('/resources'):
+                return {'space': {'total': 100, 'used': 60}}
+            if path.endswith('/p/volumes'):
+                self.assertEqual(params.get('all-projects'), ['true'])
+                return [volume('container', 'private-instance', project='tenant'),
+                        volume('custom', 'private-logs'), volume('custom', 'private-data', project='tenant'),
+                        volume('custom', 'offnode', location='b')]
+            if path.endswith('/shared/volumes'):
+                return [volume('custom', 'shared-data', location='')]
+            if path.endswith('/private-logs/state'):
+                return {'usage': {'used': 8}}
+            if path.endswith('/shared-data/state'):
+                return {'usage': {'total': 8192}}  # quota/omitted used is not usage
+            if path.endswith('/private-data/state'):
+                self.assertEqual(params.get('project'), ['tenant'])
+                return {'usage': {'used': 22}}
+            if path.endswith('/private-data/snapshots'):
+                return [path + '/data-snap']
+            if path.endswith('/data-snap/state'):
+                return {'usage': {'used': 11, 'total': 999999}}
+            if path.endswith('/instance-snap'):
+                return {'size': 7}
+            if path.endswith('/no-usage'):
+                return {'size': -1}
+            if path.endswith('/snapshots'):
+                return []
+            self.fail(f'unexpected GET: {url}')
+
+        row = instance('private-instance', 44, project='tenant')
+        row['snapshots'] = [{'name': 'instance-snap', 'size': -1}, {'name': 'no-usage', 'size': -1}]
+        raw = storage.StorageSampler(query).collect([row, instance('offnode', 800, location='b')], 'a', info, 123)
+        clean = store.clean_storage(storage.with_host_capacity(raw, {}))
+        p, shared = clean['pools']
+        self.assertEqual(p['breakdown'], {
+            'roots': dict(bytes=44, measured=1, count=1, status='ok'),
+            'logs': dict(bytes=8, measured=1, count=1, status='ok'),
+            'custom': dict(bytes=22, measured=1, count=1, status='ok'),
+            'snapshots': dict(bytes=18, measured=2, count=3, status='partial'),
+        })
+        self.assertEqual(shared['breakdown']['custom'], dict(bytes=None, measured=0, count=1, status='unavailable'))
+        self.assertEqual(shared['breakdown']['logs'], dict(bytes=None, measured=0, count=None, status='unavailable'))
+        self.assertNotIn('private-', repr(raw))
+        unsafe = copy.deepcopy(clean)
+        unsafe['pools'][0]['breakdown']['snapshots']['path'] = '/redacted'
+        self.assertEqual(store.clean_storage(unsafe), clean)
+        unsafe['pools'][0]['breakdown']['snapshots']['count'] = 1
+        with self.assertRaises(ValueError):
+            store.clean_storage(unsafe)
+
+    def test_pool_breakdown_call_cap_and_ambiguous_volume_identity(self):
+        info = dict(INFO, api_extensions=['storage_volumes_all_projects', 'storage_volume_state',
+                                          'storage_api_volume_snapshots'])
+        entries = [dict(type='custom', project='default', name=f'volume-{i}') for i in range(100)]
+        def query(path, timeout):
+            if path == '/1.0/storage-pools?recursion=1':
+                return [dict(name='p', driver='zfs')]
+            if path.endswith('/resources'):
+                return {'space': {'total': 1024}}
+            if '/volumes?' in path:
+                return [entries[0], entries[0], *entries[1:]]
+            self.assertNotIn('volume-0/', path)  # duplicates never counted or probed
+            return {'usage': {'used': 1}} if '/state?' in path else []
+        get = Mock(side_effect=query)
+        raw = storage.StorageSampler(get).collect([], None, info, 123)
+        self.assertEqual(get.call_count, 2 + storage.MAX_BREAKDOWN_CALLS)
+        groups = raw['pools'][0]['breakdown']
+        self.assertEqual(groups['custom']['status'], 'partial')
+        self.assertIsNone(groups['custom']['count'])
+        self.assertEqual(groups['snapshots']['status'], 'unavailable')
+
     def test_metadata_only_no_recursion_links_or_other_devices(self):
         def fake_stat(mode=stat.S_IFREG | 0o600, dev=1, links=1, uid=0, blocks=8):
             return SimpleNamespace(st_mode=mode, st_dev=dev, st_nlink=links, st_uid=uid, st_blocks=blocks)
@@ -252,17 +335,58 @@ class StorageValidation(unittest.TestCase):
             store.clean_storage({'pools': [None] * 65})
 
 
+class HostFilesystemSampling(unittest.TestCase):
+    def test_inode_counts_are_independent_of_byte_capacity(self):
+        host = agent.HostSampler()
+        cases = [({}, None, None), ({'f_files': 20}, None, None),
+                 ({'f_files': 0, 'f_ffree': 0}, None, None),
+                 ({'f_files': 20, 'f_ffree': -1}, None, None),
+                 ({'f_files': 20, 'f_ffree': 21}, None, None),
+                 ({'f_files': 2**64 - 1, 'f_ffree': 10}, None, None),
+                 ({'f_files': 20, 'f_ffree': False}, None, None),
+                 ({'f_files': 20, 'f_ffree': 20}, 0, 20),
+                 ({'f_files': 20, 'f_ffree': 0}, 20, 20)]
+        for inodes, used, total in cases:
+            with self.subTest(inodes=inodes):
+                fs = SimpleNamespace(f_blocks=100, f_bfree=30, f_frsize=4096, **inodes)
+                with patch('agent.os.statvfs', create=True, return_value=fs):
+                    out = {}
+                    host.filesystem(out)
+                self.assertEqual(out, {'disk_inodes_used': used, 'disk_inodes_total': total,
+                                       'disk': 70 * 4096, 'disk_total': 100 * 4096})
+
+    def test_inode_counts_are_null_if_filesystem_read_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as proc:
+            proc_root = Path(proc)
+            host = agent.HostSampler(proc_root)
+            (proc_root / 'uptime').write_text('123.45 0')
+            for statvfs in (None, Mock(side_effect=OSError)):
+                with self.subTest(statvfs=statvfs), patch('agent.os.statvfs', statvfs, create=True):
+                    out = host.collect()
+                self.assertIsNone(out['disk_inodes_used'])
+                self.assertIsNone(out['disk_inodes_total'])
+                self.assertNotIn('disk', out)
+                self.assertEqual(out['uptime'], 123)
+
+
 class AgentIntegration(unittest.TestCase):
     def test_report_wires_storage_without_new_instance_requests(self):
         sampler = agent.Sampler('/fake/socket', connections=False, storage=storage.StorageSampler(lambda *_: []))
-        host = agent.HostSampler()
-        with patch('agent.incus_get', side_effect=[dict(INFO), []]) as get, \
-                patch.object(host, 'collect', return_value={'disk': 10, 'disk_total': 100}), \
+        fs = SimpleNamespace(f_blocks=100, f_bfree=90, f_frsize=4096, f_files=1000, f_ffree=100, f_favail=80)
+        with tempfile.TemporaryDirectory() as proc, \
+                patch('agent.incus_get', side_effect=[dict(INFO), []]) as get, \
+                patch('agent.os.statvfs', create=True, return_value=fs) as statvfs, \
                 patch('agent.post', return_value={'interval': 15}) as post, patch('builtins.print'):
+            host = agent.HostSampler(Path(proc), '/run/host-fs')
             agent.run(sampler, host, {'url': 'https://controller.invalid', 'token': 'test'}, once=True)
         payload = post.call_args.args[3]
         self.assertEqual(get.call_count, 2)
+        statvfs.assert_called_once_with('/run/host-fs')
         self.assertEqual(payload['instances'], [])
+        self.assertEqual(payload['host']['disk_inodes_total'], 1000)
+        self.assertEqual(payload['host']['disk_inodes_used'], 900)
+        self.assertEqual(payload['host']['storage']['host_used'], 10 * 4096)
+        self.assertEqual(payload['host']['storage']['host_total'], 100 * 4096)
         self.assertEqual(payload['host']['storage']['status'], 'ok')
         self.assertEqual(payload['host']['storage']['measured_at'], payload['sampled'])
         self.assertEqual(store.clean_host(payload['host'])['storage'], payload['host']['storage'])

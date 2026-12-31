@@ -13,7 +13,7 @@ SCHEMA = '''
 CREATE TABLE IF NOT EXISTS pairing(hash TEXT PRIMARY KEY, name TEXT UNIQUE, expires INTEGER);
 CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY, name TEXT UNIQUE, hash TEXT UNIQUE,
  created INTEGER, seen INTEGER, sampled INTEGER, interval INTEGER DEFAULT 15, version TEXT, arch TEXT,
- snapshot TEXT DEFAULT '[]', host_epoch TEXT, pool_sampled INTEGER, coverage_since INTEGER, management_revision TEXT);
+ snapshot TEXT DEFAULT '[]', host_epoch TEXT, pool_sampled INTEGER, coverage_since INTEGER, management_revision TEXT, display_order INTEGER);
 CREATE TABLE IF NOT EXISTS host_snapshot(node INTEGER PRIMARY KEY, sampled INTEGER, metrics TEXT);
 CREATE TABLE IF NOT EXISTS samples(ts INTEGER, node INTEGER, target TEXT, metrics TEXT, host_epoch TEXT);
 CREATE INDEX IF NOT EXISTS samples_time ON samples(ts);
@@ -48,7 +48,7 @@ RULES = {'quota_pct': (90, 1, 100), 'cpu': (180, 1, 100000), 'disk': (85, 1, 100
          'src_count': (100, 1, 10000000), 'dst_count': (100, 1, 10000000), 'subnet_scan': (16, 1, 256),
          'memory_pct': (90, 1, 100), 'processes': (512, 1, 1000000), 'mbps': (500, 1, 1000000), 'raw_hours': (24, 1, 336), 'trend_days': (7, 7, 365),
          'event_days': (30, 1, 365), 'logs_days': (90, 1, 3650), 'operations_days': (90, 1, 3650), 'cleanup_minute': (-1, -1, 1439),
-         'backup_hours': (0, 0, 720)}
+         'backup_hours': (0, 0, 720), 'tg_digest_daily': (-1, -1, 1439), 'tg_digest_weekly': (-1, -1, 1439)}
 # 0: metrics only, 1: risk center, 2: risk center + Telegram.
 ALERT_KINDS = ('quota_pct', 'cpu', 'memory_pct', 'processes', 'tcp', 'disk', 'mbps', 'offline',
                'src_count', 'dst_count', 'rate_limit', 'subnet_scan')
@@ -88,12 +88,12 @@ def now():
 
 
 def init(path):
-    from . import data_cleanup, data_retention
+    from . import data_cleanup, data_retention, notify
 
     initialize(path, SCHEMA + abuse.SCHEMA + host_history.SCHEMA + pool_history.SCHEMA
                + maintenance.SCHEMA + instance_meta.SCHEMA + backup_projection.SCHEMA + remote_backup.SCHEMA
                + remote_restore.SCHEMA + backup_schedules.SCHEMA + administrators.SCHEMA + operations.SCHEMA
-               + data_retention.SCHEMA + data_cleanup.SCHEMA)
+               + data_retention.SCHEMA + data_cleanup.SCHEMA + notify.TG_CAPACITY_SCHEMA)
     with connect(path, True) as db:
         # Upgrade existing installations and restored pre-policy snapshots in place.
         for table, column, dtype in [('nodes', 'host_epoch', 'TEXT'), ('nodes', 'pool_sampled', 'BIGINT'), ('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
@@ -103,6 +103,7 @@ def init(path):
                                      ('samples', 'host_epoch', 'TEXT'), ('events', 'host_epoch', 'TEXT'),
                                      ('reports', 'host_epoch', 'TEXT'),
                                      ('nodes', 'coverage_since', 'BIGINT'), ('nodes', 'management_revision', 'TEXT'),
+                                     ('nodes', 'display_order', 'BIGINT'),
                                      ('remote_backup_jobs', 'timeline', 'TEXT'),
                                      ('remote_backup_jobs', 'progress', 'TEXT'),
                                      ('remote_backup_jobs', 'progress_at', 'BIGINT'),
@@ -126,6 +127,7 @@ def init(path):
                            (int(match[1]), row['id']))
         db.execute('DELETE FROM outbox WHERE kind IS NULL')
         apply_policies(db, settings(db))
+        abuse.migrate_fleet_budget(db, now())
 
 
 def log(db, message):
@@ -153,7 +155,7 @@ def apply_policies(db, changes):
 
 def configure(db, data):
     # Master audit retention requires the data-policy route's superuser check.
-    require(data and set(data) <= RULES.keys() - {'logs_days', 'operations_days', 'cleanup_minute'})
+    require(data and set(data) <= RULES.keys() - {'logs_days', 'operations_days', 'cleanup_minute', 'tg_digest_daily', 'tg_digest_weekly'})
     for k, v in data.items():
         put(db, k, number(v, *RULES[k][1:]))
     apply_policies(db, data)
@@ -220,8 +222,11 @@ def enroll(db, code):
         rotate_node_revision(db, existing[0])
         log(db, '重新绑定，旧令牌已失效 · ' + row[0])
     else:
-        db.execute('INSERT INTO nodes(name,hash,created,management_revision) VALUES(?,?,?,?)',
-                   (row[0], digest(token), now(), secrets.token_hex(16)))
+        # Before a custom sort, keep the historical newest-first order. Once
+        # ranked, each newly enrolled node is appended to the shared list.
+        rank = db.execute('SELECT MAX(display_order)+1 FROM nodes').fetchone()[0]
+        db.execute('INSERT INTO nodes(name,hash,created,management_revision,display_order) VALUES(?,?,?,?,?)',
+                   (row[0], digest(token), now(), secrets.token_hex(16), rank))
     log(db, '节点配对 · ' + row[0])
     return token
 
@@ -466,7 +471,24 @@ def clean_storage(raw):
         state = status(pool.get('status'), ('ok', 'unavailable'))
         total, used = pair(pool.get('total'), pool.get('used'), state)
         available += state == 'ok'
-        out['pools'].append(dict(name=name, driver=driver, scope=scope, status=state, total=total, used=used))
+        entry = dict(name=name, driver=driver, scope=scope, status=state, total=total, used=used)
+        if 'breakdown' in pool:
+            groups = pool['breakdown']
+            require(isinstance(groups, dict) and set(groups) == {'roots', 'custom', 'snapshots', 'logs'})
+            entry['breakdown'] = {}
+            for category, group in groups.items():
+                require(isinstance(group, dict))
+                maximum = 1 if category == 'logs' else 5000
+                count = group.get('count')
+                count = None if count is None else number(count, hi=maximum)
+                measured = number(group.get('measured'), hi=maximum if count is None else count)
+                value = bytes_or_none(group.get('bytes'))
+                state = status(group.get('status'))
+                require((state == 'ok' and count == measured and value is not None and (count > 0 or value == 0)) or
+                        (state == 'partial' and measured > 0 and measured != count and value is not None) or
+                        (state == 'unavailable' and measured == 0 and count != 0 and value is None))
+                entry['breakdown'][category] = dict(bytes=value, measured=measured, count=count, status=state)
+        out['pools'].append(entry)
     require((out['pools_status'] == 'ok' and available == len(pools)) or
             (out['pools_status'] == 'partial' and available > 0) or
             (out['pools_status'] == 'unavailable' and available == 0))
@@ -513,6 +535,10 @@ def clean_host(raw):
             types = (int, float) if key in ('cpu', 'load1', 'load5', 'load15', 'rx_rate', 'tx_rate') else (int,)
             require(type(value) in types and 0 <= value <= (100 if key == 'cpu' else 2**63-1))
             result[key] = value
+    if 'disk_inodes_used' in raw or 'disk_inodes_total' in raw:
+        used, total = raw.get('disk_inodes_used'), raw.get('disk_inodes_total')
+        valid = type(used) is int and type(total) is int and 0 <= used <= total <= 2**63-1 and total > 0
+        result.update(disk_inodes_used=used if valid else None, disk_inodes_total=total if valid else None)
     if 'storage' in raw:
         result['storage'] = clean_storage(raw['storage'])
     if raw.get('mode') in ('native', 'docker'):
@@ -683,6 +709,7 @@ def maintain(db):
     remote_backup.maintain(db, ts)
     remote_restore.maintain(db, ts)
     abuse.reconcile(db, ts)
+    abuse.prune_fleet_budget(db, ts)
     for node in db.execute('SELECT id,name,created,seen,interval FROM nodes'):
         if not online(node, ts) and ts - node['created'] > 60:
             transition(db, node, '', 'offline', '未收到节点心跳', '高风险', ts, cfg)
@@ -697,10 +724,37 @@ def records(db, sql, params=()):
     return [dict(r) for r in db.execute(sql, params)]
 
 
+# Existing installations keep newest-first until an administrator saves a rank.
+# Unranked nodes follow the saved ranks without needing an enrollment migration.
+NODE_ORDER_SQL = 'ORDER BY CASE WHEN n.display_order IS NULL THEN 1 ELSE 0 END, n.display_order, n.id DESC'
+MAX_NODE_ORDER = 2000
+
+
+def node_order_revision(rows):
+    # Bind the confirmation to the exact displayed order and node membership.
+    # Include management revisions in case a node was rebound or its ID reused.
+    return digest(json.dumps([(row['id'], row['revision']) for row in rows], separators=(',', ':')))
+
+
+def node_order_snapshot(db):
+    return db.execute('SELECT n.id,n.management_revision AS revision FROM nodes n ' + NODE_ORDER_SQL).fetchall()
+
+
+def set_node_order(db, current, order):
+    require(isinstance(order, list) and len(order) <= MAX_NODE_ORDER, '节点排序数量超出限制')
+    require(all(type(ident) is int and 1 <= ident < 2**53 for ident in order))
+    old = [row['id'] for row in current]
+    require(len(order) == len(old) and set(order) == set(old), '排序必须包含当前全部节点且不能重复')
+    if order == old:
+        return
+    for position, ident in enumerate(order, 1):
+        db.execute('UPDATE nodes SET display_order=? WHERE id=?', (position, ident))
+
+
 def dashboard(db):
     ts = now()
     nodes = records(db, 'SELECT n.id,n.name,n.seen,n.sampled,n.interval,n.version,n.arch,n.snapshot,h.metrics,n.management_revision AS revision '
-                        'FROM nodes n LEFT JOIN host_snapshot h ON h.node=n.id AND n.sampled=h.sampled ORDER BY n.id DESC')
+                        'FROM nodes n LEFT JOIN host_snapshot h ON h.node=n.id AND n.sampled=h.sampled ' + NODE_ORDER_SQL)
     for node in nodes:
         node.update(online=online(node, ts), instances=json.loads(node.pop('snapshot')),
                     host=json.loads(node.pop('metrics') or '{}'))
@@ -714,7 +768,7 @@ def dashboard(db):
     remote_backup.enrich(db, nodes, ts)
     counts = db.execute('SELECT count(*) AS active, count(*)-count(ack) AS unacked FROM events WHERE ended IS NULL').fetchone()
     outbox = db.execute('SELECT count(*) AS pending,min(ts) AS oldest FROM outbox').fetchone()
-    return dict(nodes=nodes, ts=ts, settings=settings(db), tg_queue=dict(pending=outbox['pending'], oldest=outbox['oldest']),
+    return dict(nodes=nodes, node_order_revision=node_order_revision(nodes), ts=ts, settings=settings(db), tg_queue=dict(pending=outbox['pending'], oldest=outbox['oldest']),
                 pending=records(db, 'SELECT name,expires FROM pairing WHERE expires>? ORDER BY expires DESC LIMIT 100', (ts,)),
                 trend=records(db, '''SELECT hour,CAST(sum(peak) AS BIGINT) peak,CAST(sum(rx) AS BIGINT) rx,CAST(sum(tx) AS BIGINT) tx FROM hourly
                                       WHERE hour>=? GROUP BY hour ORDER BY hour''', (ts-ts%3600-167*3600,)),

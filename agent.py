@@ -364,8 +364,17 @@ class HostSampler:
         out.update(swap_total=mem['SwapTotal'], swap=max(0, mem['SwapTotal'] - mem['SwapFree']))
 
     def filesystem(self, out):
-        fs = os.statvfs(self.disk)
+        out.update(disk_inodes_used=None, disk_inodes_total=None)
+        statvfs = getattr(os, 'statvfs', None)
+        if statvfs is None:
+            return
+        fs = statvfs(self.disk)
         out.update(disk_total=fs.f_blocks * fs.f_frsize, disk=(fs.f_blocks - fs.f_bfree) * fs.f_frsize)
+        total, free = getattr(fs, 'f_files', None), getattr(fs, 'f_ffree', None)
+        # Zero totals can mean no inode accounting. Use all free inodes, not
+        # f_favail (free to unprivileged users), to compute filesystem usage.
+        if type(total) is int and type(free) is int and 0 < total < 2**63 and 0 <= free <= total:
+            out.update(disk_inodes_used=total - free, disk_inodes_total=total)
 
     def system_load(self, out):
         a, b, c = (self.root / 'loadavg').read_text().split()[:3]
@@ -397,6 +406,7 @@ PROTECTION = 'security.protection.start'
 MARKER = 'user.incus-audits.ban'
 SNAPSHOT_MARKER = 'user.incus-audits.auto-snapshot'
 SNAPSHOT_NO_EXPIRY = '0001-01-01T00:00:00Z'
+AUTO_SNAPSHOT_MAX_PER_INSTANCE = 3
 CONTROL_EXTENSION = 'instance_protection_start'
 STOP_SECONDS = 20
 WAIT_SECONDS = 35
@@ -671,6 +681,22 @@ class InstanceControl:
         if self.snapshot_owner(item):
             raise ControlError('snapshot_cleanup_failed')
 
+    def check_auto_snapshot_budget(self):
+        # Read the lightweight URL list only, never recursive snapshots/config.
+        # Treat reserved-prefix names conservatively; never delete old evidence.
+        try:
+            rows = storage_get(self.path('/snapshots'), self.sock, 3)
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
+            raise ControlError('snapshot_inventory_unavailable') from exc
+        prefix = self.base + '/snapshots/'
+        if (not isinstance(rows, list) or
+                any(not isinstance(row, str) or not row.startswith(prefix) or
+                    not urlsplit(row).path.removeprefix(prefix) or '/' in urlsplit(row).path.removeprefix(prefix)
+                    for row in rows)):
+            raise ControlError('snapshot_inventory_unavailable')
+        if sum(urlsplit(row).path.removeprefix(prefix).startswith('iaudit-auto-') for row in rows) >= AUTO_SNAPSHOT_MAX_PER_INSTANCE:
+            raise ControlError('snapshot_budget_exhausted')
+
     def auto_snapshot(self, result):
         self.check_expiry()
         item, etag = self.read()
@@ -697,6 +723,8 @@ class InstanceControl:
         # earlier POST is still running. Do not start or clean up a second attempt.
         if marker is not None or prepared:
             raise ControlError('snapshot_missing')
+        self.check_auto_snapshot_budget()
+        self.check_expiry()
         safe_cleanup = True
         try:
             item, etag = self.read()

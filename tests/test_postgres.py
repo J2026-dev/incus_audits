@@ -19,7 +19,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from audit import administrators, operations, abuse, control, inspection, storage, host_history, pool_history, maintenance, instance_meta, remote_backup, remote_restore, backup_schedules, health, store as s
+from audit import administrators, operations, abuse, control, inspection, storage, host_history, pool_history, maintenance, instance_meta, remote_backup, remote_restore, backup_schedules, health, notify, services, store as s
 from audit import data_cleanup, data_retention
 from audit.database import dump_postgres
 from audit.services import evidence, telegram_command
@@ -31,15 +31,16 @@ from backup_status import TIMELINE_PHASES
 EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations',
              'backup_latest', 'maintenance_holds', 'remote_backup_workers', 'remote_backup_jobs',
              'remote_restore_workers', 'remote_restore_jobs', 'backup_schedules', 'backup_schedule_slots',
-             'data_inventory_state', 'data_retention_runs')
+             'data_inventory_state', 'data_retention_runs', 'tg_capacity_breaches')
 TABLES = ('pairing', 'nodes', 'host_snapshot', 'host_samples', 'pool_samples', 'pool_series', 'samples', 'hourly', 'events',
-          'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases', 'remote_backup_workers', 'remote_backup_jobs', 'remote_restore_workers', 'remote_restore_jobs', 'backup_schedule_slots', 'backup_schedules', 'administrators', 'operations',
+          'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases', 'abuse_admissions', 'tg_capacity_breaches', 'remote_backup_workers', 'remote_backup_jobs', 'remote_restore_workers', 'remote_restore_jobs', 'backup_schedule_slots', 'backup_schedules', 'administrators', 'operations',
           'data_inventory_state', 'node_retention', 'data_retention_runs')
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy' / 'iaudit'
 
 
 def seed_new_runtime(db, ts):
     """Legacy raw-dump fixtures deliberately retain armed state to test disarming."""
+    db.execute('INSERT INTO tg_capacity_breaches VALUES(?,?,?,?)', (2, 'epoch', 'pool', 'obsolete'))
     plan, job, source, uuid = (str(uuid4()) for _ in range(4))
     db.execute('INSERT INTO remote_restore_workers(node,seen,project,pool) VALUES(?,?,?,?)', (2, ts, 'recovery', 'pool'))
     db.execute('INSERT INTO remote_restore_jobs(id,node,source_job,source_uuid,artifact,target,pool,status,created,expires,claimed) '
@@ -151,7 +152,7 @@ class PostgreSQLBackupUnit(unittest.TestCase):
         cleanup = deploy_args('psql', 'public.commands')
         self.assertIn('ON_ERROR_STOP=1', cleanup)
         for table in ('abuse_observations', 'backup_latest', 'maintenance_holds', 'remote_backup_workers',
-                      'remote_backup_jobs', 'data_inventory_state', 'data_retention_runs'):
+                      'remote_backup_jobs', 'data_inventory_state', 'data_retention_runs', 'tg_capacity_breaches'):
             self.assertIn(f'public.{table}', cleanup[cleanup.index('-c') + 1])
         self.assertIn('UPDATE public.abuse_policies SET enabled=0', cleanup[cleanup.index('-c') + 1])
 
@@ -229,6 +230,42 @@ class PostgreSQL(unittest.TestCase):
         for name in ('ia_test', 'ia_restore'):
             with self.psycopg.connect(dbname=name, connect_timeout=8) as conn:
                 conn.execute('DROP TABLE IF EXISTS ' + ', '.join('public.' + t for t in TABLES))
+
+    def test_shared_node_order_and_fleet_budget_persist(self):
+        with s.connect(None, True) as db:
+            s.enroll(db, s.issue(db, 'pg-first'))
+            s.enroll(db, s.issue(db, 'pg-second'))
+            original = s.node_order_snapshot(db)
+            s.set_node_order(db, original, [row['id'] for row in reversed(original)])
+            db.execute('INSERT INTO abuse_admissions VALUES(?,?)', (str(uuid4()), self.ts))
+        s.init(None)
+        with s.connect(None, True) as db:
+            s.enroll(db, s.issue(db, 'pg-next'))
+            state = s.dashboard(db)
+            self.assertEqual([row['name'] for row in state['nodes']], ['pg-first', 'pg-second', 'pg-next'])
+            self.assertEqual(state['node_order_revision'], s.node_order_revision(s.node_order_snapshot(db)))
+            self.assertEqual(db.execute('SELECT count(*) FROM abuse_admissions').fetchone()[0], 1)
+            abuse.prune_fleet_budget(db, self.ts + 7 * 86400)
+            self.assertEqual(db.execute('SELECT count(*) FROM abuse_admissions').fetchone()[0], 0)
+
+    def test_pool_forecast_and_telegram_threshold_persist(self):
+        with s.connect(None, True) as db:
+            token = s.enroll(db, s.issue(db, 'forecast-pg'))
+            services.configure_telegram_notifications(db, dict(pool_threshold=80, backup_results=False,
+                                                                quiet_start=-1, quiet_end=-1, timezone='UTC'))
+        for used in range(680, 821, 20):
+            self.ts += 3 * 3600
+            observation = dict(sampled=self.ts, version='test', arch='test', instances=[], host=dict(storage=pool_storage(
+                self.ts, [pool(used=used, total=1000)])))
+            with s.connect(None, True) as db:
+                services.report_telegram_capacity(db, token, observation)
+        s.init(None)
+        with s.connect(None) as db:
+            node = db.execute('SELECT id FROM nodes WHERE name=?', ('forecast-pg',)).fetchone()[0]
+            result = pool_history.history(db, dict(node=node, pool='pool-a', hours=1))
+            self.assertEqual(result['forecast']['bytes_per_day'], 160)
+            self.assertEqual(db.execute('SELECT count(*) FROM tg_capacity_breaches').fetchone()[0], 1)
+            self.assertEqual(db.execute('SELECT count(*) FROM outbox WHERE kind=?', (notify.POOL_CAPACITY,)).fetchone()[0], 1)
 
     def test_postgres(self):
         with s.connect(None, True) as db:

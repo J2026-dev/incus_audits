@@ -4,6 +4,18 @@ import re
 import unicodedata
 
 LIMIT = 4096
+POOL_CAPACITY = 'tg_pool_capacity'
+BACKUP_RESULT = 'tg_backup:'
+BACKUP_ENABLED = 'tg_backup_results'
+TG_CAPACITY_SCHEMA = """CREATE TABLE IF NOT EXISTS tg_capacity_breaches (
+    node BIGINT NOT NULL, epoch TEXT NOT NULL, pool TEXT NOT NULL, series TEXT NOT NULL,
+    PRIMARY KEY(node, epoch, pool));"""
+BACKUP_OUTCOMES = {
+    'succeeded': ('备份成功', '已确认备份上传；不代表已验证可恢复。'),
+    'failed': ('备份失败', '请在主控核查备份结果；不要假定已生成可用备份。'),
+    'uncertain': ('备份结果未确认', '请核查节点、实例和备份状态，勿直接重试。'),
+    'expired': ('备份未执行', '任务过期，未被领取。'),
+}
 EVENT = re.compile(r'^(高风险|中风险|低风险|已恢复) #(\d+) · (.+)$')
 ABUSE = {
     '自动封禁成功': ('【已确认：封禁成功】', '策略操作成功，不代表违规成立；请在风险中心人工复核。'),
@@ -195,7 +207,37 @@ def health(nodes, pending, oldest, now, page=1, tone='cat'):
     return fit('\n\n'.join([header] + (details or ['暂无节点']) + [footer]))
 
 
+def pool_capacity(name, pool, threshold, observed):
+    # Round down so the display cannot round an observation up to a threshold.
+    tenths = pool['used'] * 1000 // pool['total']
+    return (f'节点：{inline_label(name, 48)} · 存储池：{inline_label(pool["pool"], 128)}\n'
+            f'驱动：{inline_label(pool["driver"], 128)} · {POOL_SCOPE[pool["scope"]]}\n'
+            f'已用：{tenths // 10}.{tenths % 10}%（阈值 {threshold}%） · '
+            f'{pool["used"]:,} / {pool["total"]:,} 字节\n'
+            f'采集时间：{timestamp(observed)}\n仅此池的 Incus 用量；共享池可能在多个节点分别报告。')
+
+
+def backup_result(name, target, error):
+    detail = {'preflight': '未通过备份前置检查。', 'backup_failed': '工作端报告备份失败。'}.get(error)
+    return f'节点：{inline_label(name, 48)} · 实例：{inline_label(target, 257)}' + (f'\n{detail}' if detail else '')
+
+
+def critical(kind):
+    return kind.startswith('abuse:') or kind in (BACKUP_RESULT + 'failed', BACKUP_RESULT + 'uncertain')
+
+
 def alert(row, tone="cat"):
+    if row['kind'] in ('tg_digest_daily', 'tg_digest_weekly'):
+        title = '值班日报' if row['kind'] == 'tg_digest_daily' else '值班周报'
+        return f'【{title}】\n{clean(row["body"])}'
+    if row['kind'] == POOL_CAPACITY:
+        return (f'【Incus 存储池容量】{voice("用量达到阈值", tone)}\n'
+                f'{clean(row["body"])}')
+    outcome = row['kind'].removeprefix(BACKUP_RESULT)
+    if row['kind'].startswith(BACKUP_RESULT) and outcome in BACKUP_OUTCOMES:
+        title, action = BACKUP_OUTCOMES[outcome]
+        return (f'【容器备份】{voice(title, tone)}\n{clean(row["body"])}\n'
+                f'结果时间：{timestamp(row["ts"])}\n{action}')
     first, _, detail = clean(row['body']).partition('\n')
     match = EVENT.fullmatch(first)
     if match and not row['kind'].startswith('abuse:'):

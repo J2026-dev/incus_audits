@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from audit import control, remote_backup as backup, store as s
+from audit import control, notify, remote_backup as backup, store as s
 
 
 class RemoteBackups(unittest.TestCase):
@@ -49,6 +49,60 @@ class RemoteBackups(unittest.TestCase):
     def node(self):
         with s.connect(self.path) as db:
             return next(n for n in s.dashboard(db)['nodes'] if n['id'] == 1)
+
+    def notices(self):
+        with s.connect(self.path) as db:
+            return s.records(db, 'SELECT * FROM outbox ORDER BY id')
+
+    def test_telegram_terminal_receipts_opt_in_exactly_once_and_private(self):
+        self.claim()
+        self.enqueue()
+        self.result(self.claim())
+        self.assertEqual(self.notices(), [])  # opt-in, no history replay
+        self.update(s.put, notify.BACKUP_ENABLED, 1)
+        for status, error in (('succeeded', None), ('failed', 'backup_failed'), ('uncertain', 'needs_review')):
+            self.enqueue()
+            job = self.claim()
+            payload = dict(id=job['id'], status=status, error=error)
+            if status == 'succeeded':
+                payload['artifact'] = self.artifact
+            with self.assertRaises(s.Denied):
+                self.update(backup.result, self.other, payload)
+            for _ in range(2):
+                self.assertEqual(self.update(backup.result, self.token, payload), {'ok': True})
+        rows = self.notices()
+        self.assertEqual([row['kind'] for row in rows], ['tg_backup:succeeded', 'tg_backup:failed', 'tg_backup:uncertain'])
+        text, sent = notify.batch(rows, {'TG_TOKEN': 'synthetic-token'}, 'plain')
+        self.assertEqual(sent, rows)
+        for value in ('备份成功', '不代表已验证可恢复', '备份失败', '备份结果未确认', 'p/ct'):
+            self.assertIn(value, text)
+        for value in (job['id'], self.instance['uuid'], self.artifact['object_name'], self.artifact['sha256']):
+            self.assertNotIn(value, text)
+
+    def test_telegram_expiry_preflight_and_missing_result_are_distinct_and_once(self):
+        self.update(s.put, notify.BACKUP_ENABLED, 1)
+        self.claim()
+        self.enqueue()
+        self.ts += backup.START_SECONDS
+        self.update(backup.maintain, self.ts)
+        self.report(self.instance)
+        self.claim()
+        self.enqueue()
+        self.report(self.instance | {'status': 'Running'})
+        self.assertIsNone(self.claim())  # claim-side preflight rejected before work
+        self.report(self.instance)
+        self.enqueue()
+        job = self.claim()
+        self.ts += backup.RESULT_SECONDS
+        self.update(backup.maintain, self.ts)
+        self.update(backup.maintain, self.ts)
+        with self.assertRaises(ValueError):
+            self.result(job)
+        rows = self.notices()
+        self.assertEqual([row['kind'] for row in rows], ['tg_backup:expired', 'tg_backup:failed', 'tg_backup:uncertain'])
+        self.assertIn('任务过期，未被领取', notify.alert(rows[0]))
+        self.assertIn('未通过备份前置检查', notify.alert(rows[1]))
+        self.assertIn('备份结果未确认', notify.alert(rows[2]))
 
     def test_bound_one_shot_claim_and_idempotent_result(self):
         with self.assertRaises(ValueError):

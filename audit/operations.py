@@ -22,10 +22,10 @@ CREATE INDEX IF NOT EXISTS operations_latest ON operations(ts DESC,id DESC);
 CREATE INDEX IF NOT EXISTS operations_job ON operations(job) WHERE job IS NOT NULL;
 '''
 
-# Browser mutations only. In particular, agent callbacks, reads, and sign-in
-# attempts do not provide action names or an authenticated audit actor here.
+# Explicit operations only. Agent callbacks, reads, and sign-in attempts do
+# not provide action names or an authenticated audit actor here.
 _JOB_ACTIONS = {
-    'commands': ('control', 'control/ban', 'control/unban'),
+    'commands': ('control', 'control/ban', 'control/unban', 'control/auto_ban'),
     'inspection_jobs': ('inspection',),
     'remote_backup_jobs': ('backup/request', 'backup/scheduled'),
     'remote_restore_jobs': ('restore/request',),
@@ -34,8 +34,8 @@ _ACTION_TABLE = {action: table for table, actions in _JOB_ACTIONS.items() for ac
 ACTIONS = frozenset({
     'administrators', 'administrators/create', 'administrators/update', 'administrators/delete',
     'integrations', 'pair', 'rebind', 'pair/cancel', 'node', 'node/rename', 'node/interval',
-    'node/revoke', 'ack', 'settings', 'audit', 'backup', 'maintenance', 'instance-meta',
-    'abuse/policy', 'purge', 'root/passwd', 'backup/schedule', 'data/clean', 'data/policy',
+    'node/revoke', 'node/order', 'ack', 'settings', 'audit', 'backup', 'maintenance', 'instance-meta',
+    'tg/ack', 'tg/mute', 'tg/unmute', 'telegram/schedule', 'abuse/policy', 'purge', 'root/passwd', 'backup/schedule', 'data/clean', 'data/policy',
 }).union(_ACTION_TABLE)
 _OUTCOMES = frozenset({'applied', 'queued', 'failed', 'rejected'})
 _TERMINAL = ('succeeded', 'failed', 'cancelled', 'expired', 'uncertain')
@@ -107,7 +107,8 @@ def _job_match(table):
     match = (f"o.job IS NOT NULL AND j.id=o.job AND o.outcome='queued' AND o.action IN ({actions}) "
              'AND (o.node IS NULL OR j.node=o.node) AND (o.target IS NULL OR j.target=o.target)')
     if table == 'commands':
-        match += " AND j.action IN ('ban','unban') AND (o.action='control' OR o.action='control/' || j.action)"
+        match += (" AND ((o.action='control' AND j.action IN ('ban','unban'))"
+                  " OR (j.action IN ('ban','unban','auto_ban') AND o.action='control/' || j.action))")
     return match
 
 
@@ -199,7 +200,7 @@ def preserve_result(db, ts, action, job):
     states = _RESULT_STATES[table]
     condition = f'j.id=? AND j.finished IS NOT NULL AND j.status IN ({_placeholders(states)})'
     params = (job, *states)
-    if action in ('control/ban', 'control/unban'):
+    if action in ('control/ban', 'control/unban', 'control/auto_ban'):
         condition += ' AND j.action=?'
         params += (action.split('/')[1],)
     _preserve(db, ts, table, condition, params)

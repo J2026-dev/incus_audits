@@ -19,7 +19,8 @@ from urllib.parse import urlsplit
 from audit import remote_backup, remote_restore, backup_schedules, risk_audit
 from audit import data_cleanup, data_inventory, data_retention
 from audit import store as s
-from audit.services import Services
+from audit.services import (Services, configure_telegram_digest, configure_telegram_notifications,
+                            report_telegram_capacity, take_telegram_preferences)
 from audit.geoip import GeoDB
 from audit.presets import public_presets
 from audit import VERSION, administrators, operations, auth, control, inspection, integrations, storage, abuse, host_history, pool_history, maintenance, instance_meta, health
@@ -39,9 +40,10 @@ AGENT_ROUTES = frozenset(('/api/v1/enroll', '/api/v1/report', '/api/v1/control/r
 # Every browser POST other than login/logout has an explicit policy. None
 # means read-only monitoring. The Agent bearer protocol is separate.
 WEB_PERMISSIONS = {
-    'administrators': 'superuser', 'integrations': 'superuser',
+    'administrators': 'superuser', 'integrations': 'superuser', 'telegram/schedule': 'superuser',
+    'telegram/notifications': 'superuser',
     'pair': 'nodes', 'rebind': 'nodes', 'pair/cancel': 'nodes', 'node': 'nodes',
-    'maintenance': 'nodes', 'instance-meta': 'nodes',
+    'maintenance': 'nodes', 'instance-meta': 'nodes', 'node/order': 'nodes',
     'ack': 'alerts', 'settings': 'settings', 'control': 'control', 'abuse/policy': 'control',
     'inspection': 'audit', 'inspection/status': 'audit', 'audit/evidence': 'audit', 'audit': 'audit',
     'backup': 'backup', 'backup/request': 'backup', 'backup/history': 'backup',
@@ -70,6 +72,8 @@ class StaleNode(Exception):
 
 
 def operation_action(route, data):
+    if route == 'telegram/notifications':
+        return 'integrations'
     if route == 'node':
         return 'node/rename' if 'name' in data else 'node/interval' if 'interval' in data else 'node/revoke'
     if route == 'control' and data.get('action') in ('ban', 'unban'):
@@ -334,6 +338,9 @@ class Handler(BaseHTTPRequestHandler):
                 with s.connect(app.path) as db:
                     account = administrators.public(self.session(db), effective=True)
                     state = s.dashboard(db)
+                telegram = take_telegram_preferences(state['settings'])
+                if account['superuser']:
+                    state['telegram_notifications'] = telegram
                 if 'audit' not in account['permissions']:
                     state['reports'] = []
                 if 'nodes' not in account['permissions']:
@@ -341,7 +348,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(dict(state, services=app.services.enabled, version=VERSION, demo=app.demo,
                                       audit_presets=public_presets(), administrator=account))
             return self.send({}, 404)
-        limits = {'/api/v1/report': 8 * 1024 * 1024, '/api/v1/integrations': 32768,
+        limits = {'/api/v1/report': 8 * 1024 * 1024, '/api/v1/integrations': 32768, '/api/v1/node/order': 65536,
                   '/api/v1/inspection/result': inspection.MAX_RESULT_BYTES,
                   '/api/v1/control/result': inspection.MAX_RESULT_BYTES + 4096}
         size = self.body_size(limits.get(path, 8192))
@@ -378,7 +385,8 @@ class Handler(BaseHTTPRequestHandler):
                 if path == '/api/v1/enroll':
                     result['token'] = s.enroll(db, bearer[7:])
                 elif path == '/api/v1/report':
-                    result = s.report(db, bearer[7:], data, response=True, deliver_inspection=not app.demo, deliver_abuse=not app.demo)
+                    report = report_telegram_capacity if not app.demo and app.services.enabled['tg'] else s.report
+                    result = report(db, bearer[7:], data, response=True, deliver_inspection=not app.demo, deliver_abuse=not app.demo)
                 elif path == '/api/v1/control/result':
                     result = control.result(db, bearer[7:], data, allow_auto=not app.demo)
                     operations.preserve_result(db, s.now(), 'control', data['id'])
@@ -540,10 +548,22 @@ class Handler(BaseHTTPRequestHandler):
                     s.log(db, '取消配对码 · ' + name)
                 elif path == '/api/v1/node':
                     s.update_node(db, data)
+                elif route == 'node/order':
+                    s.require(set(data) == {'order', 'revision'})
+                    current = s.node_order_snapshot(db)
+                    if data['revision'] != s.node_order_revision(current):
+                        raise StaleNode
+                    s.set_node_order(db, current, data['order'])
                 elif path == '/api/v1/ack':
                     s.acknowledge(db, data['id'])
                 elif path == '/api/v1/settings':
                     s.configure(db, data)
+                elif route == 'telegram/schedule':
+                    s.require(not app.demo, '演示模式不发送定时通知')
+                    result = configure_telegram_digest(db, data)
+                elif route == 'telegram/notifications':
+                    s.require(not app.demo, '演示模式不发送 Telegram 通知')
+                    result = configure_telegram_notifications(db, data)
                 elif path == '/api/v1/inspection':
                     s.require(not app.demo, '演示模式不执行进程取证')
                     result = inspection.enqueue(db, data)
@@ -585,6 +605,8 @@ class Handler(BaseHTTPRequestHandler):
                           else data.get('name') if route in ('node', 'pair', 'pair/cancel') else None)
                 if route == 'restore/request':
                     target = result['target']
+                elif route == 'telegram/notifications':
+                    target = 'Telegram 通知'
                 self.write_operation(db, job=job, target=target, outcome='queued' if job else 'applied')
             self.operation = None
         self.send(result)

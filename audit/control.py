@@ -19,7 +19,8 @@ ERROR_CODES = frozenset({
     'stop_not_confirmed', 'release_not_confirmed', 'resume_skipped', 'resume_not_confirmed',
     'config_changed', 'incus_rejected', 'incus_unavailable',
     'auto_ban_disabled', 'snapshot_failed', 'snapshot_conflict', 'snapshot_unconfirmed',
-    'snapshot_unsupported', 'snapshot_missing', 'snapshot_cleanup_failed', 'policy_changed', 'node_rebound', 'cancelled', 'history_purged',
+    'snapshot_unsupported', 'snapshot_missing', 'snapshot_cleanup_failed',
+    'snapshot_inventory_unavailable', 'snapshot_budget_exhausted', 'policy_changed', 'node_rebound', 'cancelled', 'history_purged',
 })
 
 

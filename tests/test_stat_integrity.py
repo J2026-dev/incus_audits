@@ -243,6 +243,22 @@ class StoreIntegrity(unittest.TestCase):
             self.assertNotIn('speed', b)
             self.assertNotIn('cpu', b)
 
+    def test_late_or_duplicate_sample_cannot_increment_history_or_abuse_hits(self):
+        self.policy('new_tcp', observations=2)
+        metrics = dict(rx_bytes=10, tx_bytes=20, sample_span=15, new_tcp=600)
+        self.assertNotIn('command', self.push(**metrics))
+        stamp = self.clock
+        self.assertNotIn('command', self.push(advance=1, sampled=stamp, **metrics))
+        self.assertNotIn('command', self.push(advance=1, sampled=stamp - 1, **metrics))
+        with s.connect(self.path) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM samples').fetchone()[0], 1)
+            self.assertEqual(db.execute('SELECT count(*) FROM abuse_observations').fetchone()[0], 1)
+            self.assertEqual(tuple(db.execute('SELECT rx,tx FROM hourly').fetchone()), (10, 20))
+        self.assertNotIn('command', self.push(advance=13, **metrics))
+        self.assertIn('command', self.push(**metrics))
+        with s.connect(self.path) as db:
+            self.assertEqual(tuple(db.execute('SELECT rx,tx FROM hourly').fetchone()), (30, 60))
+
     def test_instance_replacement_closes_incident_and_hides_other_uuid_history(self):
         self.push(tcp=2000, src={'192.0.2.1': 1200})
         self.row.update(uuid=str(uuid4()), incarnation='b'*64)

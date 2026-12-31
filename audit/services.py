@@ -8,17 +8,138 @@ import math
 import os
 import secrets
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import integrations, inspection, process_analysis, backup_schedules, store as s
+from . import integrations, inspection, process_analysis, backup_schedules, operations, store as s
 from .database import dump_postgres
-from . import notify
+from . import notify, pool_history
 
 LEVELS = {'process': 0, 'snapshot': 0, 'hour': 3600, 'day': 86400}
+TG_DIGEST_WINDOWS = {'tg_digest_daily': 1, 'tg_digest_weekly': 7}
+TG_DIGEST_GRACE = 900
+TG_THRESHOLD = 'tg_pool_threshold'
+TG_QUIET_ZONE = 'tg_quiet_zone:'
+TG_QUIET_START, TG_QUIET_END = 'tg_quiet_start', 'tg_quiet_end'
+TG_PREF_KEYS = frozenset((TG_THRESHOLD, notify.BACKUP_ENABLED, TG_QUIET_START, TG_QUIET_END))
+
+
+def telegram_preferences(cfg):
+    return dict(pool_threshold=cfg.get(TG_THRESHOLD, 0), backup_results=cfg.get(notify.BACKUP_ENABLED, 0) == 1,
+                quiet_start=cfg.get(TG_QUIET_START, -1), quiet_end=cfg.get(TG_QUIET_END, -1),
+                timezone=next((k[len(TG_QUIET_ZONE):] for k in cfg if k.startswith(TG_QUIET_ZONE)), 'UTC'))
+
+
+def take_telegram_preferences(cfg):
+    """Move the Telegram-only settings out of the general dashboard settings."""
+    prefs = telegram_preferences(cfg)
+    for key in tuple(cfg):
+        if key in TG_PREF_KEYS or key.startswith(TG_QUIET_ZONE):
+            del cfg[key]
+    return prefs
+
+
+def telegram_zone(name):
+    return dt.timezone.utc if name == 'UTC' else ZoneInfo(name)
+
+
+def configure_telegram_notifications(db, data):
+    cfg = s.settings(db)
+    previous = telegram_preferences(cfg)
+    s.require(data.keys() == previous.keys())
+    threshold = s.number(data['pool_threshold'], 0, 100)
+    backup = data['backup_results']
+    s.require(type(backup) is bool)
+    start, end = (s.number(data[k], -1, 1439) for k in ('quiet_start', 'quiet_end'))
+    s.require((start == end == -1) or (start >= 0 and end >= 0 and start != end), '请填写不同的夜间起止时间，或将两者留空')
+    zone = s.text(data['timezone'], 128)
+    s.require(re.fullmatch(r'[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*', zone) and
+              zone not in ('localtime', 'posixrules') and not zone.startswith(('posix/', 'right/')), '时区必须是 IANA 名称')
+    try:
+        telegram_zone(zone)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ValueError('主控不支持此 IANA 时区') from None
+    # kv values are integers. Store the sole validated zone as a flag key.
+    db.execute('DELETE FROM kv WHERE substr(key,1,?)=?', (len(TG_QUIET_ZONE), TG_QUIET_ZONE))
+    for key, value in ((TG_THRESHOLD, threshold), (notify.BACKUP_ENABLED, int(backup)),
+                       (TG_QUIET_START, start), (TG_QUIET_END, end), (TG_QUIET_ZONE + zone, 1)):
+        s.put(db, key, value)
+    if threshold != previous['pool_threshold']:
+        db.execute('DELETE FROM tg_capacity_breaches')
+        db.execute('DELETE FROM outbox WHERE kind=?', (notify.POOL_CAPACITY,))
+    if not backup:
+        db.execute('DELETE FROM outbox WHERE substr(kind,1,?)=?', (len(notify.BACKUP_RESULT), notify.BACKUP_RESULT))
+    return data
+
+
+def telegram_quiet(cfg, ts):
+    prefs = telegram_preferences(cfg)
+    start, end = prefs['quiet_start'], prefs['quiet_end']
+    if not 0 <= start <= 1439 or not 0 <= end <= 1439 or start == end:
+        return False
+    try:
+        local = dt.datetime.fromtimestamp(ts, telegram_zone(prefs['timezone']))
+    except (ZoneInfoNotFoundError, ValueError):
+        return True  # A removed timezone must not turn silent notices into audible ones.
+    minute = local.hour * 60 + local.minute
+    return start <= minute < end if start < end else minute >= start or minute < end
+
+
+def prune_telegram_capacity(db):
+    db.execute('DELETE FROM tg_capacity_breaches WHERE NOT EXISTS (SELECT 1 FROM pool_series c '
+               'WHERE c.node=tg_capacity_breaches.node AND c.epoch=tg_capacity_breaches.epoch '
+               'AND c.pool=tg_capacity_breaches.pool AND c.series=tg_capacity_breaches.series)')
+
+
+def report_telegram_capacity(db, token, data, **options):
+    # Compare the pool watermark inside the same transaction as ingestion. A
+    # duplicate, stale report or cached/rejected pool measurement cannot notify.
+    setting = db.execute('SELECT value FROM kv WHERE key=?', (TG_THRESHOLD,)).fetchone()
+    threshold = setting[0] if setting else 0
+    previous = (db.execute('SELECT id,pool_sampled FROM nodes WHERE hash=?', (s.digest(token),)).fetchone()
+                if threshold else None)
+    result = s.report(db, token, data, **options)
+    if previous is None:
+        return result
+    node = db.execute('SELECT id,name,host_epoch,pool_sampled FROM nodes WHERE id=?', (previous['id'],)).fetchone()
+    observed, ts = node['pool_sampled'], s.now()
+    if observed is None or (previous['pool_sampled'] is not None and observed <= previous['pool_sampled']) or not (
+            0 <= ts - observed <= pool_history.PRESSURE_AGE):
+        return result
+    pools = db.execute("SELECT c.pool,c.driver,c.scope,c.series,p.used,p.total FROM pool_series c "
+                       "JOIN pool_samples p ON p.node=c.node AND p.epoch=c.epoch AND p.pool=c.pool "
+                       "AND p.series=c.series AND p.ts=c.last_seen "
+                       "WHERE c.node=? AND c.epoch=? AND c.last_seen=? AND p.status='ok' "
+                       "AND p.total>0 AND p.used>=0 AND p.used<=p.total ORDER BY c.pool",
+                       (node['id'], node['host_epoch'], observed)).fetchall()
+    for pool in pools:
+        key = (node['id'], node['host_epoch'], pool['pool'])
+        if pool['used'] * 100 < threshold * pool['total']:
+            db.execute('DELETE FROM tg_capacity_breaches WHERE node=? AND epoch=? AND pool=?', key)
+            continue
+        changed = db.execute('INSERT INTO tg_capacity_breaches(node,epoch,pool,series) VALUES(?,?,?,?) '
+                             'ON CONFLICT(node,epoch,pool) DO UPDATE SET series=excluded.series '
+                             'WHERE tg_capacity_breaches.series<>excluded.series', (*key, pool['series'])).rowcount
+        if changed:
+            db.execute('INSERT INTO outbox(ts,body,kind) VALUES(?,?,?)',
+                       (observed, notify.pool_capacity(node['name'], pool, threshold, observed), notify.POOL_CAPACITY))
+    return result
+
+
+def configure_telegram_digest(db, data):
+    s.require(set(data) == TG_DIGEST_WINDOWS.keys())
+    values = {key: s.number(minute, -1, 1439) for key, minute in data.items()}
+    cfg = s.settings(db)
+    for key, minute in values.items():
+        if cfg[key] != minute:
+            s.put(db, key, minute)
+            db.execute('DELETE FROM outbox WHERE kind=?', (key,))
+    return values
 AI_SAFETY_PROMPT = (
     '你是 Incus 容器滥用审计员，仅根据提供的匿名指标用中文 Markdown 输出风险等级（低/中/高/证据不足）、置信度、证据及局限。'
     '重点复核公共/开放代理、恶意扫描与爆破（暴力破解）、网络攻击/DDoS、隧道和转发、进程伪装等可能性。'
@@ -233,7 +354,7 @@ def telegram_digest(db, days, ts, tone):
             SELECT source, CASE
                 WHEN status='suppressed' OR (source='auto' AND status='cancelled'
                     AND dispatched IS NOT TRUE AND error IN ('shared_anomaly','auto_action_unresolved',
-                        'node_action_spacing','node_daily_budget','auto_case_unresolved')) THEN 'suppressed'
+                        'node_action_spacing','node_daily_budget','fleet_action_budget','auto_case_unresolved')) THEN 'suppressed'
                 WHEN source='auto' AND status='cancelled' AND dispatched IS NOT TRUE
                     AND error IN ('maintenance_hold','observation_coverage') THEN 'not_run'
                 WHEN status='succeeded' THEN 'succeeded'
@@ -255,6 +376,25 @@ def telegram_digest(db, days, ts, tone):
     retention = settings.get('event_days', s.RULES['event_days'][0])
     return notify.digest(days, start, ts, events, nodes, actions, queue,
                          settings.get('tg_expired_count'), retention, tone)
+
+
+def queue_telegram_digests(db, cfg, ts, tone):
+    day = ts // 86400
+    for key, days in TG_DIGEST_WINDOWS.items():
+        minute = cfg.get(key, -1)
+        if not 0 <= minute <= 1439 or (days == 7 and (day + 3) % 7 != 0):
+            continue
+        slot = day * 86400 + minute * 60
+        marker = key + '_day'
+        if not slot <= ts < slot + TG_DIGEST_GRACE or cfg.get(marker, -1) >= day:
+            continue
+        # Commit the marker with the optional enqueue, including a deliberately
+        # suppressed slot. A lag or restart must not replay a missed digest.
+        s.put(db, marker, day)
+        if cfg.get('mute', 0) > slot:
+            continue
+        body = telegram_digest(db, days, ts, tone)
+        db.execute('INSERT INTO outbox(ts,body,kind) VALUES(?,?,?)', (slot, body, key))
 
 
 def telegram_command(db, message, allowed, tone='cat'):
@@ -291,8 +431,10 @@ def telegram_command(db, message, allowed, tone='cat'):
         nodes = s.records(db, 'SELECT seen,interval FROM nodes')
         counts = db.execute('SELECT count(*) AS total,count(*)-count(ack) AS unacked FROM events WHERE ended IS NULL').fetchone()
         count, unacked = counts[0], counts[1]
-        mute = s.settings(db).get('mute', 0)
-        state = '静音至 ' + notify.timestamp(mute) if mute > ts else '正常推送'
+        cfg = s.settings(db)
+        mute = cfg.get('mute', 0)
+        state = ('静音至 ' + notify.timestamp(mute) if mute > ts else
+                 '夜间静默（关键结果仍正常推送）' if telegram_quiet(cfg, ts) else '正常推送')
         pending = db.execute('SELECT count(*) FROM outbox').fetchone()[0]
         expired = s.settings(db).get('tg_expired_count', 0)
         return say('值班总览') + (f'\n节点在线：{sum(s.online(n,ts) for n in nodes)}/{len(nodes)}'
@@ -347,12 +489,13 @@ def telegram_command(db, message, allowed, tone='cat'):
             ident = s.number(int(parts[1].removeprefix('#')), 1)
         except ValueError:
             return usage('/ack 编号')
-        row = db.execute('SELECT ack,ended FROM events WHERE id=?', (ident,)).fetchone()
+        row = db.execute('SELECT ack,ended,node,host,target FROM events WHERE id=?', (ident,)).fetchone()
         if not row or row['ended'] is not None:
             return say(f'事件 #{ident} 不存在或已结束；请用 /alerts 查看活动风险。')
         if row['ack'] is not None:
             return say(f'事件 #{ident} 此前已确认已阅，风险状态不变。')
         s.acknowledge(db, ident, 'TG')
+        operations.record(db, ts, 'telegram', 'tg/ack', node=row['node'], node_name=row['host'], target=row['target'])
         return say(f'事件 #{ident} 已确认已阅；风险仍在监测，不代表违规确认或恢复。')
     if cmd == '/mute':
         try:
@@ -364,11 +507,13 @@ def telegram_command(db, message, allowed, tone='cat'):
         until = ts + minutes * 60
         s.put(db, 'mute', until)
         s.log(db, f'TG 通知静音 {minutes} 分钟')
+        operations.record(db, ts, 'telegram', 'tg/mute')
         return say(f'通知静音 {minutes} 分钟，至 {notify.timestamp(until)}。\n监测继续；静音期间告警不补发，/unmute 可提前恢复。')
     if cmd == '/unmute':
         if s.settings(db).get('mute', 0) > ts:
             s.put(db, 'mute', ts)
             s.log(db, 'TG 已恢复通知')
+            operations.record(db, ts, 'telegram', 'tg/unmute')
             return say('已恢复通知，仅推送新的告警。/alerts 可查看当前风险。')
         return say('通知已处于恢复状态，无需重复操作。/alerts 可查看当前风险。')
     return say('暂不支持该命令，输入 /help 查看可用命令。')
@@ -422,6 +567,8 @@ class Services:
                 if tg_changed:
                     s.put(db, 'offset', 0)
                     db.execute('DELETE FROM outbox')
+                    if s.settings(db).get(TG_THRESHOLD):
+                        db.execute('DELETE FROM tg_capacity_breaches')
                 disabled = action == 'disable' or (group == 'ai' and not integrations.ai_enabled(updated))
                 s.log(db, ('禁用' if disabled else '更新') + '外部服务 · ' + integrations.NAMES[group])
                 integrations.save(self.file, updated)
@@ -676,7 +823,7 @@ class Services:
                                        'remote_backup_jobs', 'remote_backup_workers',
                                        'remote_restore_jobs', 'remote_restore_workers',
                                        'backup_schedules', 'backup_schedule_slots', 'data_inventory_state',
-                                       'data_retention_runs'):
+                                       'data_retention_runs', 'tg_capacity_breaches'):
                             if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                                 dest.execute('DELETE FROM ' + table)
                         if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='abuse_policies'").fetchone():
@@ -805,7 +952,8 @@ class Services:
             if not pending:
                 return  # Avoid a write transaction on every idle poll.
             with s.connect(self.path, True) as db:
-                cutoff = s.settings(db).get('mute', 0)
+                cfg = s.settings(db)
+                cutoff = cfg.get('mute', 0)
                 # Explicit mute suppresses older messages; otherwise critical outcomes get a longer retry horizon.
                 if cutoff:
                     db.execute('DELETE FROM outbox WHERE ts<?', (cutoff,))
@@ -813,9 +961,23 @@ class Services:
                 rows = s.records(db, 'SELECT * FROM outbox ORDER BY id LIMIT 8')
             if not rows:
                 return
-            text, sent = notify.batch(rows, env, self.tg_tone, now=s.now())
+            ts = s.now()
+            silent = False
+            if telegram_quiet(cfg, ts):
+                # Telegram applies disable_notification per message. Never mix
+                # critical and ordinary rows in the same quiet-hours batch.
+                first_critical = notify.critical(rows[0]['kind'])
+                silent = not first_critical
+                for index, row in enumerate(rows[1:], 1):
+                    if notify.critical(row['kind']) != first_critical:
+                        rows = rows[:index]
+                        break
+            text, sent = notify.batch(rows, env, self.tg_tone, now=ts)
+            payload = notify.payload(text, env)
+            if silent:
+                payload['disable_notification'] = True
             try:
-                self.telegram('sendMessage', token, **notify.payload(text, env))
+                self.telegram('sendMessage', token, **payload)
             except Exception as exc:
                 self.tg_delay('send', exc)
                 return  # Keep unsent rows until expiry; a failure is not delivery.
@@ -823,10 +985,15 @@ class Services:
             self.tg_clear_delivered()
 
     def tick(self):
-        with s.connect(self.path, True) as db:
+        with self.config_lock, s.connect(self.path, True) as db:
             s.maintain(db)
-            backup_schedules.tick(db, s.now())
+            ts = s.now()
+            backup_schedules.tick(db, ts)
             cfg = s.settings(db)
+            if self.enabled['tg']:
+                queue_telegram_digests(db, cfg, ts, self.tg_tone)
+            if cfg.get(TG_THRESHOLD):
+                prune_telegram_capacity(db)
         if self.enabled['dav'] and cfg['backup_hours'] and s.now() >= max(
                 cfg.get('backup_ts', 0) + cfg['backup_hours'] * 3600, cfg.get('attempt', 0) + 900):
             with s.connect(self.path, True) as db:

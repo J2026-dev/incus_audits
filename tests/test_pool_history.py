@@ -82,6 +82,62 @@ class PoolHistory(unittest.TestCase):
         self.assertEqual(self.query()['pressure'],'unknown')
         self.assertEqual(self.query()['latest']['used'],100)
 
+    def trend(self, values, *, total=1000, interval=5 * 3600, **fields):
+        for index, used in enumerate(values):
+            self.ts += interval if index else 0
+            self.push(pool(used=used, total=total, **fields))
+
+    def extend_retention(self):
+        with s.connect(self.path, True) as db:
+            s.configure(db, {'raw_hours':168})
+
+    def test_forecast_with_default_24_hour_retention(self):
+        self.trend(range(700, 821, 20), interval=3 * 3600)
+        self.assertEqual(self.query()['forecast']['span_seconds'], 18 * 3600)
+
+    def test_forecast_uses_current_pool_trend_independent_of_display_window(self):
+        self.extend_retention()
+        self.trend(range(680, 801, 20))
+        current = self.query()['forecast']
+        self.assertEqual(current, dict(bytes_per_day=96, samples=7, span_seconds=30 * 3600,
+                                       days_to_90=1.042, days_to_full=2.083))
+        self.assertEqual(current, self.query(hours=24)['forecast'])
+        self.assertIsNone(self.query(node=2)['forecast'])
+        self.ts += 61
+        self.assertIsNone(self.query()['forecast'])
+
+    def test_forecast_starts_over_at_resizes_unavailable_samples_and_series_changes(self):
+        self.extend_retention()
+        for reset in ('resize', 'unavailable', 'replace', 'gap'):
+            with self.subTest(reset=reset):
+                self.ts += 7 * 3600
+                self.trend(range(600, 721, 20))
+                self.assertIsNotNone(self.query()['forecast'])
+                self.ts += 7 * 3600 if reset == 'gap' else 1
+                if reset == 'unavailable':
+                    self.push(pool(status='unavailable', used=None, total=None), status='unavailable')
+                    self.ts += 1
+                if reset == 'replace':
+                    self.push()
+                    self.ts += 1
+                self.push(pool(used=750,total=1200 if reset=='resize' else 1000))
+                self.assertIsNone(self.query()['forecast'])
+
+    def test_flat_declining_burst_no_forecast_and_estimated_horizon(self):
+        self.extend_retention()
+        for values in ([700] * 7, range(720, 599, -20), [600, 600, 600, 600, 600, 600, 990]):
+            with self.subTest(values=list(values)):
+                self.ts += 7 * 3600
+                self.trend(values)
+                self.assertIsNone(self.query()['forecast'])
+        self.ts += 7 * 3600
+        self.trend(range(100, 113, 2))
+        forecast = self.query()['forecast']
+        self.assertEqual((forecast['days_to_90'], forecast['days_to_full']), (None, None))
+        self.ts += 7 * 3600
+        self.trend(range(830, 951, 20))
+        self.assertEqual(self.query()['forecast']['days_to_90'], 0)
+
     def test_incomplete_inventory_no_removal_then_known_removal_and_driver_change(self):
         self.push(pool())
         start = self.ts
