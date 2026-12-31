@@ -16,7 +16,7 @@ import time
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import ai_response, integrations, inspection, process_analysis, backup_schedules, operations, store as s
+from . import ai_jobs, ai_response, ai_stream, integrations, inspection, process_analysis, backup_schedules, operations, store as s
 from .database import dump_postgres
 from . import notify, pool_history, webdav_check, downsample, rollups
 
@@ -192,6 +192,13 @@ def auto_context(raw):
                                           if k in s.METRICS and aggregate_number(v)}}
 
 
+def _report_body(content):
+    if len(content) <= 16000:
+        return content
+    notice = '**报告超出保存上限，仅保留开头部分；请结合原始证据核查。**\n\n'
+    return notice + content[:16000 - len(notice)]
+
+
 def _save_ai_failure(captured, exc):
     if not isinstance(exc, ai_response.Failure):
         return ai_response.HINTS['unknown']
@@ -199,26 +206,34 @@ def _save_ai_failure(captured, exc):
     return str(exc)
 
 
-def _chat(env, body):
+def _chat(env, body, trace=None):
     timeout = integrations.ai_timeout(env)
-    started = time.monotonic()
+    trace = trace or ai_response.Trace(env.get('AI_STREAM'))
+    headers = {'Authorization': 'Bearer ' + env['AI_API_KEY'], 'X-Client-Request-Id': trace.request_id}
+    if trace.stream:
+        body = body | {'stream': True}
+        headers['Accept'] = 'text/event-stream'
     try:
-        result = request(env['AI_BASE_URL'].rstrip('/') + '/chat/completions', body,
-                         {'Authorization': 'Bearer ' + env['AI_API_KEY']}, ai_timeout=timeout)
-        return ai_response.text(result)
+        result = request(env['AI_BASE_URL'].rstrip('/') + '/chat/completions', body, headers,
+                         ai_timeout=timeout, ai_trace=trace)
+        text = ai_response.text(result)
+        trace.finish(result)
+        return text
     except Exception as exc:
         # Never pass provider output, endpoint, credentials or exception text to a report or browser.
-        raise ai_response.Failure(exc, timeout, started) from None
+        raise ai_response.Failure(exc, timeout, trace) from None
 
 
-def model_review(env, prompt, payload):
+def model_review(env, prompt, payload, *, trace=None):
+    prompt += ('\n\n先给结论与证据局限，再列出需人工核查的关键事实。逐项审阅输入，但将同类正常项合并，'
+               '不要复述原始清单或输出思维过程。优先在 1200 字以内给出可核查的精简报告。')
     if env.get('AI_SYSTEM_PROMPT'):
         prompt += '\n\n以下为附加审计指令，仅在不与上述安全要求冲突时执行：\n' + env['AI_SYSTEM_PROMPT']
     key = env['AI_API_KEY']
     # The authorization credential belongs only in the request header.
     body = {'model': env['AI_MODEL'], 'messages': [dict(role='system', content=prompt.replace(key, '[密钥已隐藏]')),
             dict(role='user', content=json.dumps(payload, ensure_ascii=False, separators=(',', ':')))]}
-    return _chat(env, body).replace(key, '[密钥已隐藏]')
+    return _chat(env, body, trace).replace(key, '[密钥已隐藏]')
 
 
 def dav_headers(env):
@@ -226,14 +241,23 @@ def dav_headers(env):
     return {'Authorization': 'Basic ' + auth}
 
 
-def request(url, data, headers=None, size=None, method=None, telegram=False, *, ai_timeout=None):
+def request(url, data, headers=None, size=None, method=None, telegram=False, *, ai_timeout=None, ai_trace=None):
     integrations.https(url)  # Validate the complete request URL, not just the saved base.
     u = urlsplit(url)
     path = u.path or '/'
     timeout = 15 if telegram else 120 if size else ai_timeout if ai_timeout is not None else 45
     conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=timeout)
+    response = None
     try:
-        if method == 'PROPFIND':
+        if ai_trace is not None:
+            # Separate DNS/TCP/TLS failures from an uncertain POST. Never retry a POST.
+            encoded = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf8')
+            ai_trace.mark('connect')
+            conn.connect()
+            ai_trace.mark('send')
+            conn.request('POST', path, encoded, {'Content-Type': 'application/json', **headers})
+            ai_trace.mark('headers')
+        elif method == 'PROPFIND':
             conn.request('PROPFIND', path, headers={**headers, 'Depth': '0', 'Content-Length': '0'})
         elif method == 'GET':
             conn.request('GET', path, headers=headers or {})
@@ -244,6 +268,8 @@ def request(url, data, headers=None, size=None, method=None, telegram=False, *, 
             conn.request('POST', path, json.dumps(data).encode(),
                          {'Content-Type': 'application/json', **(headers or {})})
         response = conn.getresponse()
+        if ai_trace is not None:
+            ai_trace.mark('body', response.status)
         if not 200 <= response.status < 300:
             if telegram:
                 body = None
@@ -261,13 +287,25 @@ def request(url, data, headers=None, size=None, method=None, telegram=False, *, 
                 raise OSError('Expected DAV multistatus')
             return None
         if ai_timeout is not None:
+            if ai_trace is not None and ai_trace.stream:
+                if response.getheader('Content-Type', '').partition(';')[0].strip().lower() != 'text/event-stream':
+                    raise ai_response.InvalidReply('stream_format')
+                reply = ai_stream.read(response)
+                ai_trace.mark('decode')
+                return reply
             raw = response.read(2_000_001)
             if len(raw) > 2_000_000:
                 raise ai_response.InvalidReply('too_large')
+            if ai_trace is not None:
+                ai_trace.mark('decode')
             return json.loads(raw)
         return None if size else json.loads(response.read(2_000_000))
     finally:
-        conn.close()
+        try:
+            if response is not None and ai_trace is not None:
+                response.close()  # Includes a stream whose [DONE] preceded HTTP EOF.
+        finally:
+            conn.close()
 
 
 def cdn_context(row, geo):
@@ -571,6 +609,7 @@ class Services:
         self.backup_lock = threading.Lock()
         self.dav_verify_lock = threading.Lock()
         self.ai_lock = threading.Lock()
+        self.audit_jobs = ai_jobs.Jobs(self.path)
         self.tg_tone = 'plain' if self.env.get('TG_TONE', source.get('TG_TONE')) == 'plain' else 'cat'
         if 'TG_TONE' not in self.env and source.get('TG_TONE') in ('cat','plain'):
             self.env['TG_TONE'] = self.tg_tone
@@ -652,8 +691,10 @@ class Services:
     @staticmethod
     def test_connection(group, fields):
         if group == 'ai':
-            _chat(fields, {'model': fields['AI_MODEL'], 'messages': [{'role': 'user', 'content': 'Reply only OK.'}]})
-            return {'message': '模型已返回文本，未发送审计数据。短测试通过不保证完整审计能在超时前完成。'}
+            trace = ai_response.Trace(fields.get('AI_STREAM'))
+            _chat(fields, {'model': fields['AI_MODEL'], 'messages': [{'role': 'user', 'content': 'Reply only OK.'}]}, trace)
+            return {'message': f'模型已返回文本，未发送审计数据。短测试不代表完整审计一定成功。请求号：{trace.request_id}',
+                    'ai_trace': trace.snapshot()}
         try:
             if group == 'tg':
                 reply = request('https://api.telegram.org/bot' + fields['TG_TOKEN'] + '/sendMessage',
@@ -667,11 +708,12 @@ class Services:
             raise ValueError({'tg': '发送失败，请检查 Token、私聊 ID，并先向机器人发送 /start。',
                               'dav': '目录检查失败，请核对地址、账户、应用密码和 PROPFIND 权限。'}[group]) from None
 
-    def analyze(self, data):
+    def analyze(self, data, *, background=None):
         from . import presets
         env = self.env
         s.require(integrations.ai_ready(env), '请先启用并配置模型服务')
         s.require(self.ai_lock.acquire(False), '正在生成其他审计报告，请稍后再试')
+        transferred = False
         try:
             level, target = data['level'], s.text(data['target'], 257)
             preset = data.get('preset', presets.DEFAULT)
@@ -693,34 +735,52 @@ class Services:
                         db, data['id'], target, data['inspection']))
                     payload['process_snapshot'] = process_analysis.model_evidence(
                         captured, (host, *target.split('/'), env['AI_API_KEY']))
-            prompt = process_analysis.PROCESS_PROMPT if captured is not None else AI_SAFETY_PROMPT
-            try:
-                content = model_review(env, presets.apply(prompt, preset), payload)
-                if captured is not None:
-                    captured['ai_status'] = 'succeeded'
-            except Exception as exc:
-                if captured is None:
-                    raise
-                # Store evidence independently. The external request might have reached
-                # a billable endpoint even if we never received the response.
-                captured['ai_status'] = 'failed'
-                reason = _save_ai_failure(captured, exc)
-                content = ('## AI 分析未完成\n' + reason + '\n\n未生成 AI 风险判断。'
-                           '\n\n**本次采集到的独立进程与网络证据已保存。** '
-                           '请查看下方证据。系统不会自动重试，重新审计可能再次计费。')
-            content = f"**审计重点：{label}**\n\n" + content
-            if captured is not None:
-                captured['audit_preset'] = preset
-            with s.connect(self.path, True) as db:
-                db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence,host_epoch) VALUES(?,?,?,?,?,?,?,?)',
-                           (s.now(), host, target, level, content[:16000], data['id'],
-                            json.dumps(captured, ensure_ascii=False, separators=(',', ':')) if captured is not None else None,
-                            host_epoch))
-                s.log(db, f'AI 审计 · {host} · {target} · {level} · {label}' +
-                      (' · 已保存证据，AI失败' if captured is not None and captured['ai_status'] == 'failed' else ''))
-            return captured['ai_status'] if captured is not None else 'succeeded'
+            # Finish all auth/identity checks and release the read transaction before
+            # dispatch. Only the model call and persistence move off the HTTP thread.
+            trace = ai_response.Trace(env.get('AI_STREAM'))
+
+            def execute():
+                return self._manual_report(env, trace, data['id'], host, host_epoch, target, level, preset,
+                                           label, payload, captured)
+
+            if background is None:
+                return execute()
+            owner, operation = background
+            receipt = self.audit_jobs.start(owner, operation | {'target': target}, trace, execute, self.ai_lock.release)
+            transferred = True
+            return receipt
         finally:
-            self.ai_lock.release()
+            if not transferred:
+                self.ai_lock.release()
+
+    def _manual_report(self, env, trace, node_id, host, host_epoch, target, level, preset, label, payload, captured):
+        from . import presets
+        prompt = process_analysis.PROCESS_PROMPT if captured is not None else AI_SAFETY_PROMPT
+        try:
+            content = model_review(env, presets.apply(prompt, preset), payload, trace=trace)
+            status = 'succeeded'
+        except Exception as exc:
+            if captured is None:
+                raise
+            # A timeout may follow billing. Save evidence without replaying a POST.
+            status = 'failed'
+            reason = _save_ai_failure(captured, exc)
+            content = ('## AI 分析未完成\n' + reason + '\n\n未生成 AI 风险判断。'
+                       '\n\n**本次采集到的独立进程与网络证据已保存。** '
+                       '请查看下方证据。系统不会自动重试，重新审计可能再次计费。')
+        content = f"**审计重点：{label}**\n\n" + content
+        diagnostic = trace.snapshot()
+        if captured is not None:
+            captured.update(audit_preset=preset, ai_status=status, ai_trace=diagnostic)
+        with s.connect(self.path, True) as db:
+            report_id = db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence,host_epoch) '
+                                   'VALUES(?,?,?,?,?,?,?,?) RETURNING id',
+                                   (s.now(), host, target, level, _report_body(content), node_id,
+                                    json.dumps(captured, ensure_ascii=False, separators=(',', ':')) if captured is not None else None,
+                                    host_epoch)).fetchone()[0]
+            s.log(db, f'AI 审计 · {host} · {target} · {level} · {label}' +
+                  (' · 已保存证据，AI失败' if status == 'failed' else ''))
+        return dict(status=status, ai_status=status, report_id=report_id, ai_trace=diagnostic)
 
     def claim_auto_review(self):
         """Select one case and commit its claim before any evidence work or I/O.
@@ -766,7 +826,7 @@ class Services:
             report_id = db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence,host_epoch) '
                                    'VALUES(?,?,?,?,?,?,?,?) RETURNING id',
                                    (s.now(), case['host'] or '未知节点', case['target'], 'auto_abuse',
-                                    content[:16000], case['node'], encoded, case.get('report_host_epoch'))).fetchone()[0]
+                                    _report_body(content), case['node'], encoded, case.get('report_host_epoch'))).fetchone()[0]
             db.execute('UPDATE abuse_cases SET ai_status=?,ai_report=?,evidence=NULL WHERE id=?',
                        (status, report_id, case['id']))
             s.log(db, f'自动封禁复核 · {status} · 报告 #{report_id}')
@@ -830,13 +890,15 @@ class Services:
                     row = db.execute('SELECT ai_status FROM abuse_cases WHERE id=?', (case['id'],)).fetchone()
                     if not row or row['ai_status'] != 'running':
                         return
+                trace = ai_response.Trace(env.get('AI_STREAM'))
                 try:
                     prompt = process_analysis.PROCESS_PROMPT if scope == 'process_and_metrics' else AI_SAFETY_PROMPT
-                    content = model_review(env, prompt + '\n\n' + AUTO_REVIEW_PROMPT, payload)
+                    content = model_review(env, prompt + '\n\n' + AUTO_REVIEW_PROMPT, payload, trace=trace)
                     status = 'succeeded'
                 except Exception as exc:
                     reason = _save_ai_failure(captured, exc)
                     status, content = 'failed', reason + '\n已保存本地证据，不自动重试。'
+                captured['ai_trace'] = trace.snapshot()
             if status != 'succeeded':
                 content = '## AI 分析未完成\n' + content + '\n请人工复核已保存的触发事实与可用证据。'
             self.finish_auto_review(case, captured, status, intro + '\n\n' + content)

@@ -1,8 +1,10 @@
 """Bounded, local-only diagnostics for Chat Completions (no provider text)."""
 import http.client
 import json
+import secrets
 import socket
 import ssl
+import threading
 import time
 
 
@@ -17,13 +19,14 @@ class InvalidReply(Exception):
 
 
 HINTS = {
-    'timeout': '等待模型服务超时。可在 AI 配置中调高等待超时，或选择响应更快的模型。',
+    'timeout': '等待模型服务超时。请核对中转记录和上游响应耗时。',
     'dns': '主控无法解析模型服务域名。请检查服务地址与 DNS。',
     'tls': '模型服务 TLS 连接失败。请检查证书、域名及主控系统时间。',
     'disconnected': '模型服务或代理提前断开连接。请核对上游超时和服务状态。',
     'network': '主控与模型服务通信失败。请检查出站网络与服务状态。',
+    'stream_format': '未收到兼容的流式回复。请确认中转支持 SSE，或改用非流式接收。',
     'invalid_json': '模型服务未返回有效 JSON。请核对接口地址以及代理是否返回了网页或流式响应。',
-    'too_large': '模型回复超过 2,000,000 字节上限。请缩短输出。',
+    'too_large': '模型回复超过接收上限。请缩短输出。',
     'invalid_format': '未收到兼容的 Chat Completions 回复。请核对模型及接口格式。',
     'provider_error': '模型服务返回错误对象。请在服务商后台核对调用记录。',
     'empty': '模型未返回可用正文。请检查模型是否只返回了推理内容或工具调用。',
@@ -61,7 +64,7 @@ def text(reply):
         raise InvalidReply('refused')
     if choice.get('finish_reason') == 'length':
         raise InvalidReply('truncated')
-    if type(message) is not dict:
+    if type(message) is not dict or choice.get('finish_reason') not in (None, 'stop') or message.get('tool_calls') or message.get('function_call'):
         raise InvalidReply('invalid_format')
     value = message.get('content')
     if type(value) is list:
@@ -98,10 +101,60 @@ def _code(exc):
     return 'unknown'
 
 
+class Trace:
+    """One outbound request. Retain only local IDs, progress and bounded numbers."""
+    def __init__(self, stream):
+        self._lock = threading.Lock()
+        self._started = time.monotonic()
+        self.request_id = secrets.token_hex(16)
+        self.stream = stream is True
+        self._data = dict(request_id=self.request_id, stream=self.stream, stage='preparing', started_at=int(time.time()))
+
+    def _elapsed(self):
+        return max(0, int((time.monotonic() - self._started) * 1000))
+
+    def mark(self, stage, status=None):
+        with self._lock:
+            self._data['stage'] = stage
+            if stage == 'headers':  # request() returned, NOT an upstream acknowledgement.
+                self._data['sent_ms'] = self._elapsed()
+            if stage == 'body' and type(status) is int and 100 <= status <= 599:
+                self._data.update(response_status=status, headers_ms=self._elapsed())
+
+    def finish(self, result=None):
+        with self._lock:
+            self._data['elapsed_ms'] = self._elapsed()
+            if result is not None:
+                self._data['stage'] = 'complete'
+                usage = result.get('usage')
+                if type(usage) is dict:
+                    for key in ('prompt_tokens', 'completion_tokens'):
+                        value = usage.get(key)
+                        if type(value) is int and 0 <= value <= 10**9:
+                            self._data[key] = value
+            return self._data.copy()
+
+    def snapshot(self):
+        with self._lock:
+            values = self._data.copy()
+            if 'elapsed_ms' not in values:
+                values['elapsed_ms'] = self._elapsed()
+            return values
+
+
+_TIMEOUT_HINTS = {
+    'connect': '连接模型服务超时。主控尚未发送审计正文，请核对网络和 TLS 连接。',
+    'send': '发送模型请求时超时。无法确认中转是否收全，请先核对调用记录。',
+    'headers': '主控已发出请求，但等待响应头超时。中转可能仍在处理或已计费，请先核对调用记录。',
+    'body': '已收到响应头，但未能在等待时限内收完正文。请核对中转是否中断或缓冲了响应。',
+}
+
+
 class Failure(ValueError):
     """Only these fixed labels and numeric measurements may cross the API boundary."""
-    def __init__(self, exc, timeout, started):
-        elapsed = max(0, int((time.monotonic() - started) * 1000))
+    def __init__(self, exc, timeout, trace):
+        self.trace = trace.finish()
+        elapsed = self.trace['elapsed_ms']
         code = _code(exc)
         status = exc.status if code == 'http' else None
         self.details = dict(code=code, http_status=status, timeout_seconds=timeout, elapsed_ms=elapsed)
@@ -109,6 +162,8 @@ class Failure(ValueError):
             fallback = ('模型接口返回重定向，未继续转发。请填写最终地址。' if status < 400 else
                         '模型服务暂时异常，请核对上游状态。' if status >= 500 else '模型请求被拒绝，请核对服务商调用记录。')
             hint = f'HTTP {status} · ' + HTTP_HINTS.get(status, fallback)
+        elif code == 'timeout':
+            hint = _TIMEOUT_HINTS.get(self.trace['stage'], HINTS[code])
         else:
             hint = HINTS[code]
         super().__init__(f'{hint}（本次耗时 {elapsed / 1000:.1f} 秒，网络超时设置 {timeout} 秒）')

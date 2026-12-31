@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 FIELDS = {'ai': ('AI_BASE_URL', 'AI_MODEL', 'AI_API_KEY'),
           'tg': ('TG_USER_ID', 'TG_TOKEN'),
           'dav': ('DAV_URL', 'DAV_USER', 'DAV_PASSWORD')}
-AI_OPTIONS = ('AI_ENABLED', 'AI_SYSTEM_PROMPT', 'AI_TIMEOUT_SECONDS')
+AI_OPTIONS = ('AI_ENABLED', 'AI_SYSTEM_PROMPT', 'AI_TIMEOUT_SECONDS', 'AI_STREAM')
 TG_OPTIONS = ('TG_TONE',)
 PROMPT_LIMIT = 2000
 KEYS = frozenset(key for group in FIELDS.values() for key in group) | frozenset(AI_OPTIONS + TG_OPTIONS)
@@ -90,7 +90,7 @@ def ai_enabled(values):
 
 
 def _valid_ai_timeout(value):
-    return type(value) is int and 15 <= value <= 100
+    return type(value) is int and 15 <= value <= 300
 
 
 def ai_timeout(values):
@@ -124,7 +124,7 @@ def public(values):
     result = {group: {k: visible(k) for k in keys[:-1]} | {'has_secret': bool(values.get(keys[-1]))}
               for group, keys in FIELDS.items()}
     result['ai'].update(AI_ENABLED=ai_enabled(values), AI_SYSTEM_PROMPT=visible('AI_SYSTEM_PROMPT'),
-                        AI_TIMEOUT_SECONDS=ai_timeout(values))
+                        AI_TIMEOUT_SECONDS=ai_timeout(values), AI_STREAM=values.get('AI_STREAM') is True)
     result['tg']['TG_TONE'] = 'plain' if values.get('TG_TONE') == 'plain' else 'cat'
     return result
 
@@ -205,8 +205,11 @@ def ai_proposed(current, fields, action):
     if action in ('save', 'test'):
         timeout = fields.get('AI_TIMEOUT_SECONDS', ai_timeout(current))
         if not _valid_ai_timeout(timeout):
-            raise ValueError('AI 网络读写超时须为 15–100 秒的整数')
-        result['AI_TIMEOUT_SECONDS'] = timeout
+            raise ValueError('AI 网络读写超时须为 15–300 秒的整数')
+        stream = fields.get('AI_STREAM', current.get('AI_STREAM') is True)
+        if type(stream) is not bool:
+            raise ValueError('AI 流式接收选项须为布尔值')
+        result.update(AI_TIMEOUT_SECONDS=timeout, AI_STREAM=stream)
     if action == 'save':
         prompt = fields.get('AI_SYSTEM_PROMPT', current.get('AI_SYSTEM_PROMPT', ''))
         if (not isinstance(prompt, str) or len(prompt) > PROMPT_LIMIT or

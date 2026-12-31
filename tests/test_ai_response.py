@@ -47,6 +47,66 @@ class Reply(unittest.TestCase):
                 self.assertIn('HTTP ' + str(status), str(ctx.exception))
                 self.assertNotIn(DRAFT['AI_API_KEY'], str(ctx.exception))
 
+    def test_timeout_has_known_stage_but_never_guesses_if_a_relay_billed(self):
+        for stage, explanation in (('connect', '尚未发送'), ('send', '无法确认'),
+                                   ('headers', '已发出请求'), ('body', '已收到响应头')):
+            with self.subTest(stage=stage), patch('http.client.HTTPSConnection') as factory:
+                conn = factory.return_value
+                response = conn.getresponse.return_value
+                response.status = 200
+                method = dict(connect=conn.connect, send=conn.request, headers=conn.getresponse, body=response.read)
+                method[stage].side_effect = TimeoutError('private')
+                with self.assertRaises(ai.Failure) as caught:
+                    services.model_review(DRAFT, 'test', {})
+                trace = caught.exception.trace
+                self.assertEqual(trace['stage'], stage)
+                self.assertEqual('sent_ms' in trace, stage in ('headers', 'body'))
+                self.assertEqual('headers_ms' in trace, stage == 'body')
+                self.assertEqual(trace.get('response_status'), 200 if stage == 'body' else None)
+                self.assertEqual(trace['elapsed_ms'], caught.exception.details['elapsed_ms'])
+                self.assertIn(explanation, str(caught.exception))
+                self.assertNotIn('private', str(caught.exception) + str(trace))
+                self.assertEqual(conn.request.call_count, int(stage != 'connect'))
+                if stage != 'connect':
+                    self.assertEqual(trace['request_id'], conn.request.call_args.args[3]['X-Client-Request-Id'])
+                conn.close.assert_called_once()
+
+    def test_success_trace_whitelists_usage_and_never_stores_relay_headers(self):
+        with patch('http.client.HTTPSConnection') as factory:
+            response = factory.return_value.getresponse.return_value
+            response.status = 200
+            response.getheader.return_value = 'private-header'
+            response.read.return_value = json.dumps(dict(id='private-provider-id', choices=[dict(message=dict(content='OK'))],
+                usage=dict(private=123, prompt_tokens=50, completion_tokens=True, tokens='private'))).encode()
+            trace = services.Services.test_connection('ai', DRAFT)['ai_trace']
+            self.assertEqual(set(trace), {'stage', 'request_id', 'started_at', 'sent_ms', 'headers_ms',
+                                          'elapsed_ms', 'response_status', 'stream', 'prompt_tokens'})
+            self.assertEqual(trace['stage'], 'complete')
+            self.assertEqual(trace['prompt_tokens'], 50)
+            self.assertLessEqual(trace['sent_ms'], trace['headers_ms'])
+            self.assertLessEqual(trace['headers_ms'], trace['elapsed_ms'])
+            self.assertNotIn('private', str(trace))
+            self.assertNotIn(DRAFT['AI_API_KEY'], str(trace))
+
+    def test_stream_mismatch_never_falls_back_to_paid_post(self):
+        with patch('http.client.HTTPSConnection') as factory:
+            response = factory.return_value.getresponse.return_value
+            response.status = 200
+            response.getheader.return_value = 'application/json'
+            with self.assertRaises(ai.Failure) as caught:
+                services.model_review(DRAFT | {'AI_STREAM': True}, 'test', {})
+            self.assertEqual(caught.exception.details['code'], 'stream_format')
+            self.assertTrue(caught.exception.trace['stream'])
+            response.read.assert_not_called()
+            response.close.assert_called_once()
+            factory.return_value.request.assert_called_once()
+
+    def test_local_report_limit_is_not_a_silent_cut(self):
+        self.assertEqual(services._report_body('x' * 16000), 'x' * 16000)
+        body = services._report_body('x' * 16001)
+        self.assertEqual(len(body), 16000)
+        self.assertIn('超出保存上限', body)
+
     def test_oversize_invalid_json_and_decoding_errors(self):
         for value, code in ((b'<html>private</html>', 'invalid_json'), (b'\x80', 'invalid_json'),
                             (b'x' * 2_000_001, 'too_large')):
@@ -108,7 +168,8 @@ class HTTP(unittest.TestCase):
             outbound.side_effect = ai.HTTPStatus(401)
             result = self.request('integrations', 502, test, self.full)[0]
             self.assertEqual(result['ai_error']['http_status'], 401)
-            self.request('audit', 200, dict(data, level='process', inspection='dummy'), self.full)
+            saved = self.request('audit', 200, dict(data, level='process', inspection='dummy'), self.full)[0]
+            self.assertEqual((saved['ai_status'], saved['status'], saved['report_id']), ('failed', 'failed', 1))
             self.assertEqual(outbound.call_count, 4)
         with s.connect(self.path) as db:
             row, = list(db.execute('SELECT body,evidence FROM reports'))

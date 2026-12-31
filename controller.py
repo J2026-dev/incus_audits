@@ -46,7 +46,7 @@ WEB_PERMISSIONS = {
     'pair': 'nodes', 'rebind': 'nodes', 'pair/cancel': 'nodes', 'node': 'nodes',
     'maintenance': 'nodes', 'instance-meta': 'nodes', 'node/order': 'nodes',
     'ack': 'alerts', 'settings': 'settings', 'control': 'control', 'abuse/policy': 'control',
-    'inspection': 'audit', 'inspection/status': 'audit', 'audit/evidence': 'audit', 'audit': 'audit',
+    'inspection': 'audit', 'inspection/status': 'audit', 'audit/evidence': 'audit', 'audit/status': 'audit', 'audit': 'audit',
     'backup': 'backup', 'backup/request': 'backup', 'backup/history': 'backup',
     'backup/archives': 'backup', 'backup/archive/request': 'backup', 'backup/archive/preview': 'backup',
     'restore/request': 'backup', 'restore/options': 'backup', 'restore/history': 'backup',
@@ -286,6 +286,10 @@ class Handler(BaseHTTPRequestHandler):
         administrators.authorize(row, needed)
         return row
 
+    def audit_owner(self):
+        _, (_, ident, revision) = self.session_id()
+        return ident, revision
+
     def begin_operation(self, actor, route, data):
         self.operation = {'actor': actor['username'], 'action': operation_action(route, data)}
 
@@ -352,7 +356,7 @@ class Handler(BaseHTTPRequestHandler):
                 if 'nodes' not in account['permissions']:
                     state['pending'] = []
                 return self.send(dict(state, services=app.services.enabled, version=VERSION, demo=app.demo,
-                                      audit_presets=public_presets(), administrator=account))
+                                      audit_presets=public_presets(), audit_background=True, administrator=account))
             return self.send({}, 404)
         limits = {'/api/v1/report': 8 * 1024 * 1024, '/api/v1/integrations': 32768, '/api/v1/node/order': 65536,
                   '/api/v1/inspection/result': inspection.MAX_RESULT_BYTES,
@@ -463,6 +467,10 @@ class Handler(BaseHTTPRequestHandler):
             failed = verifying and (not result['verified'] or result['cleanup'] != 'removed')
             self.finish_external_operation('failed' if failed else 'applied')
             return self.send(result)
+        if path == '/api/v1/audit/status':
+            # Session + audit permission were checked above. Bind receipts to the
+            # account and its revision, independent of any relay request header.
+            return self.send(app.services.audit_jobs.status(self.audit_owner(), data))
         if path in ('/api/v1/inspection/status', '/api/v1/audit/evidence'):
             with s.connect(app.path) as db:
                 result = (inspection.status(db, data) if path == '/api/v1/inspection/status'
@@ -538,9 +546,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(dict(history, **app.geo.lookup(addresses)))
         if path == '/api/v1/audit':
             s.require(not app.demo, '演示模式不执行 AI 审计')
-            analysis = app.services.analyze(data)
+            background = data.pop('background', False)
+            s.require(type(background) is bool, '后台执行选项无效')
+            if background:
+                owner = self.audit_owner()
+                receipt = app.services.analyze(data, background=(owner, self.operation.copy()))
+                self.operation = None  # Worker owns the outcome even if the browser disconnects.
+                return self.send(receipt, 202)
+            result = app.services.analyze(data)
             self.operation['target'] = s.text(data['target'], 257)
-            self.finish_external_operation('failed' if analysis == 'failed' else 'applied')
+            self.finish_external_operation('failed' if result['ai_status'] == 'failed' else 'applied')
         elif path == '/api/v1/backup':
             result['name'] = app.services.backup()
             self.finish_external_operation('applied')
@@ -685,7 +700,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send({'error': '认证失败或登录过期，请稍后重试'}, 401)
         except ai_response.Failure as exc:
             self.finish_external_operation('failed')
-            self.send({'error': str(exc), 'ai_error': exc.details}, 504 if exc.details['code'] == 'timeout' else 502)
+            self.send({'error': str(exc), 'ai_error': exc.details, 'ai_trace': exc.trace},
+                      504 if exc.details['code'] == 'timeout' else 502)
         except (KeyError, TypeError, ValueError, CookieError, IndexError, RecursionError) as exc:
             self.finish_external_operation('rejected')
             msg = str(exc) if type(exc) is ValueError and str(exc)[:1] and not str(exc).isascii() else '请求参数或服务响应无效'

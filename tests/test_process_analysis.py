@@ -281,7 +281,8 @@ class ProcessService(unittest.TestCase):
         self.service.env['AI_TIMEOUT_SECONDS'] = 67
         with patch('audit.services.inspection.for_analysis', return_value=snap), \
                 patch('audit.services.request', side_effect=TimeoutError('private-provider-error')) as outbound:
-            self.assertEqual(self.service.analyze(self.data), 'failed')
+            result = self.service.analyze(self.data)
+            self.assertEqual((result['status'], result['ai_status'], result['report_id']), ('failed', 'failed', 1))
             outbound.assert_called_once()
             self.assertEqual(outbound.call_args.kwargs['ai_timeout'], 67)
         self.assertFalse(self.service.ai_lock.locked())

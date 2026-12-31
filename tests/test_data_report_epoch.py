@@ -31,7 +31,7 @@ class DataReportEpoch(unittest.TestCase):
 
                 replacement = None
 
-                def replace_host_while_model_runs(_env, _prompt, payload):
+                def replace_host_while_model_runs(_env, _prompt, payload, *, trace):
                     nonlocal clock, replacement
                     self.assertEqual(payload['current']['cpu'], 23)
                     clock += 15

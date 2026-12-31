@@ -8,7 +8,8 @@ import itertools
 import json
 from pathlib import Path
 import tempfile
-from threading import Thread
+from threading import Event, Thread
+import time
 import unittest
 from unittest.mock import patch
 
@@ -499,6 +500,107 @@ class HTTP(BindingFixture):
             model.assert_not_called()
         self.assertEqual(self.jobs(), [])
         self.assertEqual(self.report_count(), 0)
+
+    def audit_terminal(self, job, cookie):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            result = self.request('audit/status', 200, {'id': job['id']}, cookie)[0]
+            if result['status'] != 'running':
+                return result
+            time.sleep(.02)
+        self.fail('audit did not finish')
+
+    def test_background_is_bound_to_the_submitter_without_reposting(self):
+        dashboard = self.request('dashboard', 200, None, self.auditor, method='GET')[0]
+        self.assertTrue(dashboard['audit_background'])
+        payload = self.payload | {'background': True}
+        started, finish = Event(), Event()
+
+        def wait_for_model(*args, **kwargs):
+            kwargs['ai_trace'].mark('headers')
+            started.set()
+            if not finish.wait(10):
+                raise TimeoutError
+            return {'choices': [{'message': {'content': 'synthetic result'}}]}
+
+        with patch('audit.services.request', side_effect=wait_for_model) as model:
+            job = self.request('audit', 202, payload, self.auditor)[0]
+            try:
+                self.assertTrue(started.wait(3))
+                self.assertEqual(job['status'], 'running')
+                self.assertNotEqual(job['request_id'], job['id'])
+                self.assertRegex(job['id'], '^[0-9a-f]{32}$')
+                self.assertEqual(model.call_args.args[2]['X-Client-Request-Id'], job['request_id'])
+                query = {'id': job['id']}
+                for who, status in ((None, 401), (self.reader, 403), (self.full, 400)):
+                    self.request('audit/status', status, query, who)
+                self.request('audit/status', 400, {'id': job['request_id']}, self.auditor)
+                self.request('audit/status', 400, query | {'retry': True}, self.auditor)
+                poll = self.request('audit/status', 200, query, self.auditor)[0]
+                self.assertEqual((poll['status'], poll['stage']), ('running', 'headers'))
+                self.assertNotIn('report_id', poll)
+                self.request('audit', 400, payload, self.full)  # busy, not a second billable call
+                self.assertTrue(self.api.services.ai_lock.locked())
+                with s.connect(self.path, True) as db:
+                    s.put(db, 'unrelated_write', 5)
+                    db.execute('INSERT INTO reports(ts,host,target,level,body) VALUES(?,?,?,?,?)',
+                               (self.ts, NODE_NAME, TARGET, 'snapshot', 'other report'))
+            finally:
+                finish.set()
+            done = self.audit_terminal(job, self.auditor)
+            self.assertEqual(done, self.audit_terminal(job, self.auditor))
+            self.assertEqual(done['ai_trace']['request_id'], job['request_id'])
+            self.assertEqual((done['status'], done['ai_status'], done['report_id']), ('succeeded', 'succeeded', 2))
+            for hidden in ('synthetic result', AI_ENV['AI_API_KEY'], AI_ENV['AI_BASE_URL'], TARGET):
+                self.assertNotIn(hidden, str(done))
+            with s.connect(self.path) as db:
+                row, = list(db.execute("SELECT actor, outcome FROM operations WHERE action='audit' AND actor='auditor'"))
+                self.assertEqual(tuple(row), ('auditor', 'applied'))
+            model.assert_called_once()
+            self.assertFalse(self.api.services.ai_lock.locked())
+            with patch('audit.ai_jobs.time.monotonic', return_value=time.monotonic() + 1801):
+                self.request('audit/status', 400, query, self.auditor)
+
+    def test_background_rejects_stale_targets_and_invalid_inputs_before_returning_a_ticket(self):
+        payload = self.payload | {'background': True}
+        with patch('audit.services.request') as model:
+            for bad in (dict(event=999999), dict(uuid=OTHER_UUID), dict(background=1), dict(background='true'),
+                        dict(level='process'), dict(node_revision='0' * 32)):
+                self.request('audit', 400, payload | bad, self.auditor)
+            self.request('audit', 403, payload, self.reader)
+            self.assertFalse(self.api.services.ai_lock.locked())
+            model.assert_not_called()
+
+    def test_background_metric_timeout_and_storage_failures_are_distinct(self):
+        payload = self.payload | {'background': True}
+        with patch('audit.services.request', side_effect=TimeoutError('private-exception')) as model:
+            job = self.request('audit', 202, payload, self.auditor)[0]
+            result = self.audit_terminal(job, self.auditor)
+            self.assertEqual(result['status'], 'failed')
+            self.assertEqual(result['ai_error']['code'], 'timeout')
+            self.assertNotIn('report_id', result)
+            self.assertNotIn('private-exception', str(result))
+            model.assert_called_once()
+        with patch('audit.services.request', return_value={'choices': [{'message': {'content': 'ok'}}]}) as model, \
+                patch('audit.services.s.log', side_effect=RuntimeError('private-exception')):
+            job = self.request('audit', 202, payload, self.auditor)[0]
+            result = self.audit_terminal(job, self.auditor)
+            self.assertEqual(result['status'], 'failed')
+            self.assertNotIn('ai_status', result)
+            self.assertNotIn('report_id', result)
+            self.assertNotIn('private-exception', str(result))
+            model.assert_called_once()
+        self.assertEqual(self.report_count(), 0)
+        with s.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM operations WHERE action='audit' AND outcome='failed'").fetchone()[0], 2)
+
+    def test_background_worker_start_failure_releases_capacity_without_contacting_relay(self):
+        with patch('audit.services.request') as model, patch('audit.ai_jobs.threading.Thread.start', side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                self.service.analyze(self.payload, background=(('test', 'v1'), {}))
+            model.assert_not_called()
+            self.assertFalse(self.service.ai_lock.locked())
+            self.assertEqual(self.service.audit_jobs._entries, {})
 
     def test_valid_auditor_can_submit_event_bound_metrics(self):
         with patch('audit.services.model_review', return_value='Synthetic report') as model:

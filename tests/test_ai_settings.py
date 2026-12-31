@@ -94,7 +94,9 @@ class AISettings(unittest.TestCase):
             self.assertIn('message', checked)
             outbound.assert_called_once_with('https://provider.invalid/v1/chat/completions',
                 {'model': 'model-b', 'messages': [{'role': 'user', 'content': 'Reply only OK.'}]},
-                {'Authorization': 'Bearer secret-provider-a'}, ai_timeout=90)
+                {'Authorization': 'Bearer secret-provider-a', 'X-Client-Request-Id': checked['ai_trace']['request_id']},
+                ai_timeout=90, ai_trace=outbound.call_args.kwargs['ai_trace'])
+            self.assertRegex(checked['ai_trace']['request_id'], '^[0-9a-f]{32}$')
         with patch('audit.services.request', return_value={'data': [{'id': 'new-model'}]}) as outbound:
             self.config('models', AI_BASE_URL='https://new.invalid/api', AI_API_KEY='new-key')
             self.assertEqual(outbound.call_args.args[2]['Authorization'], 'Bearer new-key')
@@ -105,7 +107,7 @@ class AISettings(unittest.TestCase):
         self.assertEqual(integrations.ai_timeout({}), 90)
         self.assertEqual(integrations.public(self.credentials)['ai']['AI_TIMEOUT_SECONDS'], 90)
         with patch('audit.services.request') as outbound:
-            for invalid in (None, True, False, 14, 101, 30.0, 30.5, '60', '', [], {}):
+            for invalid in (None, True, False, 14, 301, 30.0, 30.5, '60', '', [], {}):
                 with self.subTest(value=invalid):
                     values = dict(self.credentials, AI_TIMEOUT_SECONDS=invalid)
                     self.assertEqual(integrations.ai_timeout(values), 90)
@@ -131,10 +133,33 @@ class AISettings(unittest.TestCase):
             self.config('test', **fields)
             self.assertEqual(outbound.call_args.kwargs['ai_timeout'], 15)
         self.assertEqual(self.file.read_bytes(), old)
-        self.config('save', AI_ENABLED=True, AI_TIMEOUT_SECONDS=100)
+        self.config('save', AI_ENABLED=True, AI_TIMEOUT_SECONDS=300)
         saved = json.loads(self.file.read_text(encoding='utf8'))['AI_TIMEOUT_SECONDS']
         self.assertIs(type(saved), int)
-        self.assertEqual(saved, 100)
+        self.assertEqual(saved, 300)
+
+    def test_opt_in_stream_is_strict_and_survives_an_old_settings_form(self):
+        self.assertIs(integrations.public(self.credentials)['ai']['AI_STREAM'], False)
+        for invalid in (None, 0, 1, 'true', [], {}):
+            for action in ('save', 'test'):
+                with self.subTest(action=action, invalid=invalid), patch('audit.services.request') as outbound:
+                    with self.assertRaises(ValueError):
+                        self.config(action, **self.credentials, AI_STREAM=invalid)
+                    outbound.assert_not_called()
+        self.config('save', **self.credentials, AI_STREAM=True, AI_TIMEOUT_SECONDS=180)
+        self.config('save', AI_ENABLED=True)
+        current = Services(self.db, self.env).env
+        self.assertIs(integrations.public(current)['ai']['AI_STREAM'], True)
+        self.assertEqual(current['AI_TIMEOUT_SECONDS'], 180)
+        fields = self.credentials | {'AI_STREAM': True}
+        self.assertNotIn('AI_STREAM', integrations.proposed(current, 'ai', fields, 'models'))
+        with patch('audit.services.request', return_value={'choices': [{'message': {'content': 'OK'}}]}) as post:
+            self.config('test', **self.credentials)
+            self.assertIs(post.call_args.args[1]['stream'], True)
+            self.assertEqual(post.call_args.args[2]['Accept'], 'text/event-stream')
+            self.config('test', **self.credentials, AI_STREAM=False)
+            self.assertNotIn('stream', post.call_args.args[1])
+            self.assertIs(self.service.env['AI_STREAM'], True)
 
     def test_validation_and_provider_errors_are_sanitized(self):
         for base in ('http://provider.invalid/v1', 'https://user:pass@provider.invalid/v1',

@@ -76,7 +76,8 @@ class AbuseAI(unittest.TestCase):
                        metrics={'tcp': 920, 'new_tcp': 900, 'src': {'192.0.2.1': 5}, 'secret': 'private-api-key'})
         ident = self.case(raw=raw, context=context)
 
-        def receive(url, body, headers, *, ai_timeout):
+        def receive(url, body, headers, *, ai_timeout, ai_trace):
+            self.assertEqual(headers['X-Client-Request-Id'], ai_trace.request_id)
             self.assertEqual(ai_timeout, 90)
             self.assertTrue(self.svc.ai_lock.locked())
             # Both read and write must remain available while waiting on the model.
@@ -106,6 +107,8 @@ class AbuseAI(unittest.TestCase):
         self.assertEqual(report['level'], 'auto_abuse')
         self.assertEqual(report['id'], case['ai_report'])
         self.assertEqual(report['evidence']['ai_status'], 'succeeded')
+        self.assertEqual(report['evidence']['ai_trace']['request_id'], call.call_args.args[2]['X-Client-Request-Id'])
+        self.assertEqual(report['evidence']['ai_trace']['stage'], 'complete')
         self.assertEqual(report['evidence']['signals'][0]['code'], 'proxy_indicators')
         self.assertEqual(report['evidence']['processes'], raw['processes'])
 
