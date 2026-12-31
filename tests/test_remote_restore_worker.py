@@ -193,7 +193,7 @@ class Review(unittest.TestCase):
                 setattr(self, name, value)
             self.addCleanup(p.stop)
         self.cli = self.RestoreCLI.return_value
-        self.cli.query.return_value = {}
+        self.cli.operations.return_value = {}
         self.input = patch('builtins.input', return_value=w.REVIEW_CONSENT)
         self.prompt = self.input.start()
         self.addCleanup(self.input.stop)
@@ -209,8 +209,8 @@ class Review(unittest.TestCase):
         w.review()
         self.assertEqual(actions, ['post', 'revoke', 'clear'])
         self._post.assert_called_once_with(PAIR, w.RECONCILE, {'confirm': 'RECONCILE RESTORE'})
-        self.assertEqual(self.cli.query.call_count, 3)
-        self.cli.query.assert_called_with('/1.0/operations?all-projects=true')
+        self.assertEqual(self.cli.operations.call_count, 3)
+        self.cli.operations.assert_called_with()
         self.cli.start.assert_not_called()
         self.cli.stop.assert_not_called()
         self.cli._command.assert_not_called()
@@ -241,7 +241,7 @@ class Review(unittest.TestCase):
     def test_any_operation_even_completed_or_malformed_refused(self):
         for ops in ({'running': ['/1.0/operations/x']}, {'success': ['/1.0/operations/x']},
                     {'pending': ['/1.0/operations/x']}, {'unknown': []}, [], {'running': None}):
-            self.cli.query.return_value = ops
+            self.cli.operations.return_value = ops
             with self.subTest(ops=ops), self.assertRaises(Exception):
                 w.review()
         self._post.assert_not_called()
@@ -250,7 +250,7 @@ class Review(unittest.TestCase):
     def test_operation_appearing_during_prompt_or_ack_keeps_fuse(self):
         for responses in ([{}, {'running': ['/1.0/operations/x']}],
                           [{}, {}, {'success': ['/1.0/operations/x']}]):
-            self.cli.query.side_effect = responses
+            self.cli.operations.side_effect = responses
             with self.subTest(responses=responses), self.assertRaises(Exception):
                 w.review()
         self._clear_fuse.assert_not_called()

@@ -153,7 +153,7 @@ def revoke():
 
 def _idle_daemon(cli):
     cli.verify_daemon()
-    operations = cli.query('/1.0/operations?all-projects=true')
+    operations = cli.operations()
     # Check ALL projects. Refuse even a recently completed operation, and any
     # unrecognised/malformed response. No cancel, start, stop or delete here.
     if (type(operations) is not dict or any(type(key) is not str or

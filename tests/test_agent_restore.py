@@ -408,6 +408,25 @@ class CLI(unittest.TestCase):
     def test_valid_project_pool_profile(self):
         self.cli.verify_environment(POLICY)
 
+    def test_idle_daemon_requires_complete_success_envelope_even_if_empty(self):
+        from remote_restore_worker import _idle_daemon
+        good = dict(type='sync', status='Success', status_code=200, operation='',
+                    error_code=0, error='', metadata={})
+        self.cli.verify_daemon = Mock()
+        self.cli._output.return_value = json.dumps(good).encode()
+        _idle_daemon(self.cli)
+        self.cli._output.assert_called_once_with(['query', '--raw', 'local:/1.0/operations?all-projects=true'])
+        for invalid in (b'', b'{', b'{}', b'[]', b'null'):
+            self.cli._output.return_value = invalid
+            with self.subTest(raw=invalid), self.assertRaises(r.RestoreError):
+                _idle_daemon(self.cli)
+        for key, value in (('type', 'async'), ('status', 'Failure'), ('status_code', 401),
+                           ('operation', 'other'), ('error_code', False), ('error', 'failed'),
+                           ('metadata', None), ('metadata', []), ('metadata', {'success': ['ended']})):
+            self.cli._output.return_value = json.dumps(good | {key: value}).encode()
+            with self.subTest(key=key, value=value), self.assertRaises(r.RestoreError):
+                _idle_daemon(self.cli)
+
     def test_each_missing_or_relaxed_restriction_refused(self):
         cfg = self.responses['/1.0/projects/' + POLICY.project]['config']
         for key in list(cfg):

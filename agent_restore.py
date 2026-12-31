@@ -165,6 +165,21 @@ def _budget(value):
 
 
 class RestoreCLI(IncusCLI):
+    def operations(self):
+        # Incus 7.8's normal `query` prints *nothing* for an empty object.
+        # Only a successful raw API envelope can distinguish {} from no reply.
+        raw = self._output(['query', '--raw', 'local:/1.0/operations?all-projects=true'])
+        try:
+            reply = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise RestoreError('invalid_operations_response') from None
+        if (type(reply) is not dict or reply.get('type') != 'sync' or reply.get('status') != 'Success' or
+                type(reply.get('status_code')) is not int or reply['status_code'] != 200 or
+                type(reply.get('error_code')) is not int or reply['error_code'] != 0 or
+                reply.get('operation') != '' or reply.get('error') != '' or type(reply.get('metadata')) is not dict):
+            raise RestoreError('invalid_operations_response')
+        return reply['metadata']
+
     def verify_daemon(self):
         if not _audited_version(self._output(['--version']).decode('ascii').strip()):
             raise RestoreError('unsupported_restore_client')

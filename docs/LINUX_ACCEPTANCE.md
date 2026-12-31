@@ -2,7 +2,7 @@
 
 ## 验收边界
 
-这里验证的是**本机回执 → 手动发布 → sampler 心跳字段**，不是备份任务。只用合成回执和 `.invalid` 配对数据，不安装、不拉镜像、不连主控或 WebDAV，不碰 Incus、生产配置、systemd 或现有 Compose 项目。不要在本流程运行 `deploy/install.sh`、`iaudit rebind`、`iaudit container-backup` 或 `docker compose up`。
+以下第 1–3 节验证的是**本机回执 → 手动发布 → sampler 心跳字段**，不是备份任务。只用合成回执和 `.invalid` 配对数据，不安装、不拉镜像、不连主控或 WebDAV，不碰 Incus、生产配置、systemd 或现有 Compose 项目。不要在本流程运行 `deploy/install.sh`、`iaudit rebind`、`iaudit container-backup` 或 `docker compose up`。
 
 | 项目 | 当前部署契约 |
 | --- | --- |
@@ -266,8 +266,57 @@ sudo python3 -B tools/scheduled_backup_e2e.py --confirm RUN-REAL-INCUS-E2E
 sudo python3 -B tools/archive_backup_e2e.py --confirm RUN-REAL-INCUS-E2E
 ```
 
-以上测试都使用无网卡、无额外磁盘的临时容器、回环主控（SQLite）和独立 HTTPS WebDAV PUT 测试接收端，不更改现有 Agent 的配对、授权或信任库。仅停机操作的权限测试、显式授权后的快照与重启、归档 SHA-256、以新 UUID 恢复及临时实例清理均须通过；Docker 场景由临时只读采样容器上报实际 UUID/状态，业务备份仍在宿主机执行。用 `--docker-image` 可指定一个已缓存镜像；无额外参数也不会使用已配置的正式 WebDAV。
+以上测试都使用无网卡、无额外磁盘的临时容器、回环主控（SQLite）和独立 HTTPS WebDAV PUT 测试接收端，不更改现有 Agent 的配对、授权或信任库。仅停机操作的权限测试、显式授权后的快照与重启、归档 SHA-256、以新 UUID 原生导入及临时实例清理均须通过；Docker 场景由临时只读采样容器上报实际 UUID/状态，业务备份仍在宿主机执行。用 `--docker-image` 可指定一个已缓存镜像；无额外参数也不会使用已配置的正式 WebDAV。
 
 归档场景在计划任务 PUT 后，仅给临时配对单独授权。按顺序检查真实只读 Worker 对同一回环 HTTPS 端点的一次 PROPFIND、同一成功回执匹配和一次完整 GET 校验，撤权后继续原生导入。它不授权真实业务目录，也不代表真实外部服务兼容。
 
 计划场景只在新建的独立 SQLite 测试库把下一时隙调整到当前 UTC 分钟，不修改系统时钟、不跳过权限或 Worker 就绪检查。核对多次调度只入队一次、领取窗口、运行中进度、七阶段时间线和终态历史。最后使用本地留存的 PUT 文件做导入验证，**不是**通过正式网页恢复 Worker 从外部 WebDAV 下载，也不代表已等待一个完整日/周周期。
+
+## 正式网页恢复 Worker：隔离验收（独立入口，待实机验证）
+
+上面四个入口最后都用 **`default` 项目中的普通原生导入**：直接读取测试接收端留存的 PUT 文件，执行 `incus import --copy`。即使归档 Worker 已经 GET 校验，也不能证明恢复 Worker 领取、下载或隔离导入成功。
+
+本节单独运行 [`tools/restore_worker_e2e.py`](../tools/restore_worker_e2e.py)。它自行生成计划备份并验证归档，再调用网页使用的主控恢复 API 和正式宿主 Worker；**隔离副本核验并清理后**才继续上述普通导入对照。不必先跑其他脚本，也不要在上一节的单池环境直接运行。本节会真实创建、启停、快照和删除临时容器，不属于第 1–3 节的离线回执测试。
+
+### 运行前：缺一项即停止，记录未验收原因
+
+- 仅用已授权、可销毁、全程独占的 Linux 测试 daemon，禁止指向生产。需 root、Python 3（建议 3.11+）、OpenSSL、受信任的本地非集群 Incus 客户端和服务端 **7.8.x**（含标准 `7.8`），支持 `direct_backup` 和复制导入。暂停其他写入者及自动任务；所有项目的 operations 必须为空，刚完成的记录也须等其消失。
+- 由管理员预建下表资源，工具不创建、修改或删除项目和池。**Incus 7.8.x 实机创建 `features.networks=true` 的隔离项目要求已具备 OVN 支持。** 未具备或创建失败即停止；保留全部限制，隔离项目内仍须零网络。按 [RESTORE.md 的「本机准备」](RESTORE.md) 核对完整限制，使用下表的名称和预算，不直接照抄示例的默认连接、名称和 20 GiB 数值。
+
+| 资源 | 本工具要求的初始状态 |
+| --- | --- |
+| 项目（仅两个） | `default` 和 `iaudit-e2e-quarantine`；全项目零实例。隔离项目须 `restricted=true`，`features.profiles`、`features.networks`、`features.storage.volumes` 均为 `true`；仅一个本地 `default` profile，配置和设备均为空。`restricted.storage-pools.access=iaudit-e2e-restore`、`restricted.snapshots=allow`、`limits.disk=2147483648`，限一个容器、零 VM。 |
+| 池（仅两个） | `iaudit-e2e-source` 为 `dir`；独立的 `iaudit-e2e-restore` 为支持根卷配额的 `dir`、`btrfs` 或 `zfs`（`dir` 须有可用的项目配额）。两池均为 `Created`，全项目零卷。 |
+| 镜像与容量 | `default` 只预载一个可信、架构匹配、≤ 400 MiB 的 Alpine/Debian/Ubuntu 容器镜像，可无网卡启动，适用单根盘、无特殊文件的可移植备份。临时暂存区及每个池各至少空闲 5 GiB，另留 daemon 上传和快照空间。恢复授权预算为下载 1 GiB、解包 2 GiB、预留 2 GiB。 |
+
+### 指定专用 socket 并运行
+
+在受信任的仓库根目录执行。将示例路径替换为已核实的专用 daemon 的 **root 所有、无符号链接的 Unix socket 绝对路径**。必须显式传 `IA_INCUS_SOCKET`，不能是 `/run/incus/unix.socket`、`/var/lib/incus/unix.socket` 或指向同一文件的别名。运行中不得重启 daemon 或更换 socket。工具使用临时配对、证书、授权和 SQLite 库，模拟授权终端输入；无需操作已安装的 `iaudit` 或提供业务凭据。
+
+```bash
+sudo IA_INCUS_SOCKET=/run/iaudit-e2e/unix.socket python3 -B tools/restore_worker_e2e.py --confirm RUN-REAL-INCUS-E2E
+```
+
+### 应核对的断言（不是实测结果）
+
+1. **备份与归档**：计划任务成功 PUT，源容器已重启。归档 Worker 一次 PROPFIND 匹配同一成功回执，一次完整 HTTPS GET 流式校验 SHA-256，随后撤销归档授权。
+2. **恢复请求**：历史初始为空；恢复 Worker 首次领取时没有任务，不应下载。随后 `restore/options` 应由未就绪变为就绪、空闲，项目和池正确。`restore/request` 对未登录、旧节点版本、未确认完整 `项目/新名称` 分别返回 401、409、400。合法请求绑定同一节点、来源任务与源 UUID，进入 `pending`，节点忙碌。
+3. **独立下载与回执**：恢复 Worker 必须再做一次完整 HTTPS GET，单独计数并校验长度与 SHA-256，不能复用归档校验。`restore/history` 仅一条对应的 `succeeded`，创建、领取、完成时间有序，目标 UUID 不同于源 UUID，节点恢复空闲，临时 fuse 无残留。
+4. **实物核验**：隔离项目只有该新副本，状态 `Stopped`，`boot.autostart=false`、`security.protection.start=true`。唯一快照须与源快照同名。实例和快照均须无网卡、仅有恢复池的 2 GiB 根盘，不继承源所有权标签、CPU 或内存限制。不开机拉取 `/tmp/iaudit-e2e-marker` 与备份前随机标记逐字节比较；恢复期间源仍运行，PID 和快照集合不变。
+
+### 清理与判定
+
+- 正式 Worker 不启动、停止或删除副本。**仅验收工具**在核对随机目标名、项目、池、标记和源状态后，再次核实实例与快照 UUID、停止状态及隔离限制，才按确切目标删除，复查隔离项目无实例、无残卷，并撤销临时恢复授权。`default` 下源容器和普通导入副本由原生流程另行核对 `user.iaudit-e2e` 和已知 UUID 后清理。
+- 中断、超时、`WARNING`、`FAIL` 或清理不确定时，保持独占，**不重跑、不强删、不按前缀批量清理**。客户端退出不表示 daemon 的导入操作已结束；临时数据库、凭据和 fuse 可能已随临时目录消失。只在确认仍是同一专用 daemon 后，用 `sudo INCUS_SOCKET=/run/iaudit-e2e/unix.socket incus --force-local query --raw 'local:/1.0/operations?all-projects=true'` 只读检查（替换为同一实路径，CLI 使用 `INCUS_SOCKET`）。待操作消失，再逐项核对两个项目的实例、快照和两池全部卷，身份或归属不明的部分结果留给管理员处理。不要借用生产授权或清除生产 fuse。
+
+**判定依据**：同一次运行须依次出现以下三条关键输出，退出码为 `0` 且清理无疑义，才能记录本项 `PASS`。仅有普通原生导入或最后一行不算。
+
+```text
+restore Worker verified: one HTTPS download, new stopped protected copy, snapshot, marker and cleanup
+stopped copy verified: new UUID, snapshot and marker
+PASS: remote backup acceptance (native report); scratch instances cleaned
+```
+
+记录仓库版本、Incus 双端版本、池驱动及脱敏结果。未执行记 `未验收`，缺前置记 `SKIP` 并说明原因，执行失败记 `FAIL`。
+
+本项只覆盖回环主控、HTTPS WebDAV 测试端和真实本地 Incus 的隔离恢复链路。它不操作浏览器，不验证生产部署、定时器、外部 WebDAV 兼容性、异常后持久化审核，也不证明副本能启动、业务数据一致或可以上线。
