@@ -90,6 +90,11 @@ class RestorePolicy:
     download_seconds: int = 3600
     inspect_seconds: int = 3600
     import_seconds: int = 3600
+    incus_recheck: bool = False  # Fresh host consent and an explicitly marked project only.
+
+    @property
+    def project_bytes(self):
+        return self.max_unpacked_bytes * (2 if self.incus_recheck else 1)
 
 
 @dataclass(frozen=True)
@@ -112,7 +117,7 @@ class RestoreResult:
 
 
 def validate_policy(policy):
-    if (type(policy) is not RestorePolicy or
+    if (type(policy) is not RestorePolicy or type(policy.incus_recheck) is not bool or
             type(policy.pairing_fingerprint) is not str or not HEX.fullmatch(policy.pairing_fingerprint) or
             any(type(v) is not str or not NAME.fullmatch(v) for v in (policy.project, policy.pool)) or
             policy.project == 'default'):
@@ -202,9 +207,15 @@ class RestoreCLI(IncusCLI):
             raise RestoreError('restricted_project_required')
         expected = dict(PROJECT_CONFIG, **{'restricted.storage-pools.access': policy.pool})
         expected.update({'restricted.devices.' + k: 'block' for k in BLOCKED_DEVICES})
+        if policy.incus_recheck:
+            # Incus 7.8 createFromBackup rechecks AllowInstanceCreation after
+            # registration. The same instance (and its disk limit) counts twice.
+            # Never infer consent from a larger project, or modify its limits.
+            expected.update({'limits.instances': '2', 'limits.containers': '2',
+                             'user.incus-audits.restore': 'quarantine-78-recheck'})
         if any(cfg.get(k) != v for k, v in expected.items()):
             raise RestoreError('restricted_project_required')
-        if _budget(cfg.get('limits.disk')) != policy.max_unpacked_bytes:
+        if _budget(cfg.get('limits.disk')) != policy.project_bytes:
             raise RestoreError('project_budget_required')
         # Don't allow a non-allowlisted restriction to silently relax isolation.
         for k, v in cfg.items():
@@ -231,9 +242,11 @@ class RestoreCLI(IncusCLI):
                 raise RestoreError('empty_quarantine_storage_required')
         resources = self.query('/1.0/storage-pools/' + policy.pool + '/resources')
         space = resources.get('space') if type(resources) is dict else None
+        # The verified copy already consumes part of the preflight allowance.
+        minimum = policy.reserve_bytes + (policy.project_bytes if require_empty else 0)
         if (type(space) is not dict or type(space.get('total')) is not int or
                 type(space.get('used')) is not int or not 0 <= space['used'] <= space['total'] or
-                space['total'] - space['used'] < policy.max_unpacked_bytes + policy.reserve_bytes):
+                space['total'] - space['used'] < minimum):
             raise RestoreError('restore_pool_capacity')
 
     def import_copy(self, path, job, policy):
@@ -244,8 +257,10 @@ class RestoreCLI(IncusCLI):
 
     def confirm(self, job, policy, snapshots):
         self.verify_environment(policy, require_empty=False)
-        obj = self.query('/1.0/instances/' + job.name + '?project=' + policy.project)
-        ident = _confirm_instance(obj, job, policy, snapshot=False)
+        rows = self.query('/1.0/instances?project=' + policy.project + '&recursion=1')
+        if type(rows) is not list or len(rows) != 1:
+            raise RestoreError('restore_unconfirmed')
+        ident = _confirm_instance(rows[0], job, policy, snapshot=False)
         rows = self.query('/1.0/instances/' + job.name + '/snapshots?project=' + policy.project + '&recursion=1')
         if type(rows) is not list or len(rows) != len(snapshots):
             raise RestoreError('restore_unconfirmed')
@@ -290,7 +305,8 @@ def _confirm_instance(obj, job, policy, *, snapshot, expected_uuid=None):
             raise RestoreError('restore_unconfirmed')
         dev = next(iter(devices.values()))
         if (type(dev) is not dict or dev.get('type') != 'disk' or dev.get('path') != '/' or
-                dev.get('pool') != policy.pool or dev.get('source') not in (None, '')):
+                dev.get('pool') != policy.pool or dev.get('source') not in (None, '') or
+                _budget(dev.get('size')) != policy.max_unpacked_bytes):
             raise RestoreError('restore_unconfirmed')
     return ident
 

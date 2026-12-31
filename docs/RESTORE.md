@@ -16,7 +16,7 @@
   只保留根文件系统及经过重建的实例/快照元数据；**移除网络设备、profile 引用、模板、原实例业务配置**。
   重要业务的网卡、限制、环境配置、profile、cloud-init 等必须人工重新配置。
 - 目标只能是本机预授权的独立、空、restricted、非 default 项目，以及固定存储池。
-  一次只容纳一个恢复副本；后续需管理员处理已有副本，Worker 不会自动移动或删除它。
+  两种额度下 Worker 都只导入一份：导入前要求项目无实例、授权池中该项目无卷，导入后核实项目中只有目标副本，并逐一核对实例及快照的根卷配置。已有副本须由管理员处理，Worker 不会自动移动或删除它。
 - 导入使用 `--copy`，要求新 UUID，设置 `boot.autostart=false` 和 `security.protection.start=true`。
   不调用 start、stop、delete，不覆盖实例，不删除导入部分结果，不自动重试导入。
 - 实例及**每份快照**都重建隔离配置。不能依赖 `incus import --config` 来覆盖快照配置。
@@ -35,10 +35,14 @@
 
 ## 本机准备（管理员执行，不会由网页自动创建）
 
-以下是为**新建空隔离项目**准备的 Incus 7.8 CLI 命令，不要套用于已有业务项目。
+以下两种配置只用于**新建、空、无其他写入者的独立隔离项目**。创建前选定一种，不得修改原项目。若项目名已存在或创建失败，立即停止，不执行后续配置命令。
 先确认测试环境有可用于项目隔离的 OVN 支持（Incus 7.8 创建 `features.networks=true` 项目时会检查），并准备一个容量足够、支持根卷配额的独立本机存储池。不要为通过验证改用共享网络。Worker 接受 `zfs`、`btrfs`、`dir`；
 `dir` 的底层文件系统必须具有可用的项目配额支持，否则导入可能被 Incus 拒绝。
 此处不提供自动格式化磁盘或创建宿主挂载的命令。
+
+### 默认：严格单额度
+
+项目只给一个实例、一个容器的名额，禁止 VM；`limits.disk` 等于授权的 `max_unpacked_bytes`。
 
 ```bash
 set -eu
@@ -87,6 +91,25 @@ sudo incus --force-local profile show default --project "$PROJECT"
 Worker 还会检查项目网络列表及目标项目在授权池中的卷列表为空。
 不要在隔离项目中预先创建网络、额外 profile、镜像卷或业务卷。
 
+### 可选：Incus 7.8 二次计额（另建项目）
+
+Incus 7.8.0 实机上，单名额项目在导入后的项目复查中被拒绝。官方 `lxc/incus` v7.8.0 的
+[`cmd/incusd/instances_post.go`](https://github.com/lxc/incus/blob/v7.8.0/cmd/incusd/instances_post.go) 中，
+`createFromBackup` 在导入后以及逐个检查快照时再次调用 `project.AllowInstanceCreation`，按创建实例检查额度。
+这解释了单名额被拒的现象，**不表示二次计额配置已经通过验收**。
+
+**项目实际可能容纳两个实例。** 第二个名额并非 Incus 保留的虚拟名额。禁止用于共享项目；不能排除其他管理员、定时任务或自动化写入时，不得选用。Worker 仍只允许一份恢复副本，不会在严格模式失败后自动切换、改项目或重试。已有不确定结果须先按下文审核，不能靠另建项目绕过 fuse。
+
+如选择此路线，在执行任何命令**之前**复制上面的完整建项示例，改用未使用过的新项目名（例如 `restore-quarantine-78-recheck`）和独立池名。保留 `set -eu`、`project create`、空 profile、OVN 网络隔离及全部 `restricted.*` 限制。仅在这份新建脚本中，将 `project set` 的最后三行替换为：
+
+```text
+  limits.instances=2 limits.containers=2 limits.virtual-machines=0 \
+  limits.disk="$((2 * DISK_BYTES))" \
+  user.incus-audits.restore=quarantine-78-recheck
+```
+
+`DISK_BYTES` 仍填单份 `max_unpacked_bytes`。例如单份 20 GiB 时，此新项目的 `limits.disk` 必须**恰好**为 `42949672960`（40 GiB），不是至少 40 GiB。不要在原项目上单独执行 `project set`。只有新项目配置和宿主独立授权中的 `incus_recheck=true` 同时匹配，才可使用此路线。
+
 ## 独立交互授权与预算
 
 先按现有流程在宿主机配置并启用 `container-backup.json`，使用**业务归档** WebDAV，而非审计数据库 WebDAV。
@@ -102,20 +125,26 @@ sudo iaudit remote-restore-enable
 
 1. 已准备的项目名和固定池名；项目不能是 default。
 2. 下载上限（字节），不得超过本机业务备份 `max_bytes`。
-3. 解压/重写上限（字节），必须与项目 `limits.disk` 相等；示例为 `21474836480`。
-4. 剩余空间保留量（字节），示例 `1073741824`（1 GiB）。
-5. 完整确认语 `AUTHORIZE QUARANTINE RESTORE`。
+3. 解压/重写上限 `max_unpacked_bytes`（字节），示例 `21474836480`（20 GiB）。两种模式均输入单份上限。
+4. 剩余空间保留量 `reserve_bytes`（字节），示例 `1073741824`（1 GiB）。
+5. **输入预留量后、最终授权前**，管理员在宿主 `--authorize` 的模式提示处直接按回车（空输入）仍为严格模式。仅为上述新建的二次计额项目，才主动准确输入 `INCUS 7.8 RECHECK`，使独立恢复授权记录 `incus_recheck=true`。这不是网页选项，也不替代最终确认。
+6. 核对项目、池、模式和预算后，输入完整确认语 `AUTHORIZE QUARANTINE RESTORE`。若没有模式提示，不要把旧版授权当作二次计额授权。
 
-空白预算输入使用命令显示的默认值，**不是自动授权**。例如下载 10 GiB、解压 20 GiB、保留 1 GiB：
-私有暂存至少需下载对象实际大小 + 20 GiB + 1 GiB；目标池需至少 21 GiB 可用。
-根卷大小使用授权解压上限，不沿用源实例的任意 size。
+空白预算输入使用命令显示的默认值，**不是自动授权**。两种模式下，实例及每份快照的根盘大小均为 `max_unpacked_bytes`，不沿用源盘大小，解压/重写上限也不翻倍。私有暂存至少需要下载对象实际大小 + `max_unpacked_bytes` + `reserve_bytes`；目标池可用空间至少需要**项目 `limits.disk` + `reserve_bytes`**。
+
+以下载上限 10 GiB、解压上限 20 GiB、预留 1 GiB 为例，按满额下载规划暂存空间：
+
+| 宿主授权模式 | 项目 `limits.disk` | 每个根盘 | 暂存空间 | 目标池至少空闲 |
+| --- | --- | --- | --- | --- |
+| 严格（默认） | 20 GiB | 20 GiB | 31 GiB | 21 GiB |
+| Incus 7.8 二次计额 | 40 GiB | 20 GiB | 31 GiB | 41 GiB |
 
 这些是有界输入/配额与空闲量观测，不是磁盘空间预留。Incus 自己还会在 daemon 的备份工作目录暂存上传的 tar；
 其容量、快照文件系统开销、同盘其他写入、配额和崩溃残留必须由宿主管理员另外规划。
 应使用独立、配额受限的 staging 与目标池。共享维护锁不阻止其他 root 管理员、外部自动化或 Incus 自带定时任务；
 维护期必须在外部暂停这些写入，不得将该锁宣传为 daemon 原子事务。
 
-授权保存到 root/0600 `/etc/incus-audits/remote-restore.json`，绑定当前 pairing fingerprint、项目、池和预算。
+授权保存到 root/0600 `/etc/incus-audits/remote-restore.json`，绑定当前 pairing fingerprint、项目、池、模式和预算。
 WebDAV URL/用户/密码不复制到该文件，也不发送给主控、AI 或 TG。
 服务使用安装器选择的 `IA_INCUS_SOCKET`，不回退到另一个 daemon。
 
@@ -160,7 +189,7 @@ block YAML/快照元数据、归档链接与特殊文件边界、协议防重放
 
 block YAML fixture 按 v7.8.0 的真实 API/YAML 字段与 `WithV2Defaults` 默认布局构造，**不是从实际运行的
 Incus 7.8 容器导出的 fixture**；固定版本仓库中未找到可直接复用的官方归档 fixture，本机也未安装 Incus。
-因此还需未来在用户指定的独立测试环境取得标准导出归档，执行真实导入、快照 UUID、配额和项目隔离验收。
+7.8.0 单名额复查被拒是单独的实机观察。二次计额项目仍须在独立测试环境完成真实导入、快照 UUID、根卷配额和项目隔离验收，见 [Linux 隔离验收](LINUX_ACCEPTANCE.md)。
 不要将本轮测试写成“完整恢复已通过真实验收”。
 
 ## 官方来源

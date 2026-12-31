@@ -474,6 +474,51 @@ class CLI(unittest.TestCase):
                 self.cli.verify_environment(POLICY)
             self.responses[path] = old
 
+    def test_explicit_inc78_recheck_isolated_from_original_single_slot_policy(self):
+        cfg = self.responses['/1.0/projects/' + POLICY.project]['config']
+        compat = replace(POLICY, incus_recheck=True)
+        with self.assertRaises(r.RestoreError):
+            self.cli.verify_environment(compat)
+        cfg.update({'user.incus-audits.restore': 'quarantine-78-recheck', 'limits.instances': '2',
+                    'limits.containers': '2', 'limits.disk': str(2 * POLICY.max_unpacked_bytes)})
+        with self.assertRaises(r.RestoreError):
+            self.cli.verify_environment(POLICY)
+        self.cli.verify_environment(compat)
+        for key, invalid in (('limits.instances', '3'), ('limits.containers', '1'), ('limits.disk', '1TiB'),
+                             ('restricted.devices.nic', 'allow'), ('user.incus-audits.restore', 'quarantine-v1')):
+            prev, cfg[key] = cfg[key], invalid
+            with self.subTest(key=key), self.assertRaises(r.RestoreError):
+                self.cli.verify_environment(compat)
+            cfg[key] = prev
+        guests = self.responses['/1.0/instances?project=' + POLICY.project]
+        guests.append('existing')
+        with self.assertRaises(r.RestoreError):
+            self.cli.verify_environment(compat)
+        guests.clear()
+        self.responses['/1.0/storage-pools/' + POLICY.pool + '/resources']['space']['total'] = compat.project_bytes
+        with self.assertRaises(r.RestoreError):
+            self.cli.verify_environment(compat)
+
+        self.cli.verify_environment(compat, require_empty=False)
+        self.responses['/1.0/storage-pools/' + POLICY.pool + '/resources']['space']['total'] = 1
+        with self.assertRaises(r.RestoreError):
+            self.cli.verify_environment(compat, require_empty=False)
+
+    def test_inc78_recheck_requires_one_new_instance_and_single_root_budget(self):
+        compat = replace(POLICY, incus_recheck=True)
+        job = r.parse_job(RAW, compat)
+        self.cli.verify_environment = Mock()
+        guests = self.responses['/1.0/instances?project=' + POLICY.project + '&recursion=1'] = [self.confirmed_object()]
+        self.responses['/1.0/instances/restored-copy/snapshots?project=' + POLICY.project + '&recursion=1'] = []
+        self.assertEqual(self.cli.confirm(job, compat, ()), NEW)
+        guests.append(self.confirmed_object())
+        with self.assertRaises(r.RestoreError):
+            self.cli.confirm(job, compat, ())
+        guests.pop()
+        next(iter(guests[0]['expanded_devices'].values()))['size'] = str(compat.project_bytes)
+        with self.assertRaises(r.RestoreError):
+            self.cli.confirm(job, compat, ())
+
     def test_import_copy_project_pool_no_start_force(self):
         self.cli._command = Mock()
         self.cli.import_copy(Path('/private/quarantine.tar'), r.parse_job(RAW, POLICY), POLICY)
@@ -498,7 +543,7 @@ class CLI(unittest.TestCase):
 
     def test_confirmation_checks_inert_parent_and_fresh_independent_snapshot_uuid(self):
         job = r.parse_job(RAW, POLICY)
-        self.responses['/1.0/instances/restored-copy?project=' + POLICY.project] = self.confirmed_object()
+        self.responses['/1.0/instances?project=' + POLICY.project + '&recursion=1'] = [self.confirmed_object()]
         self.responses['/1.0/instances/restored-copy/snapshots?project=' + POLICY.project + '&recursion=1'] = [
             self.confirmed_object(snapshot=True)]
         self.assertEqual(self.cli.confirm(job, POLICY, ('snap0',)), NEW)

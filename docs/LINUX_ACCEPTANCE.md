@@ -278,16 +278,27 @@ sudo python3 -B tools/archive_backup_e2e.py --confirm RUN-REAL-INCUS-E2E
 
 本节单独运行 [`tools/restore_worker_e2e.py`](../tools/restore_worker_e2e.py)。它自行生成计划备份并验证归档，再调用网页使用的主控恢复 API 和正式宿主 Worker；**隔离副本核验并清理后**才继续上述普通导入对照。不必先跑其他脚本，也不要在上一节的单池环境直接运行。本节会真实创建、启停、快照和删除临时容器，不属于第 1–3 节的离线回执测试。
 
+### 本入口固定验收 Incus 7.8 二次计额配置
+
+Incus 7.8.0 实机上，导入后按创建实例复查额度时，单名额项目被拒绝。`createFromBackup` 对导入结果及各快照再次调用 `project.AllowInstanceCreation`，详见 [RESTORE.md 的二次计额说明与建项配置](RESTORE.md)。这不是兼容配置已通过的证据。
+
+宿主 `--authorize` 的默认值仍是严格单额度：管理员输入预留空间后、最终授权前直接按回车即保持严格模式。本工具将固定模拟另一条授权路径：在该提示处输入 `INCUS 7.8 RECHECK`，再单独确认 `AUTHORIZE QUARANTINE RESTORE`，核对临时独立授权 `incus_recheck=true`。运行前确认工具和 Worker 均支持此流程；若不支持，停止并记录未验收，不手改授权、不自动切换模式。
+
+**只在全新、独占的隔离环境按下表建项。** 二次计额项目确实可能容纳两个实例，不能共享或允许其他写入者。若已有同名严格项目，另备独立测试环境，禁止修改原项目。Worker 的业务上限仍是一份，不因项目有两个名额而增加。
+
 ### 运行前：缺一项即停止，记录未验收原因
 
 - 仅用已授权、可销毁、全程独占的 Linux 测试 daemon，禁止指向生产。需 root、Python 3（建议 3.11+）、OpenSSL、受信任的本地非集群 Incus 客户端和服务端 **7.8.x**（含标准 `7.8`），支持 `direct_backup` 和复制导入。暂停其他写入者及自动任务；所有项目的 operations 必须为空，刚完成的记录也须等其消失。
-- 由管理员预建下表资源，工具不创建、修改或删除项目和池。**Incus 7.8.x 实机创建 `features.networks=true` 的隔离项目要求已具备 OVN 支持。** 未具备或创建失败即停止；保留全部限制，隔离项目内仍须零网络。按 [RESTORE.md 的「本机准备」](RESTORE.md) 核对完整限制，使用下表的名称和预算，不直接照抄示例的默认连接、名称和 20 GiB 数值。
+- 由管理员预建下表资源，工具不创建、修改或删除项目和池。**Incus 7.8.x 实机创建 `features.networks=true` 的隔离项目要求已具备 OVN 支持。** 未具备或创建失败即停止；保留全部限制，隔离项目内仍须零网络。按 [RESTORE.md 的「本机准备」](RESTORE.md) 核对完整限制，使用下表的名称和预算，不要照抄示例的默认连接、名称或容量。
 
 | 资源 | 本工具要求的初始状态 |
 | --- | --- |
-| 项目（仅两个） | `default` 和 `iaudit-e2e-quarantine`；全项目零实例。隔离项目须 `restricted=true`，`features.profiles`、`features.networks`、`features.storage.volumes` 均为 `true`；仅一个本地 `default` profile，配置和设备均为空。`restricted.storage-pools.access=iaudit-e2e-restore`、`restricted.snapshots=allow`、`limits.disk=2147483648`，限一个容器、零 VM。 |
+| 项目（仅两个） | `default` 和新建的 `iaudit-e2e-quarantine`；全项目零实例。隔离项目须 `restricted=true`，`features.profiles`、`features.networks`、`features.storage.volumes` 均为 `true`；仅一个本地 `default` profile，配置和设备均为空。`restricted.storage-pools.access=iaudit-e2e-restore`、`restricted.snapshots=allow`，其余隔离限制不变。 |
+| 隔离项目计额 | `user.incus-audits.restore=quarantine-78-recheck`、`limits.instances=2`、`limits.containers=2`、`limits.virtual-machines=0`、`limits.disk=4294967296`（4 GiB，恰好为 `max_unpacked_bytes` 的两倍）。 |
 | 池（仅两个） | `iaudit-e2e-source` 为 `dir`；独立的 `iaudit-e2e-restore` 为支持根卷配额的 `dir`、`btrfs` 或 `zfs`（`dir` 须有可用的项目配额）。两池均为 `Created`，全项目零卷。 |
-| 镜像与容量 | `default` 只预载一个可信、架构匹配、≤ 400 MiB 的 Alpine/Debian/Ubuntu 容器镜像，可无网卡启动，适用单根盘、无特殊文件的可移植备份。临时暂存区及每个池各至少空闲 5 GiB，另留 daemon 上传和快照空间。恢复授权预算为下载 1 GiB、解包 2 GiB、预留 2 GiB。 |
+| 镜像 | `default` 只预载一个可信、架构匹配、≤ 400 MiB 的 Alpine/Debian/Ubuntu 容器镜像，可无网卡启动，适用单根盘、无特殊文件的可移植备份。 |
+| 恢复授权 | 下载上限 1 GiB；`max_unpacked_bytes=2147483648`，解压/重写上限及实例、每份快照的根卷各为 2 GiB，均不翻倍；`reserve_bytes=2147483648`（2 GiB）。 |
+| 预检空闲空间 | 暂存区和源池各至少 5 GiB；**恢复池至少 6 GiB**（4 GiB 项目额度 + 2 GiB 预留）。另留 daemon 上传和快照空间。 |
 
 ### 指定专用 socket 并运行
 
@@ -302,7 +313,7 @@ sudo IA_INCUS_SOCKET=/run/iaudit-e2e/unix.socket python3 -B tools/restore_worker
 1. **备份与归档**：计划任务成功 PUT，源容器已重启。归档 Worker 一次 PROPFIND 匹配同一成功回执，一次完整 HTTPS GET 流式校验 SHA-256，随后撤销归档授权。
 2. **恢复请求**：历史初始为空；恢复 Worker 首次领取时没有任务，不应下载。随后 `restore/options` 应由未就绪变为就绪、空闲，项目和池正确。`restore/request` 对未登录、旧节点版本、未确认完整 `项目/新名称` 分别返回 401、409、400。合法请求绑定同一节点、来源任务与源 UUID，进入 `pending`，节点忙碌。
 3. **独立下载与回执**：恢复 Worker 必须再做一次完整 HTTPS GET，单独计数并校验长度与 SHA-256，不能复用归档校验。`restore/history` 仅一条对应的 `succeeded`，创建、领取、完成时间有序，目标 UUID 不同于源 UUID，节点恢复空闲，临时 fuse 无残留。
-4. **实物核验**：隔离项目只有该新副本，状态 `Stopped`，`boot.autostart=false`、`security.protection.start=true`。唯一快照须与源快照同名。实例和快照均须无网卡、仅有恢复池的 2 GiB 根盘，不继承源所有权标签、CPU 或内存限制。不开机拉取 `/tmp/iaudit-e2e-marker` 与备份前随机标记逐字节比较；恢复期间源仍运行，PID 和快照集合不变。
+4. **实物核验**：导入前隔离项目无实例、恢复池中该项目无卷；导入后确认隔离项目中只有该新副本，状态 `Stopped`，`boot.autostart=false`、`security.protection.start=true`。唯一快照须与源快照同名。实例和快照均须无网卡、仅有恢复池的 2 GiB 根盘，不继承源所有权标签、CPU 或内存限制。不开机拉取 `/tmp/iaudit-e2e-marker` 与备份前随机标记逐字节比较；恢复期间源仍运行，PID 和快照集合不变。
 
 ### 清理与判定
 

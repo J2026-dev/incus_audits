@@ -7,11 +7,12 @@ Only on a disposable, exclusive Linux Incus 7.8.x daemon. Explicit non-default
 root-owned socket; no other writers, instances, projects or pools. Pre-create:
 * default project, empty iaudit-e2e-source dir pool, one trusted small preloaded
   container image as in remote_backup_e2e.py (portable, no special files).
-* iaudit-e2e-quarantine per docs/RESTORE.md with limits.disk=2147483648,
+* iaudit-e2e-quarantine per docs/RESTORE.md with explicit quarantine-78-recheck,
+  two accounting slots and limits.disk=4294967296 (2 GiB per root),
   empty local default profile, no networks/instances/volumes and access only
   to iaudit-e2e-restore, a separate empty quota-capable dir/btrfs/zfs pool.
 
-Allow >=5 GiB free on staging and each pool, plus daemon upload/snapshot
+Allow >=5 GiB free on staging/source, >=6 GiB on restore, plus daemon upload/snapshot
 headroom. Never point at production. No project/pool creation, edits or removal.
 Only a verified stopped quarantine copy is deleted. On interruption/uncertainty
 inspect the disposable daemon (operations, instances and volumes) manually;
@@ -73,7 +74,7 @@ class RestoreFixture(native.Fixture):
         return result
 
     def storage_and_image(self):
-        from agent_restore import RestoreCLI
+        from agent_restore import RestoreCLI, RestorePolicy
         from remote_restore_worker import _idle_daemon
 
         self.check_socket()
@@ -82,8 +83,8 @@ class RestoreFixture(native.Fixture):
         cli = RestoreCLI(SimpleNamespace(incus_binary=self.binary, query_seconds=15), self.root,
                          incus_socket=self.socket[0])
         _idle_daemon(cli)
-        cli.verify_environment(SimpleNamespace(project=PROJECT, pool=POOL, max_unpacked_bytes=DISK,
-                                               reserve_bytes=native.HEADROOM - DISK))
+        cli.verify_environment(RestorePolicy('0' * 64, PROJECT, POOL, native.GIB, DISK, 2 * native.GIB,
+                                             incus_recheck=True))
         require(sorted(self.query('/1.0/projects')) == sorted(['/1.0/projects/default', '/1.0/projects/' + PROJECT])
                 and self.query('/1.0/instances?all-projects=true') == [] and
                 all(self.query(f'/1.0/storage-pools/{pool}/volumes?all-projects=true') == []
@@ -171,7 +172,7 @@ def _marker(fixture, name):
 
 
 def _confirm(fixture, policy, job, uuid, snapshots):
-    from agent_restore import _confirm_instance, _budget
+    from agent_restore import _confirm_instance
 
     fixture.check_socket()
     cli = fixture.cli
@@ -186,8 +187,6 @@ def _confirm(fixture, policy, job, uuid, snapshots):
         for key in ('config', 'expanded_config'):
             require(not {native.OWNER_KEY, 'limits.cpu', 'limits.memory'}.intersection(row[key]),
                     'restore_source_config_survived')
-        for key in ('devices', 'expanded_devices'):
-            require(_budget(next(iter(row[key].values()))['size']) == DISK, 'restore_disk_budget_mismatch')
     return snapshot_uuid
 
 
@@ -223,7 +222,7 @@ def restore_check(fixture, path, server, cfg, admin, request, done):
     pair, fingerprint = worker.read_pairing()
     require(pair['url'] == admin.url and pair['allow_control'] is False and pair['allow_auto_ban'] is False,
             'restore_pairing_mismatch')
-    policy = RestorePolicy(fingerprint, PROJECT, POOL, native.GIB, DISK, 2 * native.GIB)
+    policy = RestorePolicy(fingerprint, PROJECT, POOL, native.GIB, DISK, 2 * native.GIB, incus_recheck=True)
     snapshots = native.snapshot_names(fixture, fixture.name)
     require(len(snapshots) == 1 and re.fullmatch(r'ia-backup-[0-9a-f]{32}', next(iter(snapshots))),
             'restore_source_snapshot_mismatch')
@@ -242,7 +241,7 @@ def restore_check(fixture, path, server, cfg, admin, request, done):
 
         try:
             answers = (PROJECT, POOL, str(policy.max_download_bytes), str(DISK), str(policy.reserve_bytes),
-                       worker.CONSENT, '')
+                       'INCUS 7.8 RECHECK', worker.CONSENT, '')
             with patch.object(sys, 'stdin', archive._Terminal('\n'.join(answers))), \
                     patch.object(sys, 'stdout', archive._Terminal()):
                 require(worker.main(['--authorize']) == 0, 'restore_consent_failed')

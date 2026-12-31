@@ -20,7 +20,8 @@ from tools import restore_worker_e2e as tool
 
 Failure = tool.native.Failure
 ARTIFACT = dict(object_name='ia-backup-' + 'a' * 64 + '.tar.gz', size_bytes=123, sha256='b' * 64)
-POLICY = engine.RestorePolicy('c' * 64, tool.PROJECT, tool.POOL, tool.native.GIB, tool.DISK, 2 * tool.native.GIB)
+POLICY = engine.RestorePolicy('c' * 64, tool.PROJECT, tool.POOL, tool.native.GIB, tool.DISK, 2 * tool.native.GIB,
+                              incus_recheck=True)
 NAME = 'iaudit-restored-' + 'a' * 24
 SNAP = 'ia-backup-' + 'b' * 32
 
@@ -266,7 +267,7 @@ class QuarantineCleanup(unittest.TestCase):
             self.clean()
         self.snapshot = self.row(SNAP, str(uuid4()))
         self.parent['devices']['root']['size'] = '1GiB'
-        with self.assertRaisesRegex(Failure, 'disk_budget_mismatch'):
+        with self.assertRaises(engine.RestoreError):
             self.clean()
         self.fixture.incus.assert_not_called()
 

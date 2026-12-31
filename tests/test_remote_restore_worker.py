@@ -1,5 +1,5 @@
 """Host protocol/consent/fuse/review tests; no live controller or Incus daemon."""
-from contextlib import redirect_stderr
+from contextlib import contextmanager, redirect_stderr
 from dataclasses import asdict, replace
 import io
 import os
@@ -145,6 +145,106 @@ class Policy(unittest.TestCase):
         for data in (dict(asdict(POLICY), url='https://remote.invalid'), {'project': 'default'}, []):
             with patch.object(w.agent, 'read_private_sampler_json', return_value=data), self.assertRaises(Exception):
                 w._read_policy(POLICY.pairing_fingerprint)
+
+    def test_policy_accepts_only_full_or_original_authorization(self):
+        full = asdict(POLICY)
+        self.assertEqual(tuple(full)[-1], 'incus_recheck')
+        self.assertIs(POLICY.incus_recheck, False)
+        legacy = full.copy()
+        del legacy['incus_recheck']
+        for data, enabled in ((legacy, False), (full, False), (dict(full, incus_recheck=True), True)):
+            with self.subTest(fields=tuple(data), enabled=enabled), \
+                    patch.object(w.agent, 'read_private_sampler_json', return_value=data.copy()):
+                policy = w._read_policy(POLICY.pairing_fingerprint)
+                self.assertEqual(policy, replace(POLICY, incus_recheck=enabled))
+                self.assertIs(policy.incus_recheck, enabled)
+                with self.assertRaises(w.RestoreError):
+                    w._read_policy('b' * 64)
+
+    def test_policy_rejects_other_missing_or_extra_fields_even_with_defaults(self):
+        legacy = asdict(POLICY)
+        legacy.pop('incus_recheck', None)
+        for data in (legacy, dict(legacy, incus_recheck=True)):
+            for key in legacy:
+                incomplete = data.copy()
+                del incomplete[key]
+                with self.subTest(fields=tuple(data), missing=key), \
+                        patch.object(w.agent, 'read_private_sampler_json', return_value=incomplete), \
+                        self.assertRaises(w.RestoreError):
+                    w._read_policy(POLICY.pairing_fingerprint)
+            with self.subTest(fields=tuple(data), extra='recheck'), \
+                    patch.object(w.agent, 'read_private_sampler_json', return_value=dict(data, recheck=True)), \
+                    self.assertRaises(w.RestoreError):
+                w._read_policy(POLICY.pairing_fingerprint)
+
+    def test_policy_rejects_non_boolean_recheck(self):
+        for value in (1, 0, 1.0, 'true', 'false', '1', '0', '', 'INCUS 7.8 RECHECK', None, [], {}):
+            data = dict(asdict(POLICY), incus_recheck=value)
+            with self.subTest(value=value), patch.object(w.agent, 'read_private_sampler_json', return_value=data), \
+                    self.assertRaises(w.RestoreError):
+                w._read_policy(POLICY.pairing_fingerprint)
+
+    @contextmanager
+    def _interactive_authorization(self, mode, consent):
+        answers = [POLICY.project, POLICY.pool, str(POLICY.max_download_bytes), str(POLICY.max_unpacked_bytes),
+                   str(POLICY.reserve_bytes), mode, consent]
+        with (
+            patch.object(w, 'private_config_slot'), patch.object(w, '_has_fuse', return_value=False),
+            patch.object(w.sys.stdin, 'isatty', return_value=True),
+            patch.object(w.sys.stdout, 'isatty', return_value=True),
+            patch.object(w, 'read_pairing', return_value=(PAIR, POLICY.pairing_fingerprint)),
+            patch.object(w, 'load_config', return_value=CONFIG), patch.object(w, 'control_disabled', return_value=True),
+            patch.dict(os.environ, IA_INCUS_SOCKET='/fixture/incus.socket'),
+            patch('builtins.print'), patch('builtins.input', side_effect=answers) as prompt,
+            patch.object(w, 'probe_restore', return_value='/fixture/incus.socket') as probe,
+            patch.object(w, '_atomic_json') as save,
+        ):
+            yield prompt, probe, save
+
+    def test_authorize_preflights_and_saves_the_selected_boolean_mode(self):
+        for mode, enabled in (('', False), ('INCUS 7.8 RECHECK', True)):
+            with self.subTest(mode=mode), self._interactive_authorization(mode, w.CONSENT) as (prompt, probe, save):
+                expected = replace(POLICY, incus_recheck=enabled)
+                w.authorize()
+                self.assertEqual(prompt.call_count, 7)
+                probe.assert_called_once_with(CONFIG, expected, '/fixture/incus.socket')
+                save.assert_called_once_with(w.AUTH, asdict(expected))
+                # Equality alone would accept 0/1 in place of False/True.
+                self.assertIs(probe.call_args.args[1].incus_recheck, enabled)
+                self.assertIs(save.call_args.args[1]['incus_recheck'], enabled)
+
+    def test_authorize_rejects_any_other_mode_before_preflight(self):
+        for mode in (' ', '0', '1', 'yes', 'false', 'incus 7.8 recheck', 'INCUS 7.8', 'INCUS 7.9 RECHECK',
+                     ' INCUS 7.8 RECHECK', 'INCUS 7.8 RECHECK ', 'INCUS  7.8 RECHECK', w.CONSENT):
+            with self.subTest(mode=mode), self._interactive_authorization(mode, w.CONSENT) as (prompt, probe, save):
+                with self.assertRaises(w.RestoreError):
+                    w.authorize()
+                self.assertEqual(prompt.call_count, 6)
+                probe.assert_not_called()
+                save.assert_not_called()
+
+    def test_authorize_both_modes_require_separate_exact_final_consent(self):
+        for mode in ('', 'INCUS 7.8 RECHECK'):
+            for consent in ('', 'INCUS 7.8 RECHECK', w.CONSENT + ' '):
+                with self.subTest(mode=mode, consent=consent), \
+                        self._interactive_authorization(mode, consent) as (prompt, probe, save):
+                    with self.assertRaises(w.RestoreError):
+                        w.authorize()
+                    self.assertEqual(prompt.call_count, 7)
+                    probe.assert_called_once()
+                    self.assertIs(probe.call_args.args[1].incus_recheck, bool(mode))
+                    save.assert_not_called()
+
+    def test_authorize_failed_preflight_stops_before_final_consent_in_both_modes(self):
+        for mode in ('', 'INCUS 7.8 RECHECK'):
+            with self.subTest(mode=mode), self._interactive_authorization(mode, w.CONSENT) as (prompt, probe, save):
+                probe.side_effect = w.RestoreError('restricted_project_required')
+                with self.assertRaises(w.RestoreError):
+                    w.authorize()
+                self.assertEqual(prompt.call_count, 6)
+                probe.assert_called_once()
+                self.assertIs(probe.call_args.args[1].incus_recheck, bool(mode))
+                save.assert_not_called()
 
     def test_control_disabled_and_business_backup_enabled_required(self):
         with patch.object(w, '_read_policy', return_value=POLICY), \

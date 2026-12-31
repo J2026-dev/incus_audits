@@ -49,7 +49,9 @@ REVIEW_CONSENT = 'RECONCILE RESTORE'
 
 def _read_policy(fingerprint):
     data = agent.read_private_sampler_json(AUTH, AUTH_LIMIT)
-    if type(data) is not dict or data.keys() != RestorePolicy.__dataclass_fields__.keys():
+    expected = RestorePolicy.__dataclass_fields__.keys()
+    # A complete old-format grant can only select the original strict layout.
+    if type(data) is not dict or data.keys() not in (expected, expected - {'incus_recheck'}):
         raise RestoreError('invalid_restore_authorization')
     policy = RestorePolicy(**data)
     validate_policy(policy)
@@ -128,10 +130,19 @@ def authorize():
     project = input('Dedicated quarantine project (not default): ')
     pool = input('Authorized storage pool: ')
     download_budget = _bytes_prompt('Maximum downloaded archive', config.max_bytes)
-    unpack_budget = _bytes_prompt('Maximum decompressed archive / project disk limit',
+    unpack_budget = _bytes_prompt('Maximum decompressed archive / single root disk limit',
                                   min(2 * download_budget, 1024 * GIB))
     reserve = _bytes_prompt('Minimum free space reserve', config.reserve_bytes)
-    policy = RestorePolicy(fingerprint, project, pool, download_budget, unpack_budget, reserve)
+    print('Default: strict single slot, project disk limit equal to the root limit.')
+    print('Incus 7.8 may account the restored instance twice. ONLY for a new exclusive quarantine-78-recheck')
+    print('project, the optional layout requires exactly two project slots and twice the disk limit.')
+    print('The project could hold two instances. Other writers must remain excluded; this worker accepts only one.')
+    mode = input('Enter for strict, or type INCUS 7.8 RECHECK to authorize the separate accounting layout: ')
+    if mode not in ('', 'INCUS 7.8 RECHECK'):
+        raise RestoreError('invalid_restore_authorization')
+    policy = RestorePolicy(fingerprint, project, pool, download_budget, unpack_budget, reserve,
+                           incus_recheck=mode == 'INCUS 7.8 RECHECK')
+    print(f'Project disk limit: {policy.project_bytes} bytes; single root limit: {unpack_budget} bytes.')
     validate_policy(policy)
     probe_restore(config, policy, os.getenv('IA_INCUS_SOCKET', agent.SOCKET))
     if input(f'Type {CONSENT} to confirm: ') != CONSENT:
