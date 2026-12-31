@@ -1112,6 +1112,35 @@ dialog:has(.detail-scroll) {
 }
 
 /* Process collection and reports */
+.audit-actions { flex: none; flex-wrap: wrap; max-width: 100%; gap: 8px; }
+.audit-history { overflow-wrap: anywhere; }
+.audit-history-list, .audit-history-rows { display: grid; grid-template-columns: minmax(0,1fr); gap: 12px; }
+.audit-history-tools { display: grid; grid-template-columns: minmax(0,1fr) 150px auto; align-items: end; gap: 10px; }
+.audit-history-tools label { min-width: 0; }
+.audit-history [data-audit-job] {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
+  align-items: center;
+  gap: 5px 14px;
+  padding: 15px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.audit-history [data-audit-job] > * { grid-column: 1; }
+.audit-history [data-audit-job] > button { grid-column: 2; grid-row: 1 / 4; }
+.audit-history [data-audit-job] .row { flex-wrap: wrap; gap: 8px; }
+.audit-request-id { color: var(--ink); font-family: ui-monospace, monospace; }
+.audit-history [data-audit-job] details { grid-column: 1 / -1; padding: 4px 0 0; border: none; }
+.audit-history summary { color: var(--blue); font-size: 14px; }
+.audit-history summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.audit-history details .ai-diagnostics { margin-top: 8px; background: var(--bg); }
+.audit-history .report-section-title .badge { white-space: normal; }
+@media (max-width: 600px) {
+  .audit-history-tools { grid-template-columns: minmax(0,1fr) auto; }
+  .audit-history-tools label:first-child { grid-column: 1 / -1; }
+  .audit-history [data-audit-job] { grid-template-columns: minmax(0,1fr); padding: 12px; }
+  .audit-history [data-audit-job] > button { grid-area: auto / 1; margin-top: 5px; }
+}
 .audit-levels { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; }
 .audit-levels h2 { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-bottom: 8px; font-size: 16px; }
 .audit-levels .default-level { outline: 1px solid var(--blue); outline-offset: -1px; }

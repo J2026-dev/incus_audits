@@ -70,7 +70,7 @@ def dump_postgres(path):
                     '--exclude-table-data=public.pairing', '--exclude-table-data=public.outbox',
                     '--exclude-table-data=public.commands', '--exclude-table-data=public.inspection_jobs',
                     '--exclude-table-data=public.abuse_observations', '--exclude-table-data=public.backup_latest',
-                    '--exclude-table-data=public.maintenance_holds',
+                    '--exclude-table-data=public.maintenance_holds', '--exclude-table-data=public.audit_receipts',
                     '--exclude-table-data=public.remote_backup_workers', '--exclude-table-data=public.remote_backup_jobs',
                     '--exclude-table-data=public.remote_restore_workers', '--exclude-table-data=public.remote_restore_jobs',
                     '--exclude-table-data=public.remote_archive_workers', '--exclude-table-data=public.remote_archive_jobs',

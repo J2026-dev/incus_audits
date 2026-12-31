@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS hourly(hour INTEGER,node INTEGER,peak INTEGER,rx INTE
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,node INTEGER,host TEXT,target TEXT,
  kind TEXT, severity TEXT, detail TEXT, first INTEGER, last INTEGER, hits INTEGER DEFAULT 1, ack INTEGER, ended INTEGER, end_reason TEXT, uuid TEXT, node_revision TEXT, host_epoch TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS active ON events(node,target,kind) WHERE ended IS NULL;
-CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY,ts INTEGER,host TEXT,target TEXT,level TEXT,body TEXT,node INTEGER,evidence TEXT,host_epoch TEXT);
+CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY,ts INTEGER,host TEXT,target TEXT,level TEXT,body TEXT,node INTEGER,evidence TEXT,host_epoch TEXT,audit_ref TEXT);
 CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY,ts INTEGER,action TEXT);
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value INTEGER);
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY,ts INTEGER,body TEXT,kind TEXT);
@@ -89,12 +89,12 @@ def now():
 
 
 def init(path):
-    from . import data_cleanup, data_retention, downsample, notify
+    from . import ai_jobs, data_cleanup, data_retention, downsample, notify
 
     initialize(path, SCHEMA + abuse.SCHEMA + host_history.SCHEMA + pool_history.SCHEMA
                + maintenance.SCHEMA + instance_meta.SCHEMA + backup_projection.SCHEMA + remote_backup.SCHEMA
                + remote_restore.SCHEMA + remote_archive.SCHEMA + backup_schedules.SCHEMA + administrators.SCHEMA + operations.SCHEMA
-               + data_retention.SCHEMA + data_cleanup.SCHEMA + downsample.SCHEMA + notify.TG_CAPACITY_SCHEMA)
+               + ai_jobs.SCHEMA + data_retention.SCHEMA + data_cleanup.SCHEMA + downsample.SCHEMA + notify.TG_CAPACITY_SCHEMA)
     with connect(path, True) as db:
         # Upgrade existing installations and restored pre-policy snapshots in place.
         for table, column, dtype in [('nodes', 'host_epoch', 'TEXT'), ('nodes', 'pool_sampled', 'BIGINT'), ('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
@@ -102,7 +102,7 @@ def init(path):
                                      ('events', 'uuid', 'TEXT'),
                                      ('events', 'node_revision', 'TEXT'),
                                      ('samples', 'host_epoch', 'TEXT'), ('events', 'host_epoch', 'TEXT'),
-                                     ('reports', 'host_epoch', 'TEXT'),
+                                     ('reports', 'host_epoch', 'TEXT'), ('reports', 'audit_ref', 'TEXT'),
                                      ('nodes', 'coverage_since', 'BIGINT'), ('nodes', 'management_revision', 'TEXT'),
                                      ('nodes', 'display_order', 'BIGINT'),
                                      ('remote_backup_jobs', 'timeline', 'TEXT'),

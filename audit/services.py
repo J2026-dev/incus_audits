@@ -739,21 +739,21 @@ class Services:
             # dispatch. Only the model call and persistence move off the HTTP thread.
             trace = ai_response.Trace(env.get('AI_STREAM'))
 
-            def execute():
+            def execute(ticket=None):
                 return self._manual_report(env, trace, data['id'], host, host_epoch, target, level, preset,
-                                           label, payload, captured)
+                                           label, payload, captured, ticket)
 
             if background is None:
                 return execute()
             owner, operation = background
-            receipt = self.audit_jobs.start(owner, operation | {'target': target}, trace, execute, self.ai_lock.release)
+            receipt = self.audit_jobs.start(owner, operation | {'target': target}, level, trace, execute, self.ai_lock.release)
             transferred = True
             return receipt
         finally:
             if not transferred:
                 self.ai_lock.release()
 
-    def _manual_report(self, env, trace, node_id, host, host_epoch, target, level, preset, label, payload, captured):
+    def _manual_report(self, env, trace, node_id, host, host_epoch, target, level, preset, label, payload, captured, ticket):
         from . import presets
         prompt = process_analysis.PROCESS_PROMPT if captured is not None else AI_SAFETY_PROMPT
         try:
@@ -773,14 +773,19 @@ class Services:
         if captured is not None:
             captured.update(audit_preset=preset, ai_status=status, ai_trace=diagnostic)
         with s.connect(self.path, True) as db:
-            report_id = db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence,host_epoch) '
-                                   'VALUES(?,?,?,?,?,?,?,?) RETURNING id',
+            report_id = db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence,host_epoch,audit_ref) '
+                                   'VALUES(?,?,?,?,?,?,?,?,?) RETURNING id',
                                    (s.now(), host, target, level, _report_body(content), node_id,
                                     json.dumps(captured, ensure_ascii=False, separators=(',', ':')) if captured is not None else None,
-                                    host_epoch)).fetchone()[0]
+                                    host_epoch, ticket.report_ref if ticket else None)).fetchone()[0]
             s.log(db, f'AI 审计 · {host} · {target} · {level} · {label}' +
                   (' · 已保存证据，AI失败' if status == 'failed' else ''))
-        return dict(status=status, ai_status=status, report_id=report_id, ai_trace=diagnostic)
+            result = dict(status=status, ai_status=status, report_id=report_id, ai_trace=diagnostic)
+            if ticket is not None:
+                if captured and captured.get('ai_error'):
+                    result['ai_error'] = captured['ai_error']
+                ticket.finish(db, result)
+        return result
 
     def claim_auto_review(self):
         """Select one case and commit its claim before any evidence work or I/O.
@@ -929,7 +934,7 @@ class Services:
                         dest.execute('DELETE FROM pairing')
                         dest.execute('DELETE FROM outbox')
                         # A restored snapshot must never replay queued container operations.
-                        for table in ('commands', 'inspection_jobs', 'abuse_observations',
+                        for table in ('commands', 'inspection_jobs', 'audit_receipts', 'abuse_observations',
                                       'backup_latest', 'maintenance_holds',
                                        'remote_backup_jobs', 'remote_backup_workers',
                                        'remote_restore_jobs', 'remote_restore_workers',
@@ -1100,6 +1105,7 @@ class Services:
         with self.config_lock, s.connect(self.path, True) as db:
             s.maintain(db)
             ts = s.now()
+            ai_jobs.prune(db, ts)
             backup_schedules.tick(db, ts)
             cfg = s.settings(db)
             if self.enabled['tg']:

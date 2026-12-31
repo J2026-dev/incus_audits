@@ -32,11 +32,12 @@ EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observat
              'backup_latest', 'maintenance_holds', 'remote_backup_workers', 'remote_backup_jobs',
              'remote_restore_workers', 'remote_restore_jobs', 'backup_schedules', 'backup_schedule_slots',
              'remote_archive_workers', 'remote_archive_jobs', 'remote_archive_catalog',
-             'data_inventory_state', 'data_retention_runs', 'tg_capacity_breaches', 'downsample_runs')
+             'data_inventory_state', 'data_retention_runs', 'tg_capacity_breaches', 'downsample_runs', 'audit_receipts')
 TABLES = ('pairing', 'nodes', 'host_snapshot', 'host_samples', 'pool_samples', 'pool_series', 'samples', 'hourly', 'events',
           'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases', 'abuse_admissions', 'tg_capacity_breaches', 'remote_backup_workers', 'remote_backup_jobs', 'remote_restore_workers', 'remote_restore_jobs', 'backup_schedule_slots', 'backup_schedules', 'administrators', 'operations',
           'remote_archive_jobs', 'remote_archive_workers', 'remote_archive_catalog',
-          'data_inventory_state', 'node_retention', 'data_retention_runs', 'downsample_runs', 'downsample_policy', 'history_rollups')
+          'data_inventory_state', 'node_retention', 'data_retention_runs', 'downsample_runs', 'downsample_policy', 'history_rollups',
+          'audit_receipts')
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy' / 'iaudit'
 
 
@@ -50,6 +51,8 @@ def seed_budget_case(db, ts):
 
 def seed_new_runtime(db, ts):
     """Legacy raw-dump fixtures deliberately retain armed state to test disarming."""
+    db.execute('INSERT INTO audit_receipts(id,owner,owner_revision,created,level,status,trace) VALUES(?,?,?,?,?,?,?)',
+               (uuid4().hex, 'fixture-account', uuid4().hex, ts, 'snapshot', 'running', '{}'))
     db.execute('INSERT INTO tg_capacity_breaches VALUES(?,?,?,?)', (2, 'epoch', 'pool', 'obsolete'))
     plan, job, source, uuid = (str(uuid4()) for _ in range(4))
     db.execute('INSERT INTO remote_archive_workers VALUES(?,?,?)', (2, 'scope', ts))
@@ -169,7 +172,7 @@ class PostgreSQLBackupUnit(unittest.TestCase):
         self.assertIn('ON_ERROR_STOP=1', cleanup)
         for table in ('abuse_observations', 'backup_latest', 'maintenance_holds', 'remote_backup_workers',
                       'remote_backup_jobs', 'remote_archive_jobs', 'remote_archive_workers', 'remote_archive_catalog',
-                      'data_inventory_state', 'data_retention_runs', 'tg_capacity_breaches'):
+                      'data_inventory_state', 'data_retention_runs', 'tg_capacity_breaches', 'audit_receipts'):
             self.assertIn(f'public.{table}', cleanup[cleanup.index('-c') + 1])
         self.assertIn('UPDATE public.abuse_policies SET enabled=0', cleanup[cleanup.index('-c') + 1])
 
@@ -217,6 +220,19 @@ case restore in
                 result, steps = self.mock_restore('1; 0 1 TABLE DATA public nodes auditor', failure)
                 self.assertEqual(steps, expected, result.stderr)
                 self.assertEqual(result.returncode == 0, failure == 'none', result.stderr)
+
+    @unittest.skipUnless(shutil.which('bash'), 'requires Bash for mocked restore flow')
+    def test_restore_always_drops_audit_receipts(self):
+        nodes = '1; 0 1 TABLE DATA public nodes auditor\n'
+        schema = '2; 1259 2 TABLE public audit_receipts auditor\n'
+        data = '3; 0 2 TABLE DATA public audit_receipts auditor\n'
+        for extra in ('', schema, schema + data):
+            with self.subTest(extra=extra):
+                result, steps = self.mock_restore(nodes + extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(steps[-2:], ['cleanup', 'start'])
+                sql = next(line for line in result.stderr.splitlines() if line.startswith('SQL '))
+                self.assertRegex(sql, r'DROP TABLE IF EXISTS [^;]*\bpublic\.audit_receipts\b')
 
     @unittest.skipUnless(shutil.which('bash'), 'requires Bash for mocked restore flow')
     def test_restore_budget_toc(self):
@@ -278,6 +294,10 @@ class PostgreSQL(unittest.TestCase):
         for name in ('ia_test', 'ia_restore'):
             with self.psycopg.connect(dbname=name, connect_timeout=8) as conn:
                 conn.execute('DROP TABLE IF EXISTS ' + ', '.join('public.' + t for t in TABLES))
+
+    def test_background_audit_receipt_round_trip(self):
+        from test_audit_receipts import verify_receipt_cycle
+        verify_receipt_cycle(self, None)
 
     def test_downsample_round_trip(self):
         from test_downsample import verify_round_trip
@@ -373,6 +393,8 @@ class PostgreSQL(unittest.TestCase):
             db.execute('ALTER TABLE abuse_observations DROP COLUMN prior_sampled')
             db.execute('ALTER TABLE reports DROP COLUMN node')
             db.execute('ALTER TABLE reports DROP COLUMN evidence')
+            db.execute('ALTER TABLE reports DROP COLUMN audit_ref')
+            db.execute('DROP TABLE audit_receipts')
             db.execute('ALTER TABLE outbox DROP COLUMN kind')
             db.execute('ALTER TABLE events DROP COLUMN end_reason')
             db.execute('ALTER TABLE events DROP COLUMN uuid')
@@ -387,6 +409,8 @@ class PostgreSQL(unittest.TestCase):
         s.init(None)
         with s.connect(None, True) as db:
             self.assertEqual(db.execute('SELECT current_database()').fetchone()[0], 'ia_test')
+            self.assertEqual(db.execute('SELECT count(*) FROM audit_receipts').fetchone()[0], 0)
+            self.assertIsNone(db.execute('SELECT audit_ref FROM reports WHERE id=-1').fetchone()[0])
             for table in ('samples', 'events', 'reports'):
                 with self.subTest(table=table):
                     legacy = db.execute(f"SELECT host_epoch FROM {table} WHERE target='legacy/ct'").fetchone()
@@ -1487,6 +1511,7 @@ class PostgreSQL(unittest.TestCase):
                 case_id = seed_budget_case(db, self.ts)
             subprocess.run([*raw_dump, '-f', str(archives['pre_budget'])], check=True, timeout=60)
             with s.connect(None, True) as db:
+                db.execute('DROP TABLE audit_receipts')
                 db.execute('DROP TABLE commands')
                 db.execute('DROP TABLE inspection_jobs')
                 db.execute('DROP TABLE abuse_observations')
@@ -1541,10 +1566,12 @@ class PostgreSQL(unittest.TestCase):
                             if kind == 'legacy':
                                 self.assertEqual({r[0] for r in db.execute('SELECT id FROM abuse_cases')}, {case_id})
                             if kind in ('full', 'pre_budget', 'legacy'):
+                                self.assertEqual(db.execute('SELECT count(*) FROM audit_receipts').fetchone()[0], 1)
                                 self.assertEqual(db.execute('SELECT complete FROM data_inventory_state').fetchone()[0], 1)
                                 self.assertGreater(db.execute('SELECT count(*) FROM data_retention_runs').fetchone()[0], 0)
                         with s.connect(None, True) as db:
                             db.execute(cleanup_sql)
+                            self.assertIsNone(db.execute("SELECT to_regclass('public.audit_receipts')").fetchone()[0])
                         s.init(None)  # exactly what a restarted controller does
                         self.assertEqual(self.tasks(), [])
                         with s.connect(None) as db:
@@ -1557,7 +1584,7 @@ class PostgreSQL(unittest.TestCase):
                             self.assertEqual({r[0] for r in db.execute('SELECT id FROM abuse_admissions')}, expected_budget)
                             self.assertEqual({r[0] for r in db.execute('SELECT id FROM abuse_cases')},
                                              {case_id} if kind == 'pre_budget' else set())
-                            for table in ('inspection_jobs', 'abuse_observations', 'backup_latest', 'maintenance_holds',
+                            for table in ('inspection_jobs', 'audit_receipts', 'abuse_observations', 'backup_latest', 'maintenance_holds',
                                           'remote_backup_workers', 'remote_backup_jobs', 'remote_restore_workers',
                                           'remote_restore_jobs', 'backup_schedules', 'backup_schedule_slots',
                                           'data_inventory_state', 'data_retention_runs'):

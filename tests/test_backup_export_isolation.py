@@ -18,7 +18,7 @@ TRANSIENT = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observat
              'backup_latest', 'maintenance_holds', 'remote_backup_jobs', 'remote_backup_workers',
              'remote_restore_jobs', 'remote_restore_workers', 'backup_schedules', 'backup_schedule_slots',
              'remote_archive_jobs', 'remote_archive_workers', 'remote_archive_catalog',
-             'tg_capacity_breaches', 'downsample_runs')
+             'tg_capacity_breaches', 'downsample_runs', 'audit_receipts')
 DAV = dict(DAV_URL='https://dav.invalid/private-backup', DAV_USER='export-private-user',
            DAV_PASSWORD='export-private-password')
 INTEGRATIONS = dict(AI_BASE_URL='https://ai.invalid/v1', AI_MODEL='test-model',
@@ -44,6 +44,9 @@ class BackupExportIsolation(unittest.TestCase):
                         password_hash=self.marker('password_hash'), revision='revision', superuser=1, permissions='[]')
             self.insert(db, 'pairing', hash=self.marker('pairing'), name='unclaimed-node', expires=self.ts + 600)
             self.insert(db, 'outbox', ts=self.ts, body=self.marker('outbox'), kind='disk')
+            self.insert(db, 'audit_receipts', id='a' * 32, owner=self.marker('receipt_account'),
+                        owner_revision='b' * 32, created=self.ts, level='snapshot', status='running',
+                        trace=json.dumps({'request_id': self.marker('receipt_request')}))
             self.insert(db, 'downsample_runs', node=1, updated=self.ts, status='idle',
                         signature=self.marker('downsample_progress'))
             self.insert(db, 'downsample_policy', scope_node=0, after_hours=6, bucket_minutes=5)

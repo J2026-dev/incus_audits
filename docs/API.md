@@ -32,6 +32,8 @@
 | POST `/abuse/coverage` | 管理员在实例详情按需读取连续采样覆盖：`{"id":1,"target":"default/ct-01","uuid":"12345678-1234-4123-8123-123456789abc"}`。见下文。 |
 | POST `/audit` | 指标快照/趋势 `{"id":1,"target":"default/ct-01","level":"snapshot"}`（`snapshot`、`hour` 或 `day`）；进程快照须传 `level:"process",inspection:"任务 UUID"`；可选 `preset` 为固定预设 ID，默认 `comprehensive`。可选 `background:true`，见下节。 |
 | POST `/audit/status` | `{"id":"后台任务编号"}`，只读查询，不触发重试；编号与 Agent 取证任务、报告 ID、上游请求号不同。 |
+| POST `/audit/history` | `{}` → `{retention_hours:24,limit:30,items:[…]}`。仅当前账号版本的手动后台审计，按提交顺序倒排。 |
+| POST `/audit/report` | `{"id":"后台任务编号"}` → 终态回执及 `report,evidence`，只读查询原始关联报告；不能用报告编号或请求号替代。 |
 | POST `/inspection` | 管理员创建按需进程取证任务：`{"id":1,"target":"default/ct-01","uuid":"实例 UUID"}` → `{id,status,expires,error}`。 |
 | POST `/inspection/status` | `{"id":"取证任务 UUID"}` → 任务摘要；状态 `pending/sent/succeeded/failed/expired`。 |
 | POST `/audit/evidence` | `{"id":1}`（报告 ID） → `{"evidence":{...}}`，指标报告的 evidence 为 null。 |
@@ -48,7 +50,7 @@
 |---|---|
 | `nodes` | `/pair`、`/rebind`、`/pair/cancel`、`/node`、`/node/order`、`/maintenance`、`/instance-meta` |
 | `alerts` | `/ack` |
-| `audit` | `/audit`、`/audit/status`、`/inspection`、`/inspection/status`、`/audit/evidence` |
+| `audit` | `/audit`、`/audit/status`、`/audit/history`、`/audit/report`、`/inspection`、`/inspection/status`、`/audit/evidence` |
 | `control` | `/control`、`/abuse/policy` |
 | `backup` | `/backup`、`/backup/request`、`/backup/history`、`/backup/archives`、`/backup/archive/request`、`/backup/archive/preview`（只读） |
 | `data` | `/data/inventory`、`/data/preview`、`/data/clean`、`/data/retention`、`/data/policy`、`/data/downsample` 及其预览和保存接口，以及兼容 `/storage`、`/purge`；日志模式和全局策略写入另需全权 |
@@ -113,8 +115,12 @@
 ## 后台审计与中转核对
 
 - 主控在 `/dashboard` 声明 `audit_background:true`。浏览器仅在此时向原 `/audit` 请求增加 `background:true`。目标、风险事件身份、权限、取证授权和证据有效性仍在同一次提交中检查，通过后返回 HTTP 202 及 `{id,status:"running",stage,elapsed_ms,request_id,...}`。不排队；手动和自动复核共享单一模型审计锁，忙时拒绝新提交。
-- 浏览器约每 2 秒 `POST /audit/status`，仅本次提交的账号及相同账号版本、且仍有 `audit` 权限时可查。`id` 为随机 32 位小写十六进制任务号。运行时返回最新阶段；终态为 `{id,status,ai_status,report_id,ai_trace}`，其中 `status`、`ai_status` 为 `succeeded` 或 `failed`。进程证据已存、模型失败仍有 `report_id`。指标请求失败时无报告，返回 `error,ai_error`；主控无法确认落库时仅标任务失败，不伪造报告编号或模型状态。
-- 状态保存在单进程内存中，完成后至多保留 30 分钟，最多 64 个任务。关窗不会取消已提交请求；重启可能中断任务并丢失进度，不自动重放。状态丢失、查询断线或提交未收到回执时，先查最近报告和中转记录，不能把查不到任务当成免费重试许可。`background` 省略或为 `false` 仍同步返回；已落库时 HTTP 200 包含 `status,ai_status,report_id,ai_trace`。旧版空响应仍兼容。
+- 调用模型前主控必须先提交初始回执。`id` 为随机 32 位小写十六进制任务号。浏览器在提交窗口约每 2 秒 `POST /audit/status`，执行中返回平铺的追踪字段；完成后返回 `{id,status,ai_trace,...}`。`status` 为 `succeeded` 或 `failed`，仅在可确认时附 `ai_status`、`report_id`。模型失败时进程证据仍可随报告保存；指标失败无报告，返回 `error,ai_error`。报告与终态回执在同一事务提交。
+- 实时阶段只保存在单个主控进程中。若数据库仅有初始回执且没有对应执行线程，返回 `status:"interrupted"`，`ai_trace` 仅含 `request_id,started_at,stream`。这不是未发送、未计费或模型失败的证明。关窗不会取消请求，重启、断线或查询都不会自动重放。请按请求号和时间核对中转记录及最近报告。
+- `/dashboard` 的 `audit_history:true` 启用「我的审计任务」。`/audit/history` 只接受空对象，用户手动刷新，客户端按请求号、状态筛选。各项含 `id,level,created,finished,status,ai_trace`，时间为 Unix 秒，未确认结束时 `finished:null`；按结果可附 `ai_status,ai_error,error`。仅关联报告仍有效时附 `report_id,host,target`。报告已清理或绑定不符时返回 `report_unavailable:true`，不会据数字编号关联替代报告。
+- `/audit/report` 以任务号读取同一数据库快照中的 `report:{id,ts,host,target,node,level,body,has_evidence}` 和 `evidence`（无证据时为 `null`），不受仪表盘最近 30 份的限制。无有效关联时拒绝读取。前端同时核对响应任务号及 `report.id` 与列表记录。
+- 上述三项查询均要求提交时的管理员 ID、相同账号版本及当前 `audit` 权限；改密、改权限或删除重建账号后不能继承旧回执。仅记录升级后的手动后台任务，按创建时间保留 24 小时（恰好满 24 小时即不可查），每账号最多 30 条，全局最多 1,024 条。回执不复制提示词、正文、证据或原始异常；数据库备份不含回执数据，恢复时清空。正式报告仍按原有权限与历史保留策略处理。
+- `background` 省略或为 `false` 仍同步返回；已落库时 HTTP 200 包含 `status,ai_status,report_id,ai_trace`。旧版空响应仍兼容。同步审计、模型连接测试和自动复核不生成此类回执。
 - `ai_trace` 仅包含本机随机 `request_id`（另发 `X-Client-Request-Id`，不同于任务号）、`stream`、`started_at`（Unix 秒）、`stage`、`elapsed_ms` 和可选 `sent_ms,headers_ms,response_status,prompt_tokens,completion_tokens`。两个阶段时间均为距请求开始的毫秒数，非每段时长。仅在收到有效用量时显示，不计算费用，不记录原始响应头或模型推理内容。进程与自动复核将追踪摘要存入 `evidence.ai_trace`；纯指标报告的 evidence 仍为 null。
 - `preparing` 准备请求；`connect` 建立连接（含解析与 TLS）；`send` 正在写入；`headers` 本机发送完成、等待响应头；`body` 已收到响应头，正在处理响应状态或读取正文；`decode` 解析校验；`complete` 取得可用正文。任何阶段都不代表已计费。中转不一定保存或转发客户端请求号，历史无记录时不推断是否送达。
 

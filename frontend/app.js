@@ -119,6 +119,7 @@ const actionPermissions = {
   nodeOrder: "nodes", moveNodeOrder: "nodes",
   nodeMaintenance: "nodes", instanceMaintenance: "nodes", instanceMeta: "nodes",
   ack: "alerts", review: "audit", riskAudit: "audit", loadEvidence: "audit",
+  auditHistory: "audit", auditHistoryRefresh: "audit", auditHistoryReport: "audit", auditHistoryBack: "audit",
   containerControl: "control", abusePolicy: "control",
   backup: "backup", remoteBackup: "backup", refreshRemoteBackup: "backup", restoreGuide: "backup",
   archiveNode: "backup", archiveRefresh: "backup", archiveList: "backup", archiveVerify: "backup",
@@ -308,6 +309,7 @@ function render() {
     page = "overview";
     history.replaceState(null, "", "#overview");
   }
+  if (page !== "audit" && modal.open && $("#modal .audit-history")) modal.close();
   $("#title").textContent = pages[page];
   const administrator = state.administrator;
   const account = $("#session-account");
@@ -2304,9 +2306,13 @@ const aiStages = {
 };
 const aiStage = stage => typeof stage === "string" && Object.hasOwn(aiStages, stage) ? aiStages[stage] : "";
 const validAuditId = id => typeof id === "string" && /^[0-9a-f]{32}$/.test(id);
+const validReportId = id => Number.isSafeInteger(id) && id > 0;
+const canReadAuditHistory = () => state?.audit_history === true && hasPermission("audit");
+const auditBillingHint = "结果未确认时不会自动补发。请求可能已计费，请先按请求号核对中转或服务商账单，避免重复提交。";
 const aiInteger = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
 const validAIMillis = value => aiInteger(value, 0, 86_400_000);
-const auditPendingHint = "主控仍可能继续执行，本次请求可能计费。请到「AI 审计 → 最近报告」确认，避免重复提交。";
+const auditPendingHint = () => "主控仍可能继续执行，本次请求可能计费。请到「AI 审计」核对" +
+  (canReadAuditHistory() ? "「我的审计任务」和最近报告" : "最近报告") + "，避免重复提交。";
 
 async function pollAudit(result, active, paint) {
   const id = result.id;
@@ -2317,13 +2323,15 @@ async function pollAudit(result, active, paint) {
     if (validAuditId(result.request_id)) request = result.request_id;
     const elapsed = validAIMillis(result.elapsed_ms) ? "已用时 " + (result.elapsed_ms / 1000).toFixed(1) + " 秒" : "";
     paint(aiStage(result.stage) || "后台审计进行中", [elapsed, request && "请求号：" + request,
-      "关闭窗口将停止查询。" + auditPendingHint].filter(Boolean).join(" · "), "waiting");
+      "关闭窗口将停止查询。" + auditPendingHint()].filter(Boolean).join(" · "), "waiting");
     await new Promise(resolve => setTimeout(resolve, 2000));
     if (!active()) return;
     result = await api("audit/status", {id});
     if (!active()) return;
     if (!result || (Object.hasOwn(result, "id") && result.id !== id)) throw Error("审计任务状态无法核对。");
   }
+  // An interrupted receipt may omit the request number shown during polling.
+  if (result.status === "interrupted" && request && !result.request_id) return {...result, request_id:request};
   return result;
 }
 async function openAuditResult(result, {exact, failed, username, priorReports, t, level}) {
@@ -2345,7 +2353,8 @@ async function openAuditResult(result, {exact, failed, username, priorReports, t
     detail.scrollIntoView({ block: "start" });
   }
   const message = failed ? "证据已保存，未生成 AI 结论。" : "报告请求已结束。";
-  toast(message + (detail ? "请核查报告及证据。" : "请在最近报告中确认" + (exact ? " #" + reportId : "") + "。"));
+  toast(message + (detail ? "请核查报告及证据。" : exact && canReadAuditHistory() && validAuditId(result.id) ?
+    "请从「我的审计任务」核对报告 #" + reportId + "。" : "请在最近报告中确认" + (exact ? " #" + reportId : "") + "。"));
 }
 
 async function submitReview(f) {
@@ -2363,11 +2372,11 @@ async function submitReview(f) {
     progress.innerHTML = `<b>${esc(label)}</b>${detail ? `<small>${esc(detail)}</small>` : ""}`;
   };
   let job, analyzing = false, polling = false, auditDashboard = state;
-  const stopWaiting = message => {
+  const stopWaiting = (message, hint = auditPendingHint()) => {
     f.auditPending = false;
     f.auditStopped = true;
     b.textContent = "已停止等待";
-    paint(message, auditPendingHint, "failure");
+    paint(message, hint, "failure");
   };
   const priorReports = new Set(state.reports.map(r => r.id));
   f.busy = true;
@@ -2440,7 +2449,7 @@ async function submitReview(f) {
       if (active() && f.auditPending) stopWaiting("连接中断，已停止查询，不会自动重发。");
     };
     paint(level === "process" ? "进程采集成功 · 正在生成 AI 报告" : "正在生成指标审计报告",
-      background ? "关闭窗口将停止查询。" + auditPendingHint : "请等待模型响应。关闭窗口不会取消已提交的报告生成。", "waiting");
+      background ? "关闭窗口将停止查询。" + auditPendingHint() : "请等待模型响应。关闭窗口不会取消已提交的报告生成。", "waiting");
     let result = riskBinding ? await postNodeAction(f, "audit", payload, riskBinding.node_revision) : await api("audit", payload);
     if (!active() || f.auditStopped) return;
     polling = result?.status === "running";
@@ -2449,6 +2458,11 @@ async function submitReview(f) {
       result = await pollAudit(result, () => active() && !f.auditStopped, paint);
       if (!active() || f.auditStopped) return;
     }
+    if (result?.status === "interrupted") {
+      const request = result.ai_trace?.request_id ?? result.request_id;
+      return stopWaiting("后台审计已中断", [validAuditId(request) && "请求号：" + request, auditBillingHint,
+        canReadAuditHistory() ? "可在「我的审计任务」核对报告和证据。" : "请核对最近报告。"].filter(Boolean).join(" "));
+    }
     const terminal = ["succeeded", "failed"].includes(result?.status);
     if (!result || typeof result !== "object" || Array.isArray(result) ||
         ((background || polling || Object.hasOwn(result, "status")) && !terminal)) {
@@ -2456,7 +2470,12 @@ async function submitReview(f) {
     }
     f.auditPending = false;
     const failed = result.status === "failed" || result.ai_status === "failed";
-    const exact = Number.isSafeInteger(result.report_id) && result.report_id > 0;
+    const exact = validReportId(result.report_id);
+    if (result.report_unavailable === true) {
+      stopWaiting("报告已清理或不可用", "仅保留原任务的请求摘要，不会自动重试。请先核对中转记录。");
+      progress.insertAdjacentHTML("beforeend", aiDiagnostics(result));
+      return;
+    }
     // Only the original synchronous response lacked both status and a report ID.
     const legacy = !background && !polling && Object.keys(result).every(key => key === "ok" && result.ok === true);
     if (!exact && failed) {
@@ -2552,8 +2571,7 @@ const evidenceCodes = {
 const explainEvidenceCodes = value => Array.isArray(value) ? value.map(code => Object.hasOwn(evidenceCodes, code) ? `${evidenceCodes[code]} (${code})` : code) : value;
 const evidenceMetrics = values => `<div class="evidence-metrics">${Object.entries(values).map(([label, value]) => `<div><small>${esc(label)}</small><b>${ev(value)}</b></div>`).join("")}</div>`;
 const evidenceDetail = values => `<dl class="evidence-detail">${Object.entries(values).map(([label,value]) => `<dt>${esc(label)}</dt><dd>${ev(value)}</dd>`).join("")}</dl>`;
-function reportAIHeading(e) {
-  const saved = e?.review_scope === "metrics_only" ? "指标已保存" : "证据已保存";
+function reportAIHeading(e, saved = e?.review_scope === "metrics_only" ? "指标已保存" : "证据已保存") {
   switch (e?.ai_status) {
     case "succeeded": return '<h3>AI 审计报告</h3>' + tag("AI 分析成功 · 仅供参考");
     case "failed": return '<h3>AI 分析失败</h3>' + tag(saved + " · 未生成结论", "warn");
@@ -2587,7 +2605,7 @@ function aiDiagnostics(e) {
   return '<section class="ai-diagnostics"><h3>模型请求摘要</h3>' + evidenceDetail(fields) +
     '<small>仅列出已记录的字段。主控记录不能确认是否计费，请以服务商账单为准。</small></section>';
 }
-function paintEvidence(panel, e) {
+function paintEvidence(panel, e, {includeSummary = true} = {}) {
   const report = panel.closest(".audit-report");
   if (!e || typeof e !== "object" || Array.isArray(e)) {
     if (report) {
@@ -2601,7 +2619,7 @@ function paintEvidence(panel, e) {
   const autoContext = context && typeof context === "object" ? `<section class="abuse-evidence-context"><div class="evidence-intro"><b>自动处置触发时的本地记录</b><small>规则命中不等于攻击已证实。以下不是模型生成的内容。</small></div><div class="abuse-reasons">${Array.isArray(context.reasons) ? context.reasons.map(abuseReason).join("") : ""}</div>${context.metrics && typeof context.metrics === "object" ? `<b>封禁前采样指标（原始值）</b>${evidenceMetrics(context.metrics)}` : ""}</section>` : "";
   const heading = reportAIHeading(e);
   if (report) report.querySelector(".report-ai .report-section-title").innerHTML = heading;
-  const summary = (report ? "" : '<div class="report-section-title">' + heading + '</div>') + aiDiagnostics(e);
+  const summary = includeSummary ? (report ? "" : '<div class="report-section-title">' + heading + '</div>') + aiDiagnostics(e) : "";
   if (e.review_scope === "metrics_only") {
     if (report) {
       report.querySelector(".report-evidence .report-section-title").innerHTML = '<h3>已保存指标</h3>' + tag("仅指标复核", "gray");
@@ -2668,12 +2686,156 @@ document.addEventListener("toggle", e => {
 }, true);
 const hasReportEvidence = r => r.level === "process" || r.level === "auto_abuse" || r.has_evidence === true;
 const reportEvidenceLabel = r => r.level === "auto_abuse" ? "封禁前证据" : "进程取证";
+function reportAIContent(r, receipt, saved) {
+  return `<div class="report-ai"><div class="report-section-title">${reportAIHeading(receipt, saved)}</div><div class="markdown">${markdown(r.body) || "<p>无报告正文</p>"}</div></div>`;
+}
+
+const auditHistoryStates = {running:"进行中", succeeded:"已成功", failed:"失败", interrupted:"已中断"};
+const auditHistoryTime = ts => aiInteger(ts, 1, 4_102_444_800) ? date(ts) : "—";
+const auditRequestId = job => validAuditId(job.ai_trace?.request_id) ? job.ai_trace.request_id : "";
+function auditHistoryRow(job) {
+  const trace = job.ai_trace || {}, hasReport = validReportId(job.report_id);
+  const scope = [job.host, job.target].filter(s => typeof s === "string" && s).join(" · ");
+  const level = Object.hasOwn(levels, job.level) ? levels[job.level] : "手动审计";
+  const badge = tag(auditHistoryStates[job.status], job.status === "running" ? "gray" : job.status === "succeeded" ? "" : "warn");
+  const progress = [aiStage(trace.stage), validAIMillis(trace.elapsed_ms) && `耗时 ${(trace.elapsed_ms / 1000).toFixed(1)} 秒`].filter(Boolean).join(" · ");
+  const summary = aiDiagnostics(job);
+  let hint = "";
+  if (!hasReport && (job.report_unavailable === true || job.status === "succeeded")) {
+    hint = "报告已清理或不可用，仅保留本次请求摘要。";
+  } else if (job.status === "failed" || job.ai_status === "failed") {
+    hint = hasReport ? "请查看报告，核实是否保存了证据。" : "未关联有效报告，无法确认是否保存了证据。";
+  } else if (job.status === "interrupted") hint = "结果未确认，请先核对中转记录。";
+  return `<article data-audit-job="${esc(job.id)}">
+    <div class="row">${badge}<b>${esc(scope ? scope + " · " + level : level)}</b></div>
+    <small>创建：${esc(auditHistoryTime(job.created))}${job.finished != null ? " · 结束：" + esc(auditHistoryTime(job.finished)) : ""}</small>
+    <small>请求号：<span class="audit-request-id">${esc(auditRequestId(job) || "未记录")}</span></small>
+    ${progress ? `<small>${esc(progress)}</small>` : ""}
+    ${hint ? `<small class="warn">${hint}</small>` : ""}
+    ${summary ? `<details><summary>请求详情</summary>${summary}</details>` : ""}
+    ${hasReport ? btn("查看报告", "auditHistoryReport", job.id) : ""}</article>`;
+}
+
+function paintAuditHistoryReport(out, reply) {
+  const r = reply.report, evidence = reply.evidence;
+  const returned = evidence && typeof evidence === "object" && !Array.isArray(evidence);
+  const saved = returned ? (evidence.review_scope === "metrics_only" ? "指标已保存" : "证据已保存") : "未返回进程证据";
+  out.innerHTML = `<div><b>报告 #${esc(r.id)} · ${esc(r.host)} · ${esc(r.target)}</b>
+    <small>${esc(auditHistoryTime(r.ts))} · ${esc(reportLevel(r.level))}</small></div>
+    ${reportAIContent(r, reply, saved)}${aiDiagnostics(reply)}
+    ${returned ? `<section class="report-evidence"><div class="report-section-title"><h3>取证摘要与已保存证据</h3></div><div class="evidence-body"></div></section>` :
+      hasReportEvidence(r) ? '<p class="note">本次未返回进程证据，不能据此判断无风险。</p>' : '<p class="muted">指标报告不包含进程取证证据。</p>'}`;
+  if (returned) paintEvidence(out.querySelector(".evidence-body"), evidence, {includeSummary:false});
+}
+
+function openAuditHistory() {
+  if (modal.open || page !== "audit" || !canReadAuditHistory()) return;
+  const username = state.administrator.username;
+  showDetail("我的审计任务", "当前账号近 24 小时内的手动后台审计，最多 30 条。仅手动刷新。", `
+      <div class="audit-history-list">
+        <p class="note">${auditBillingHint}</p>
+        <div class="audit-history-tools">
+          <label>请求号<input id="audit-history-filter" type="search" placeholder="输入完整或部分请求号" autocomplete="off"></label>
+          <label>任务状态<select id="audit-history-status">${options({"":"全部状态", ...auditHistoryStates}, "")}</select></label>
+          ${btn("刷新", "auditHistoryRefresh")}
+        </div>
+        <small role="status"></small><div class="audit-history-rows"></div>
+      </div>
+      <div class="audit-history-detail" hidden></div>`, {readOnly:true});
+  const panel = $("#modal .detail-scroll"), list = panel.querySelector(".audit-history-list"), detail = panel.querySelector(".audit-history-detail");
+  panel.classList.add("audit-history");
+  panel.setAttribute("aria-label", "我的审计任务");
+  const filter = $("#audit-history-filter"), status = $("#audit-history-status"), refreshButton = list.querySelector('[data-action="auditHistoryRefresh"]');
+  const count = list.querySelector('[role="status"]'), rows = list.querySelector(".audit-history-rows");
+  const active = () => modal.open && panel.isConnected && page === "audit" && canReadAuditHistory() && state.administrator.username === username;
+  let jobs = null, origin, scrollTop;
+  function filterJobs() {
+    if (!jobs || !active()) return;
+    const query = filter.value.trim().toLowerCase();
+    const matches = jobs.filter(job => (!status.value || status.value === job.status) && auditRequestId(job).includes(query));
+    count.textContent = !jobs.length ? "近 24 小时暂无手动后台审计任务。" : !matches.length ? "没有符合筛选条件的任务。" : `显示 ${matches.length} / ${jobs.length} 条任务`;
+    rows.innerHTML = matches.map(auditHistoryRow).join("");
+  }
+  filter.oninput = status.onchange = filterJobs;
+  async function loadJobs() {
+    if (refreshButton.disabled || list.hidden) return;
+    refreshButton.disabled = true;
+    jobs = null;
+    rows.replaceChildren();
+    count.textContent = "正在读取审计任务…";
+    try {
+      const result = await api("audit/history", {});
+      if (!active()) return;
+      if (!Array.isArray(result?.items)) {
+        count.textContent = "无法核对任务列表，请手动刷新。";
+        return;
+      }
+      const items = result.items.slice(0, 30).filter(job => validAuditId(job?.id) &&
+        typeof job.status === "string" && Object.hasOwn(auditHistoryStates, job.status));
+      // A task ID must identify exactly one receipt before it can open a report.
+      if ((!items.length && result.items.length) || new Set(items.map(job => job.id)).size !== items.length) {
+        count.textContent = "无法核对任务信息，请手动刷新。";
+        return;
+      }
+      jobs = items;
+      filterJobs();
+    } catch (err) {
+      if (active()) count.textContent = err.status === 403 ? "当前账号无权读取审计任务。" : "读取审计任务失败，请手动刷新。";
+    } finally {
+      if (active()) refreshButton.disabled = false;
+    }
+  }
+  async function openReport(button) {
+    if (list.hidden || !rows.contains(button)) return;
+    const job = jobs?.find(j => j.id === button.dataset.id);
+    if (!validReportId(job?.report_id)) return;
+    origin = button;
+    scrollTop = panel.scrollTop;
+    list.hidden = true;
+    detail.hidden = false;
+    detail.innerHTML = `${btn("返回列表", "auditHistoryBack")}<p role="status">正在核对报告…</p><div class="report-content"></div>`;
+    panel.scrollTop = 0;
+    detail.querySelector("button").focus();
+    // Each visit owns a fresh output node. Back, close and reopen detach it.
+    const out = detail.querySelector(".report-content"), notice = detail.querySelector('[role="status"]');
+    try {
+      const reply = await api("audit/report", {id:job.id});
+      if (!active() || !out.isConnected) return;
+      if (reply?.id !== job.id || reply.report?.id !== job.report_id) {
+        notice.textContent = "任务 ID 或报告 ID 不匹配，未展示报告和证据。";
+        return;
+      }
+      paintAuditHistoryReport(out, reply);
+      notice.textContent = "已核对任务和报告编号。";
+    } catch (err) {
+      if (!active() || !out.isConnected) return;
+      out.replaceChildren();
+      notice.textContent = err.status === 403 ? "当前账号无权读取此报告。" : "读取报告失败，请返回列表核对任务。";
+    }
+  }
+  panel.handleAuditHistory = button => {
+    if (!active() || !button.isConnected) return;
+    if (button === refreshButton) return loadJobs();
+    if (button.dataset.action === "auditHistoryReport") return openReport(button);
+    if (button.dataset.action === "auditHistoryBack" && !detail.hidden) {
+      detail.replaceChildren();
+      detail.hidden = true;
+      list.hidden = false;
+      panel.scrollTop = scrollTop;
+      origin.focus({preventScroll:true});
+    }
+  };
+  if (matchMedia("(pointer: fine)").matches) filter.focus();
+  return loadJobs();
+}
+
 function audit() {
   const descriptions = { process: "默认 · 按需采集进程及连接统计，再由模型复核", snapshot: "复用最近一次指标，不含进程证据", hour: "按 5 分钟汇总，关注突增", day: "按小时汇总，关注持续性与周期" };
-  return title("按需进程取证与指标审计，以及自动滥用处置报告。AI 结论仅供核实，不作为自动封禁条件。", btn(icon("plus") + "新建审计", "review", "", "primary")) +
+  const actions = (canReadAuditHistory() ? btn("我的审计任务", "auditHistory") : "") + btn(icon("plus") + "新建审计", "review", "", "primary");
+  return title("按需进程取证与指标审计，以及自动滥用处置报告。AI 结论仅供核实，不作为自动封禁条件。", `<div class="row audit-actions">${actions}</div>`) +
     `<div class="audit-levels">${Object.entries(levels).map(([k,v]) => `<section class="card ${k === "process" ? "default-level" : ""}"><h2>${v}${k === "process" ? tag("默认") : ""}</h2><p>${descriptions[k]}</p></section>`).join("")}</div>
     <section class="card audit-reports"><div class="row">${head("最近 30 份报告")}<div class="spacer"></div>${tag(state.services.ai ? "模型已启用" : "模型未启用", state.services.ai ? "" : "warn")}</div><div class="list">${state.reports.map(r => `<details class="audit-report" data-report-id="${esc(r.id)}"><summary><span><b>${esc(r.host)} · ${esc(r.target)}</b><small>${esc(date(r.ts))} · ${esc(reportLevel(r.level))}</small></span>${tag(hasReportEvidence(r) ? r.has_evidence === false ? "证据缺失" : reportEvidenceLabel(r) : "指标报告", hasReportEvidence(r) ? r.has_evidence === false ? "warn" : "" : "gray")}</summary>
-    <div class="report-content"><div class="report-ai"><div class="report-section-title">${reportAIHeading()}</div><div class="markdown">${markdown(r.body) || "<p>无报告正文</p>"}</div></div>${hasReportEvidence(r) ? `<section class="report-evidence"><div class="report-section-title"><h3>${r.level === "auto_abuse" ? "封禁前指标与已保存证据" : "取证摘要与已保存证据"}</h3>${tag("真实证据")}</div>${btn("读取取证证据", "loadEvidence", r.id)}<div class="evidence-body" aria-live="polite"></div></section>` : '<p class="muted">指标报告不包含进程取证证据。</p>'}</div></details>`).join("") || empty("还没有审计报告")}</div></section>`;
+    <div class="report-content">${reportAIContent(r)}${hasReportEvidence(r) ? `<section class="report-evidence"><div class="report-section-title"><h3>${r.level === "auto_abuse" ? "封禁前指标与已保存证据" : "取证摘要与已保存证据"}</h3>${tag("真实证据")}</div>${btn("读取取证证据", "loadEvidence", r.id)}<div class="evidence-body" aria-live="polite"></div></section>` : '<p class="muted">指标报告不包含进程取证证据。</p>'}</div></details>`).join("") || empty("还没有审计报告")}</div></section>`;
 }
 
 const defaultAuditPrompt = "重点核查容器是否提供面向不特定公众的代理服务、是否存在恶意扫描、爆破、DDoS 或其他网络攻击、隧道/中转及进程伪装（进程名与真实可执行文件、用途、连接行为是否一致）；逐项给出可核查证据、置信度、正常业务的可能解释及缺失信息，区分正常 CDN 多 IP 访问与短时间同 /24 同端口扇出，禁止仅凭工具名、端口或连接数量定性。";
@@ -3306,7 +3468,7 @@ modal.onclose = () => {
   if (modal.open) return; // Ignore a queued close event after another detail has opened.
   modal.removeAttribute("data-backdrop-dismiss");
   detailBackdropDown = false;
-  if ($("#review")?.auditPending && state) toast("已停止查询。" + auditPendingHint);
+  if ($("#review")?.auditPending && state) toast("已停止查询。" + auditPendingHint());
   const staleForm = $("#modal form[inert]");
   $("#modal").replaceChildren();
   if (state && (staleForm || page === "agents" || page === "nodes")) refresh();
@@ -3455,6 +3617,14 @@ document.addEventListener("click", async (e) => {
       }
       case "review":
         review(id);
+        return;
+      case "auditHistory":
+        if (b.isConnected) await openAuditHistory();
+        return;
+      case "auditHistoryRefresh":
+      case "auditHistoryReport":
+      case "auditHistoryBack":
+        await b.closest(".audit-history")?.handleAuditHistory(b);
         return;
       case "loadEvidence":
         await loadReportEvidence(b, id);

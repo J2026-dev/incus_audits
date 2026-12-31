@@ -16,6 +16,15 @@ const JOB = 'a1'.repeat(16), REQUEST = 'b2'.repeat(16);
 const running = (stage='headers',extra={}) => ({id:JOB,status:'running',stage,elapsed_ms:2300,request_id:REQUEST,...extra});
 const savedReport = (id,level='process') => ({id,level,ts:NOW,node:10,host:'Synthetic node',target:'default/synthetic',
   body:'Synthetic report #'+id,has_evidence:level==='process'||level==='auto_abuse'});
+const historyJob = (key,status,level,extra={}) => ({id:('a'+key).repeat(16),created:NOW-120,
+  finished:status==='running'?null:NOW-60,status,level,host:'Synthetic node',target:'default/synthetic',
+  ai_trace:{request_id:('b'+key).repeat(16),started_at:NOW-119,stream:true,...(status==='succeeded'?{stage:'complete'}:{})},...extra});
+const historyList = items => ({retention_hours:24,limit:30,items});
+function historyReport(job) {
+  const report={...savedReport(job.report_id,job.level),ts:job.finished,body:'Archived receipt #'+job.report_id};
+  return {id:job.id,report,ai_status:job.ai_status,ai_trace:job.ai_trace,ai_error:job.ai_error,
+    evidence:report.has_evidence?{sampled:job.created,signals:[{severity:'info',summary:'Archived process signal'}]}:null};
+}
 const UUID = '11111111-1111-4111-8111-111111111111';
 const OTHER_UUID = '22222222-2222-4222-8222-222222222222';
 const SOURCES = ['index.html','style.css','app.js','api.js','data.js','backups.js','management.js','preferences.js','version.js'];
@@ -116,7 +125,12 @@ async function harness(browser,width=1440) {
       else {
         assert.equal(req.method(),'POST');assert.equal(req.headers()['x-audit'],'1');
         entry.body=req.postDataJSON();h.mutations.push(entry);
-        if(endpoint==='inspection') {
+        if(h.historyOnly) {
+          // Each click authorizes exactly one queued read. No polling, replay, or separate evidence fetch.
+          const next=h.queue[0];
+          assert.equal(endpoint,next?.endpoint,'Unexpected history request: '+endpoint);
+          assert.deepEqual(entry.body,endpoint==='audit/history'?{}:{id:next.expectedJobId});
+        } else if(endpoint==='inspection') {
           assert.deepEqual(entry.body,{id:10,target:'default/synthetic',uuid:UUID,...(h.manual?{}:{event:1}),node_revision:'revision-qa'});
           body={id:'qa-inspection',status:'succeeded',expires:NOW+120};
         } else if(endpoint==='inspection/status') {
@@ -205,6 +219,29 @@ async function browserTests() {
       await h.page.screenshot({path:path.join(OUTPUT,name+'.png'),animations:'disabled'}).catch(()=>{});
       await h.close();report.cases.push(result);console.log(result.status.toUpperCase()+' '+name+(result.error?'\n'+result.error:''));
     }
+  }
+  async function historyPage(h) {
+    h.historyOnly=true;h.dash.audit_history=true;
+    await h.loadReports();
+    const page=h.page,entry=page.locator('[data-action=auditHistory]'),modal=page.locator('#modal');
+    const row=job=>modal.locator(`[data-audit-job="${job.id}"]`);
+    const refresh=modal.locator('[data-action=auditHistoryRefresh]');
+    await expect(entry).toBeVisible();await expect(entry).toContainText('我的审计任务');h.noMutation();
+    async function read(button,body,{job,status=200,hold=false}={}) {
+      if(Array.isArray(body))body=historyList(body);
+      const call=h.enqueue(job?'audit/report':'audit/history',body,status);
+      call.expectedJobId=job?.id; // Validate against the clicked row, not the possibly mismatched response.
+      await button.click();await expect.poll(()=>h.queue.includes(call)).toBe(false);
+      if(hold)return call;
+      await h.release(call);
+    }
+    return {modal,row,rows:modal.locator('[data-audit-job]:visible'),refresh,
+      notice:modal.getByRole('status'),content:modal.locator('.report-content:visible'),
+      open:(body,options)=>read(entry,body,options),
+      reload:(body,options)=>read(refresh,body,options),
+      view:(job,body=historyReport(job),options)=>read(row(job).locator('[data-action=auditHistoryReport]'),body,{...options,job}),
+      fits:async()=>assert.equal(await page.evaluate(()=>[document.documentElement,document.querySelector('dialog'),
+        document.querySelector('#modal'),document.querySelector('#modal .detail-scroll')].every(el=>el.scrollWidth<=el.clientWidth+1)),true,'History must fit without horizontal scrolling')};
   }
   try {
     for(const width of [1440,320])await test('01-configure-without-auto-submit-'+width,async h=>{
@@ -533,6 +570,21 @@ async function browserTests() {
       await h.release(call);await expect(h.progress).toContainText('权限不足');
       await expect(h.page.locator('#review button[type=submit]')).toBeDisabled();assert.equal(await h.page.evaluate(()=>__auditTimers.length),0);
     });
+    for(const source of ['receipt','running'])await test('37-manual-background-interrupted-request-from-'+source,async h=>{
+      h.dash.audit_background=true;h.dash.reports=[savedReport(41,'snapshot')];
+      h.auditReply=source==='receipt'?running('preparing',{request_id:undefined}):running();
+      h.statuses.push({id:JOB,status:'interrupted',ai_trace:source==='receipt'?{request_id:REQUEST,started_at:NOW-1,stream:true}:{}});
+      await h.submit('snapshot',true);
+      await expect(h.progress).toContainText(source==='receipt'?'正在准备请求':'请求号：'+REQUEST);
+      h.dash.reports.unshift(savedReport(42,'snapshot')); // An unrelated newer report must not be selected.
+      await h.tick();await expect(h.progress).toContainText('后台审计已中断');
+      await expect(h.progress).toBeVisible();
+      for(const part of ['请求号：'+REQUEST,'可能已计费','不会自动补发','核对','账单'])await expect(h.progress).toContainText(part);
+      await expect(h.page.locator('#review button[type=submit]')).toBeDisabled();
+      await expect(h.page.locator('main .audit-report[open]')).toHaveCount(0);
+      assert.equal(await h.page.evaluate(()=>__auditTimers.length),0);
+      assert.deepEqual(h.afterAudit(),['audit','audit/status']);
+    });
     await test('38-untrusted-progress-and-invalid-report-id',async h=>{
       h.dash.audit_background=true;h.auditReply=running('<img src=x>',{elapsed_ms:-1,request_id:REQUEST.toUpperCase()});
       await h.submit('snapshot',true);await expect(h.progress).toContainText('后台审计进行中');
@@ -540,6 +592,136 @@ async function browserTests() {
       h.dash.reports=[savedReport(41,'snapshot')];
       h.statuses.push({status:'succeeded',ai_status:'succeeded',report_id:'41'});await h.tick();
       await expect(h.progress).toContainText('未返回有效报告编号');assert.deepEqual(h.afterAudit(),['audit','audit/status']);
+    });
+
+    for(const [name,flag] of [['absent',undefined],['disabled',false],['string','true'],['number',1]])
+      await test('39-history-gate-'+name,async h=>{
+        if(flag!==undefined)h.dash.audit_history=flag;
+        await h.loadReports();await expect(h.page.locator('[data-action=auditHistory]')).toHaveCount(0);h.noMutation();
+      });
+    await test('39-history-no-audit-permission',async h=>{
+      h.dash.audit_history=true;h.dash.administrator.permissions=['alerts'];
+      await h.page.goto(ORIGIN+'/#audit');await expect(h.page.locator('#session-account')).toContainText('risk-qa');
+      await expect(h.page.locator('[data-action=auditHistory]')).toHaveCount(0);h.noMutation();
+    });
+    const active=historyJob(1,'running','snapshot'),saved=historyJob(2,'succeeded','process',{report_id:41,ai_status:'succeeded'});
+    active.ai_trace.stage='headers';active.ai_trace.elapsed_ms=2300;
+    const failed=historyJob(3,'failed','hour',{ai_status:'failed',ai_error:{code:'timeout',timeout_seconds:90},
+      error:'合成超时 <img src=x onerror="globalThis.__xss=1">'});
+    const stopped=historyJob(4,'interrupted','day');
+    for(const width of [1440,320])await test('40-history-local-filters-and-refresh-'+width,async h=>{
+      const ui=await historyPage(h),items=[active,saved,failed,stopped];
+      await ui.open(items);await expect(ui.rows).toHaveCount(items.length);
+      await expect(ui.modal).toContainText(/24\s*小时/);await expect(ui.modal).toContainText(/30\s*条/);
+      for(const job of items)await expect(ui.row(job)).toContainText(job.ai_trace.request_id);
+      await expect(ui.row(active)).toContainText(/进行中|运行中|执行中/);
+      await expect(ui.row(saved)).toContainText(/成功|完成/);
+      await expect(ui.row(active)).toContainText('等待响应头');await expect(ui.row(active)).toContainText('2.3 秒');
+      await expect(ui.row(failed)).toContainText('失败');await ui.row(failed).locator('summary').click();
+      const diagnostics=ui.row(failed).locator('.ai-diagnostics');await expect(diagnostics).toBeVisible();
+      await expect(diagnostics).toContainText('timeout');await expect(diagnostics).toContainText('90 秒');
+      await expect(ui.modal.locator('img,script')).toHaveCount(0);assert.equal(await h.page.evaluate(()=>globalThis.__xss),0);
+      await expect(ui.row(stopped)).toContainText(/中断/);
+      await expect(ui.row(stopped)).toContainText(/先.{0,12}(核对|检查|确认|核查|查看).{0,32}(记录|报告|账单|回执)/s);
+      await expect(ui.modal.locator('[data-action=auditHistoryReport]:not(:disabled)')).toHaveCount(1);
+      await expect(ui.row(saved).locator('[data-action=auditHistoryReport]')).toBeEnabled();
+      await expect(ui.modal.locator('[data-action=review],[data-action=riskAudit],#review')).toHaveCount(0);
+      await expect(ui.modal.getByRole('button',{name:/重放|重跑|重新审计|重新提交|重新执行|再次执行|重试/})).toHaveCount(0);
+      await ui.fits();
+      const filter=ui.modal.locator('#audit-history-filter'),status=ui.modal.locator('#audit-history-status');
+      const all=await status.inputValue();
+      await status.selectOption('interrupted');await expect(ui.rows).toHaveCount(1);await expect(ui.row(stopped)).toBeVisible();
+      await filter.fill(saved.ai_trace.request_id);await expect(ui.rows).toHaveCount(0);
+      await status.selectOption(all);await expect(ui.rows).toHaveCount(1);await expect(ui.row(saved)).toBeVisible();
+      await filter.fill('');await expect(ui.rows).toHaveCount(items.length);
+      assert.deepEqual(h.mutations.map(r=>r.endpoint),['audit/history']);
+      await ui.reload([historyJob(1,'succeeded','snapshot',{finished:NOW,report_id:42,ai_status:'succeeded'})]);
+      await expect(ui.rows).toHaveCount(1);await expect(ui.row(active)).toContainText(/成功|完成/);
+      await expect(ui.row(active)).toContainText('响应处理完成');
+      await expect(ui.row(active).locator('[data-action=auditHistoryReport]')).toBeEnabled();
+      assert.deepEqual(h.mutations.map(r=>r.endpoint),['audit/history','audit/history']);
+    },width);
+    await test('41-history-succeeded-report-cleaned',async h=>{
+      const ui=await historyPage(h),cleaned=historyJob(2,'succeeded','process',{ai_status:'succeeded',
+        host:undefined,target:undefined,error:'对应审计报告已清理或不可用。'});
+      await ui.open([saved]);await expect(ui.row(saved).locator('[data-action=auditHistoryReport]')).toBeEnabled();
+      await ui.reload([cleaned]);const row=ui.row(cleaned);
+      await expect(row).toContainText(cleaned.ai_trace.request_id);await expect(row).toContainText('已成功');
+      await expect(row.locator('[data-action=auditHistoryReport]')).toHaveCount(0);
+      await expect(row.getByText('报告已清理或不可用')).toBeVisible();
+      assert.deepEqual(h.mutations.map(r=>r.endpoint),['audit/history','audit/history']);
+    });
+    await test('41-history-no-invalid-report-actions',async h=>{
+      const ui=await historyPage(h);
+      const invalid=[null,0,-1,1.5,'41',true,Number.MAX_SAFE_INTEGER+1].map((report_id,i)=>
+        historyJob(i+1,'succeeded','snapshot',{report_id}));
+      const valid=historyJob(8,'succeeded','snapshot',{report_id:42});
+      await ui.open([...invalid,{...saved,id:JOB.toUpperCase()},valid]);
+      await expect(ui.row(valid).locator('[data-action=auditHistoryReport]')).toBeEnabled();
+      await expect(ui.modal.locator('[data-action=auditHistoryReport]:not(:disabled)')).toHaveCount(1);
+      await ui.reload([]);await expect(ui.rows).toHaveCount(0);await expect(ui.refresh).toBeEnabled();
+      await expect(ui.notice).toContainText(/暂无|没有/);
+    });
+    for(const width of [1440,320])await test('42-history-exact-archived-report-and-back-'+width,async h=>{
+      // Same target and level, but every dashboard report is newer than the clicked receipt.
+      h.dash.reports=Array.from({length:30},(_,i)=>savedReport(71-i));
+      const ui=await historyPage(h),metric=historyJob(5,'succeeded','hour',{report_id:40,ai_status:'succeeded'});
+      await expect(h.page.locator('main .audit-report')).toHaveCount(30);
+      await ui.open([metric,saved]);await ui.view(saved);
+      await expect(ui.content.getByText('Archived receipt #41')).toBeVisible();await expect(ui.content).toContainText('Archived process signal');
+      await expect(ui.content).toContainText(saved.ai_trace.request_id);await expect(ui.content).not.toContainText('Synthetic report #');
+      await expect(ui.content).toContainText('AI 分析成功');
+      await expect(h.page.locator('main .audit-report[open]')).toHaveCount(0);await ui.fits();
+      await ui.modal.locator('[data-action=auditHistoryBack]').click();await expect(ui.rows).toHaveCount(2);
+      await ui.view(metric);await expect(ui.content.getByText('Archived receipt #40')).toBeVisible();
+      await expect(ui.content).toContainText(metric.ai_trace.request_id);await expect(ui.content).not.toContainText('Archived process signal');
+      await ui.fits();assert.deepEqual(h.mutations.map(r=>r.endpoint),['audit/history','audit/report','audit/report']);
+    },width);
+    await test('42-history-failed-ai-with-saved-evidence',async h=>{
+      const ui=await historyPage(h),job=historyJob(6,'failed','process',{report_id:39,ai_status:'failed',
+        ai_error:{code:'http',http_status:429}});
+      await ui.open([job]);await ui.view(job);
+      await expect(ui.content).toContainText('Archived process signal');await expect(ui.content).toContainText('HTTP 429');
+      await expect(ui.content).toContainText(/AI.{0,8}失败|未生成结论/);await expect(ui.content).not.toContainText('AI 分析成功');
+    });
+    for(const [name,change] of [
+      ['task',reply=>reply.id=active.id],['report',reply=>reply.report.id=42],['typed-report',reply=>reply.report.id='41']
+    ])await test('43-history-reject-mismatched-'+name,async h=>{
+      h.dash.reports=[savedReport(42)];const ui=await historyPage(h),reply=historyReport(saved);change(reply);
+      await ui.open([active,saved]);await ui.view(saved,reply);
+      await expect(ui.notice).toContainText(/不匹配|不一致|无效|不符|校验失败/);
+      await expect(ui.modal).not.toContainText(/Archived receipt|Archived process signal|Synthetic report #/);
+      await expect(h.page.locator('main .audit-report[open]')).toHaveCount(0);
+    });
+    await test('44-history-permission-error-no-retry',async h=>{
+      const ui=await historyPage(h);await ui.open({error:'合成权限拒绝'},{status:403});
+      await expect(ui.notice).toContainText(/无权|权限|拒绝/);await expect(ui.rows).toHaveCount(0);
+      assert.deepEqual(h.mutations.map(r=>r.endpoint),['audit/history']);
+    });
+    await test('44-history-expired-report-no-fallback',async h=>{
+      h.dash.reports=[savedReport(42)];const ui=await historyPage(h);await ui.open([saved]);
+      await ui.view(saved,{error:'合成报告已过期'},{status:404});
+      await expect(ui.notice).toContainText(/过期|不存在|读取报告失败|找不到|无法/);
+      await expect(h.page.locator('main .audit-report[open]')).toHaveCount(0);
+      assert.deepEqual(h.mutations.map(r=>r.endpoint),['audit/history','audit/report']);
+    });
+    await test('45-history-back-discards-previous-report',async h=>{
+      const ui=await historyPage(h),other=historyJob(7,'succeeded','day',{report_id:38,ai_status:'succeeded'});
+      await ui.open([saved,other]);const late=await ui.view(saved,historyReport(saved),{hold:true});
+      await ui.modal.locator('[data-action=auditHistoryBack]').click();await ui.view(other);
+      await expect(ui.content).toContainText('Archived receipt #38');await h.release(late);
+      await expect(ui.content).toContainText('Archived receipt #38');await expect(ui.modal).not.toContainText('Archived receipt #41');
+    });
+    for(const phase of ['list','refresh','report'])await test('45-history-close-discards-late-'+phase,async h=>{
+      const ui=await historyPage(h);
+      if(phase!=='list')await ui.open([saved]);
+      const late=phase==='list'?await ui.open([stopped],{hold:true}):phase==='refresh'?
+        await ui.reload([stopped],{hold:true}):await ui.view(saved,historyReport(saved),{hold:true});
+      await h.closeModal();await h.page.locator('main [data-action=review]').click();
+      await expect(h.page.locator('#review')).toBeVisible();const before=await ui.modal.innerHTML();
+      await h.release(late);await expect(h.page.locator('#review')).toBeVisible();
+      assert.equal(await ui.modal.innerHTML(),before,'Late history response must not overwrite a different dialog');
+      assert.equal(h.page.url(),ORIGIN+'/#audit');
     });
   } finally {
     await browser.close();report.finished=new Date().toISOString();

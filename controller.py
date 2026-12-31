@@ -46,7 +46,8 @@ WEB_PERMISSIONS = {
     'pair': 'nodes', 'rebind': 'nodes', 'pair/cancel': 'nodes', 'node': 'nodes',
     'maintenance': 'nodes', 'instance-meta': 'nodes', 'node/order': 'nodes',
     'ack': 'alerts', 'settings': 'settings', 'control': 'control', 'abuse/policy': 'control',
-    'inspection': 'audit', 'inspection/status': 'audit', 'audit/evidence': 'audit', 'audit/status': 'audit', 'audit': 'audit',
+    'inspection': 'audit', 'inspection/status': 'audit', 'audit/evidence': 'audit', 'audit/status': 'audit',
+    'audit/history': 'audit', 'audit/report': 'audit', 'audit': 'audit',
     'backup': 'backup', 'backup/request': 'backup', 'backup/history': 'backup',
     'backup/archives': 'backup', 'backup/archive/request': 'backup', 'backup/archive/preview': 'backup',
     'restore/request': 'backup', 'restore/options': 'backup', 'restore/history': 'backup',
@@ -356,7 +357,8 @@ class Handler(BaseHTTPRequestHandler):
                 if 'nodes' not in account['permissions']:
                     state['pending'] = []
                 return self.send(dict(state, services=app.services.enabled, version=VERSION, demo=app.demo,
-                                      audit_presets=public_presets(), audit_background=True, administrator=account))
+                                      audit_presets=public_presets(), audit_background=True,
+                                      audit_history='audit' in account['permissions'], administrator=account))
             return self.send({}, 404)
         limits = {'/api/v1/report': 8 * 1024 * 1024, '/api/v1/integrations': 32768, '/api/v1/node/order': 65536,
                   '/api/v1/inspection/result': inspection.MAX_RESULT_BYTES,
@@ -467,10 +469,12 @@ class Handler(BaseHTTPRequestHandler):
             failed = verifying and (not result['verified'] or result['cleanup'] != 'removed')
             self.finish_external_operation('failed' if failed else 'applied')
             return self.send(result)
-        if path == '/api/v1/audit/status':
+        if route in ('audit/status', 'audit/history', 'audit/report'):
             # Session + audit permission were checked above. Bind receipts to the
             # account and its revision, independent of any relay request header.
-            return self.send(app.services.audit_jobs.status(self.audit_owner(), data))
+            jobs = app.services.audit_jobs
+            read = {'audit/status': jobs.status, 'audit/history': jobs.history, 'audit/report': jobs.report}[route]
+            return self.send(read(self.audit_owner(), data))
         if path in ('/api/v1/inspection/status', '/api/v1/audit/evidence'):
             with s.connect(app.path) as db:
                 result = (inspection.status(db, data) if path == '/api/v1/inspection/status'

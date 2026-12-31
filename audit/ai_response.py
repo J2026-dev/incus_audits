@@ -158,12 +158,19 @@ class Failure(ValueError):
         code = _code(exc)
         status = exc.status if code == 'http' else None
         self.details = dict(code=code, http_status=status, timeout_seconds=timeout, elapsed_ms=elapsed)
-        if status:
-            fallback = ('模型接口返回重定向，未继续转发。请填写最终地址。' if status < 400 else
-                        '模型服务暂时异常，请核对上游状态。' if status >= 500 else '模型请求被拒绝，请核对服务商调用记录。')
-            hint = f'HTTP {status} · ' + HTTP_HINTS.get(status, fallback)
-        elif code == 'timeout':
-            hint = _TIMEOUT_HINTS.get(self.trace['stage'], HINTS[code])
-        else:
-            hint = HINTS[code]
-        super().__init__(f'{hint}（本次耗时 {elapsed / 1000:.1f} 秒，网络超时设置 {timeout} 秒）')
+        super().__init__(failure_hint(self.details, self.trace))
+
+
+def failure_hint(details, trace):
+    # A durable receipt stores only measurements and codes, never provider text.
+    code, status = details['code'], details['http_status']
+    elapsed, timeout = details['elapsed_ms'], details['timeout_seconds']
+    if status:
+        fallback = ('模型接口返回重定向，未继续转发。请填写最终地址。' if status < 400 else
+                    '模型服务暂时异常，请核对上游状态。' if status >= 500 else '模型请求被拒绝，请核对服务商调用记录。')
+        hint = f'HTTP {status} · ' + HTTP_HINTS.get(status, fallback)
+    elif code == 'timeout':
+        hint = _TIMEOUT_HINTS.get(trace.get('stage'), HINTS[code])
+    else:
+        hint = HINTS[code]
+    return f'{hint}（本次耗时 {elapsed / 1000:.1f} 秒，网络超时设置 {timeout} 秒）'

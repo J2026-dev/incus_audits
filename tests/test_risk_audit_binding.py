@@ -558,8 +558,8 @@ class HTTP(BindingFixture):
                 self.assertEqual(tuple(row), ('auditor', 'applied'))
             model.assert_called_once()
             self.assertFalse(self.api.services.ai_lock.locked())
-            with patch('audit.ai_jobs.time.monotonic', return_value=time.monotonic() + 1801):
-                self.request('audit/status', 400, query, self.auditor)
+            self.ts += 1801  # Durable receipts outlive the old half-hour in-memory limit.
+            self.assertEqual(done, self.request('audit/status', 200, query, self.auditor)[0])
 
     def test_background_rejects_stale_targets_and_invalid_inputs_before_returning_a_ticket(self):
         payload = self.payload | {'background': True}
@@ -595,12 +595,16 @@ class HTTP(BindingFixture):
             self.assertEqual(db.execute("SELECT count(*) FROM operations WHERE action='audit' AND outcome='failed'").fetchone()[0], 2)
 
     def test_background_worker_start_failure_releases_capacity_without_contacting_relay(self):
+        with s.connect(self.path) as db:
+            account = administrators.account(db, 'auditor')
+            owner = (account['id'], account['revision'])
         with patch('audit.services.request') as model, patch('audit.ai_jobs.threading.Thread.start', side_effect=RuntimeError):
             with self.assertRaises(RuntimeError):
-                self.service.analyze(self.payload, background=(('test', 'v1'), {}))
+                self.service.analyze(self.payload, background=(owner, {}))
             model.assert_not_called()
             self.assertFalse(self.service.ai_lock.locked())
             self.assertEqual(self.service.audit_jobs._entries, {})
+            self.assertEqual(self.service.audit_jobs.history(owner, {})['items'], [])
 
     def test_valid_auditor_can_submit_event_bound_metrics(self):
         with patch('audit.services.model_review', return_value='Synthetic report') as model:
