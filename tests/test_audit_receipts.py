@@ -1,5 +1,7 @@
 """Offline receipt persistence, collision and failure boundaries for both stores."""
 import json
+import multiprocessing
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -19,6 +21,21 @@ def make_owner(path, name='operator'):
         administrators.change(db, ('create', name, False, ['audit'], 'fixture-only'))
         row = administrators.account(db, name)
         return row['id'], row['revision']
+
+
+def _crash_after_simulated_send(path, owner):
+    """Disposable child only: interrupt the worker without a finally/commit."""
+    def relay(*args, **kwargs):
+        trace = kwargs['ai_trace']
+        trace.mark('headers')
+        path.with_suffix('.sent').write_text(trace.request_id, encoding='ascii')
+        os._exit(27)
+
+    svc = services.Services(path, ENV)
+    with patch('audit.services.evidence', return_value=('node', {})), \
+            patch('audit.services.request', side_effect=relay):
+        svc.analyze(TARGET, background=(owner, OP))
+        svc.ai_lock.acquire(timeout=8)  # Keep the child alive until the simulated send.
 
 
 def verify_receipt_cycle(case, path):
@@ -94,6 +111,66 @@ class ReceiptBoundaries(unittest.TestCase):
 
     def test_cold_start_and_reused_id(self):
         verify_receipt_cycle(self, self.path)
+
+    def test_abrupt_process_exit_does_not_replay_or_infer_delivery(self):
+        owner = make_owner(self.path)
+        child = multiprocessing.get_context('spawn').Process(
+            target=_crash_after_simulated_send, args=(self.path, owner))
+        child.start()
+        try:
+            child.join(20)
+            self.assertEqual(child.exitcode, 27)
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join()
+            child.close()
+        sent = self.path.with_suffix('.sent').read_text(encoding='ascii')
+        with patch('audit.services.request') as send:
+            for _ in range(2):
+                s.init(self.path)
+                jobs = services.Services(self.path, ENV).audit_jobs
+                item, = jobs.history(owner, {})['items']
+                self.assertEqual(item['status'], 'interrupted')
+                self.assertEqual(item['ai_trace']['request_id'], sent)
+                self.assertNotIn('stage', item['ai_trace'])
+                self.assertNotIn('report_id', item)
+                self.assertEqual(jobs.status(owner, {'id': item['id']})['status'], 'interrupted')
+                with self.assertRaises(ValueError):
+                    jobs.report(owner, {'id': item['id']})
+            send.assert_not_called()
+
+    def test_same_name_recreated_while_waiting_cannot_inherit_receipt(self):
+        owner = make_owner(self.path)
+        svc = services.Services(self.path, ENV)
+        replacements = []
+
+        def relay(*args, **kwargs):
+            with s.connect(self.path, True) as db:
+                administrators.change(db, ('delete', 'operator', None, None, None))
+                ai_jobs.prune(db, s.now())
+            replacements.append(make_owner(self.path))
+            return {'choices': [{'message': {'content': 'synthetic result'}}]}
+
+        with patch('audit.services.evidence', return_value=('node', {})), \
+                patch('audit.services.request', side_effect=relay) as send:
+            receipt = svc.analyze(TARGET, background=(owner, OP))
+            self.assertTrue(svc.ai_lock.acquire(timeout=5))
+            svc.ai_lock.release()
+        send.assert_called_once()
+        replacement, = replacements
+        self.assertNotEqual(replacement[0], owner[0])
+        jobs = svc.audit_jobs
+        self.assertEqual(jobs.history(replacement, {})['items'], [])
+        for read in (jobs.status, jobs.report):
+            with self.assertRaises(s.Denied):
+                read(owner, {'id': receipt['id']})
+            with self.assertRaises(ValueError):
+                read(replacement, {'id': receipt['id']})
+        # A finished review is still a normal report, not a new private receipt.
+        with s.connect(self.path) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM reports').fetchone()[0], 1)
+            self.assertEqual(db.execute('SELECT count(*) FROM audit_receipts').fetchone()[0], 0)
 
     def test_no_admission_no_model_contact(self):
         owner = make_owner(self.path)
