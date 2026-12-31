@@ -14,7 +14,7 @@ const ORIGIN = 'http://risk-audit.test';
 const NOW = 2000000000;
 const UUID = '11111111-1111-4111-8111-111111111111';
 const OTHER_UUID = '22222222-2222-4222-8222-222222222222';
-const SOURCES = ['index.html','style.css','app.js','api.js','management.js','preferences.js','version.js'];
+const SOURCES = ['index.html','style.css','app.js','api.js','data.js','management.js','preferences.js','version.js'];
 const HOOK = '\n;globalThis.__riskAuditTest=Object.freeze({refresh,riskAuditReason,openRiskAudit,review});\n';
 const clone = value => structuredClone(value);
 const defer = () => {let resolve;const promise = new Promise(r=>{resolve=r;});return {promise,resolve};};

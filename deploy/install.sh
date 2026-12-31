@@ -191,7 +191,7 @@ if [[ $src != "$base" ]]; then
         install -m 644 audit/*.py "$base/audit/"
         # Sources are not the served tree: do not mutate the old release during
         # migration or copying. Build before replacing the deployed Caddy config.
-        install -m 644 frontend/{index.html,style.css,app.js,api.js,management.js,preferences.js,version.js} "$base/frontend-source/"
+        install -m 644 frontend/{index.html,style.css,app.js,api.js,management.js,data.js,preferences.js,version.js} "$base/frontend-source/"
         install -m 644 tools/build_frontend.py "$base/tools/"
         python3 -B tools/build_frontend.py --source "$base/frontend-source" --output "$base/frontend/.local/public"
         install -m 644 deploy/{Caddyfile,Caddyfile.cloudflare,init-db.sh} "$base/deploy/"

@@ -1,10 +1,18 @@
 # Incus Audits — adversarial false-positive / false-negative review
 
-**Review date:** 2026-12-29 · **Scope:** local v0.8.0 design and working tree around `11e28a2` · **Status:** independent analysis; proposed work, not implemented behavior.
+**Review date:** 2026-12-29 · **Scope:** local v0.8.0 design and working tree around `11e28a2` · **Status:** historical independent review; its v0.8.0 observations and proposed checks are not a description or acceptance record for 1.0.0.
 
 ## 中文导读
 
 **核心结论：现有任何单一阈值都有合法业务的触发可能，也无法证明没有滥用。** 正常 CDN、反向代理、健康检查、服务发现、备份、P2P、游戏, 邮件服务、NAT、IPv6 和系统升级均可能产生与滥用相似的线索；短连接、连接复用、加密流量、进程短暂退出、采样缺口、身份不明及分布式行为可能漏判。P0 优先防误封、防身份错配及盲目重放；P1 关注采样覆盖、归属、证据交叉核验与每节点策略校准；P2 评估低开销额外遥测，不扩大默认权限。本文有 20 项拟议合成/隔离验收场景，详见下面的检查表，尚未实现的建议不得标为已通过。
+
+## 1.0.0 复核补记：历史清理不改变当前处置
+
+- **已实现。** 「数据与清理」的新 `/data/clean` 不改实时观察窗口、处置策略时间或待下发任务，也不自动解封。从界面删掉历史不表示风险消失、任务取消或宿主上没有执行过处置。旧兼容 `/purge` 仍重置观察、取消未下发自动任务并停止重发；已下发无法撤回。
+- **已实现。** 历史手动清理与自动保留都保护最近 24 小时处置安全预算所需记录、非终态、等待确认/迟到确认宽限及等待或正在执行 AI 复核的记录；缩短留存不应重新发放额度。孤立清理仅依据可信单宿主 Incus 的已接受完整采集视图；集群不声明完整。同名、或采样/事件中的 UUID 仍在视图时保留；缺席不证明宿主永久删除，不作处置证据。
+- **待复验。** 分别回放预览变化、历史清理/保留切换、窗口边界、缺失/同名/改名视图、等待确认或 AI 复核、控制面重启和恢复旧归档。验证预算未被普通清理重置、没有把未知标成已成功，不拿现有保护当作独立持久预算账本。实机与误判率仍须单独核验；结果占位见 [VALIDATION](VALIDATION.md)，后续任务见 [HARDENING](HARDENING.md)。
+
+以下原评审保留当时的阈值、限制与拟议场景；勿用作 1.0.0 当前规则或实测指标，当前协议见 [API](API.md)。
 
 ## 1. Decision summary
 
@@ -200,7 +208,7 @@ Suggested operational workflow:
 
 ## 9. Non-goals and handoff
 
-- This independent review writes only `docs/FALSE_POSITIVES.md`; other working-tree modifications belong to concurrent workstreams. No detection rule, agent, controller, schema, UI, configuration, deployment, production state or existing test code was changed by this review. The detection-agent implementation and enforcement changes are separate workstreams.
+- The original v0.8.0 review was documentation only. Its findings and the 1.0.0 notes above do not stand in for enforcement implementation changes or their release and production validation.
 - No production access, active network scans, real destination probing (including testing if a proxy is open), public IP/reputation lookups of tenant addresses, packet capture, credential testing, application payload inspection, TLS decryption, guest commands, or invasive host/nested-namespace traversal. No instructions to operate an abuse workload; fixtures represent observations only.
 - No promise to detect all malicious behavior, prove reachability/authentication/intent, identify real users behind NAT, infer content from encryption, certify unused ports safe, or establish a causal relationship between overlapping anonymous clue windows. No new exemption based purely on process names, commonly used ports, geography, ASN, or CDN ownership.
 - No external model authorization or automatic punishment based on prompt severity, aggregate alert counts, or unreviewed confidence. No expansion of collection scope by default to reduce false negatives.

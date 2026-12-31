@@ -1453,6 +1453,39 @@ dialog:has(.detail-scroll) {
 @media (max-width: 390px) { .management-plan-fields { grid-template-columns: minmax(0,1fr); } }
 @media (max-width: 650px) { .management-health-grid { grid-template-columns: minmax(0, 1fr); } }
 .instance-display-toolbar { margin-block: 10px; }
+/* Independent data page: preserve form DOM across dashboard polling. */
+#data-page { display: grid; gap: 20px; min-width: 0; }
+#data-page .card { display: grid; gap: 12px; min-width: 0; }
+#data-page h3 { margin: 6px 0 0; font-size: 15px; font-weight: 600; }
+.data-notes p, .data-preview-summary { overflow-wrap: anywhere; }
+.data-actions { flex-wrap: wrap; gap: 8px; }
+.data-form { display: grid; gap: 12px; min-width: 0; }
+.data-form > button { justify-self: start; }
+.data-form label { display: grid; gap: 5px; min-width: 0; }
+.data-form input, .data-form select { width: 100%; min-width: 0; }
+.data-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 12px; }
+.data-form fieldset { display: grid; gap: 12px; min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 9px; }
+.data-form fieldset:disabled { opacity: .6; }
+.data-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-block: 12px; }
+.data-metrics > div { display: grid; align-content: start; gap: 5px; min-width: 0; padding: 12px; background: var(--bg); border-radius: 9px; }
+.data-metrics strong { font-size: 23px; overflow-wrap: anywhere; }
+.data-table-wrap { max-width: 100%; overflow: auto; margin-block: 10px; }
+.data-table-wrap table { width: 100%; }
+.data-table-wrap td:first-child, .data-table-wrap th:first-child { white-space: normal; overflow-wrap: anywhere; }
+.data-node-list { display: grid; gap: 8px; }
+.data-node-list details { min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; }
+.data-node-list summary { cursor: pointer; overflow-wrap: anywhere; }
+.data-estimate-note summary { cursor: pointer; color: var(--dim); }
+.data-estimate-note p { margin-top: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.data-preview-summary { display: grid; gap: 12px; padding: 12px; background: var(--bg); border-radius: 9px; }
+.data-counts { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,160px),1fr)); gap: 10px; margin: 0; }
+.data-counts dt { color: var(--dim); font-size: 13px; }
+.data-counts dd { margin: 2px 0 0; font-weight: 600; }
+.data-skipped ul { margin-block: 5px 0; padding-left: 22px; }
+#data-retention { display: grid; gap: 18px; }
+#data-clean-status:empty, #data-policy-status:empty { display: none; }
+@media (max-width: 730px) { nav button { flex: 1 1 0; width: auto; min-width: 0; } }
+@media (max-width: 480px) { .data-metrics { grid-template-columns: minmax(0, 1fr); } }
 .instance-column-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; border: 1px solid var(--line); border-radius: 8px; padding: 12px; min-width: 0; }
 .instance-column-options legend { padding-inline: 4px; }
 #modal .instance-column-options label { display: flex; gap: 8px; align-items: center; min-width: 0; overflow-wrap: anywhere; }

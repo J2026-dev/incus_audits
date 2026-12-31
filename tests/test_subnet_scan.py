@@ -46,6 +46,17 @@ class Sampling(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        # Model Linux procfs namespace links without creating symlinks on Windows.
+        self.namespaces = {self.root / str(pid) / 'ns' / 'net': f'net:[{ns}]'
+                           for pid, ns in ((1, 100), (33, 133), (44, 144))}
+
+        def readlink(path):
+            if path not in self.namespaces:
+                raise FileNotFoundError(path)
+            return self.namespaces[path]
+
+        mock_os = self.enterContext(patch.object(agent, 'os', wraps=agent.os))
+        mock_os.readlink.side_effect = readlink
         self.sampler = agent.Sampler(proc_root=self.root)
         self.item = instance()
 
@@ -129,6 +140,20 @@ class Sampling(unittest.TestCase):
         self.item['state']['status'] = 'Stopped'
         self.assertNotIn('subnet_scan', self.sampler.measure([self.item], None, 126)[0])
         self.assertEqual(self.sampler.scan_previous, {})
+
+    def test_scan_requires_known_distinct_network_namespaces(self):
+        host_path = self.root / '1' / 'ns' / 'net'
+        container_path = self.root / '33' / 'ns' / 'net'
+        for host_ns, container_ns in ((None, 'net:[133]'), ('net:[100]', None),
+                                      ('net:[100]', 'net:[100]')):
+            with self.subTest(host_ns=host_ns, container_ns=container_ns):
+                for path, ns in ((host_path, host_ns), (container_path, container_ns)):
+                    if ns is None:
+                        self.namespaces.pop(path, None)
+                    else:
+                        self.namespaces[path] = ns
+                self.assertNotIn('subnet_scan', self.sample(endpoints(1, 3), 1))
+                self.assertEqual(self.sampler.scan_previous, {})
 
     def test_node_budget_and_known_shared_pid(self):
         other = instance(44, 'other')

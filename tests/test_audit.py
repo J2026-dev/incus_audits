@@ -253,7 +253,7 @@ class Store(unittest.TestCase):
             s.enroll(db, s.issue(db, 'other'))
             for node in (1,2):
                 for ts in (3599,3600,7199,7200):
-                    db.execute("INSERT INTO samples VALUES(?,?, 'p/c','{}')", (ts, node))
+                    db.execute("INSERT INTO samples(ts,node,target,metrics) VALUES(?,?, 'p/c','{}')", (ts, node))
                 for ts in (0,3600,7200):
                     db.execute('INSERT INTO hourly VALUES(?,?,0,0,0)', (ts,node))
                 db.execute('INSERT INTO reports(ts,node) VALUES(4000,?)', (node,))

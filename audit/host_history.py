@@ -52,7 +52,8 @@ def history(db, data):
     s.require(hours in STEPS)
     node = db.execute('SELECT interval,host_epoch FROM nodes WHERE id=?', (ident,)).fetchone()
     s.require(node, '节点已撤销')
-    retention = s.settings(db)['raw_hours']
+    from . import data_retention
+    retention = data_retention.effective(db, ident)['raw_hours']
     end = s.now() + 1  # exclusive, includes a sample at the current second
     start = end - min(hours, retention) * 3600
     step = STEPS[hours]

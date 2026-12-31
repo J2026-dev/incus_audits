@@ -23,7 +23,7 @@ from agent_inspection import InspectionError, collect as collect_inspection
 from agent_storage import StorageSampler, STANDARD_SOCKETS, with_host_capacity
 from backup_status import validate_backup_status
 
-VERSION = '0.12.0'
+VERSION = '1.0.0'
 TCP_ID_LIMIT = 10000
 TCP_BASELINE_LIMIT = 100000
 SCAN_WINDOW_SECONDS = 120
@@ -892,6 +892,33 @@ def inspection_result(sock, task, allow_inspection, rows, proc_root):
     return result
 
 
+def complete_inventory(info, entries, rows):
+    try:
+        env = info['environment']
+        if (info.get('auth') != 'trusted' or env.get('server') != 'incus' or
+                type(env.get('server_clustered')) is not bool or not isinstance(entries, list) or
+                not isinstance(rows, list)):
+            return False
+        member = env.get('server_name') if env['server_clustered'] else None
+        if env['server_clustered'] and not valid_name(member):
+            return False
+        local = []
+        for item in entries:
+            if not isinstance(item, dict) or item.get('type') not in ('container', 'virtual-machine'):
+                return False
+            if member is not None and not valid_name(item.get('location')):
+                return False
+            if item['type'] == 'container' and (member is None or item['location'] == member):
+                project = item.get('project') or 'default'
+                if not valid_name(project) or not valid_name(item.get('name')):
+                    return False
+                local.append((project, item['name']))
+        actual = [(item['project'], item['name']) for item in rows]
+        return len(local) == len(set(local)) == len(actual) and set(actual) == set(local)
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
 class Sampler:
     def __init__(self, sock=SOCKET, connections=True, proc_root=Path('/proc'), storage=None):
         self.proc_root = proc_root
@@ -906,8 +933,10 @@ class Sampler:
         self.sampled = None
         self.storage = storage
         self.storage_snapshot = None
+        self.inventory_complete = False
 
     def collect(self):
+        self.inventory_complete = False
         info = incus_get('/1.0', self.sock)
         env = info['environment']
         member = env['server_name'] if env.get('server_clustered') else None
@@ -927,6 +956,12 @@ class Sampler:
         at = time.monotonic()
         self.sampled = int(time.time())
         rows = self.measure(entries, member, at)
+        # Only a successful trusted all-projects enumeration can justify
+        # absence-based history cleanup. A substitute/legacy collector, an
+        # ambiguous cluster member or malformed inventory must never assert it.
+        # Cluster-local rows cannot distinguish removal from a member migration.
+        self.inventory_complete = (env.get('server_clustered') is False and
+                                   complete_inventory(info, entries, rows))
         if self.storage is not None:
             self.storage_snapshot = self.storage.collect(entries, member, info, self.sampled)
         return rows
@@ -962,8 +997,10 @@ class Sampler:
             net = net_ids.get(pid)
             isolated = (status != 'Running' or (type(pid) is int and pid > 1 and pid_counts[pid] == 1 and
                         (net is None or (net != host_net and net_counts[net] == 1))))
+            auto_isolated = (status == 'Stopped' or status == 'Running' and isolated and
+                             net is not None and host_net is not None and net != host_net)
             row['auto_ban_capable'] = bool(self.allow_auto_ban is True and row['ban_capable'] and
-                                            isolated and auto_network_eligible(item))
+                                            auto_isolated and auto_network_eligible(item))
             row['inspect_capable'] = bool(self.allow_inspection is True and self.inspection_available and
                                           status == 'Running' and instance_uuid(item) is not None and
                                           valid_name(name) and valid_name(project))
@@ -990,7 +1027,7 @@ class Sampler:
                 row['incarnation'] = hashlib.sha256(json.dumps((uuid, pid, started, birth, net)).encode()).hexdigest()
             # Same namespace/PID safeguards as the ordinary isolation estimate;
             # do not attribute known shared or raw-LXC network traffic to a tenant.
-            scan_targets = [] if (incarnation_known and isolated and scan_budget > 0 and
+            scan_targets = [] if (incarnation_known and auto_isolated and scan_budget > 0 and
                                   auto_network_eligible(item)) else None
             if self.connections and isolated:
                 row.update(tcp_profile(pid, self.proc_root, self.record_peers, identities, scan_targets))
@@ -1335,6 +1372,8 @@ def run(sampler, host, config, once=False, *, config_path=None):
                 sampler.sampled = None
             if hasattr(sampler, 'storage_snapshot'):
                 sampler.storage_snapshot = None
+            if hasattr(sampler, 'inventory_complete'):
+                sampler.inventory_complete = False
             rows = sampler.collect()
             sampled = getattr(sampler, 'sampled', None)
             if type(sampled) is not int:
@@ -1344,8 +1383,10 @@ def run(sampler, host, config, once=False, *, config_path=None):
             publication = read_backup_publication(config_path, config)
             if publication is not None:
                 metrics['backup_status'] = publication
-            result = post(config['url'], '/api/v1/report', config['token'], dict(
-                instances=rows, sampled=sampled, version=VERSION, arch=platform.machine(), host=metrics))
+            payload = dict(instances=rows, sampled=sampled, version=VERSION, arch=platform.machine(), host=metrics)
+            if getattr(sampler, 'inventory_complete', False) is True:
+                payload['inventory_complete'] = True
+            result = post(config['url'], '/api/v1/report', config['token'], payload)
             # Only the authenticated, successfully returned report can supply a
             # command. Disabled agents acknowledge denial without touching Incus.
             if not isinstance(result, dict):

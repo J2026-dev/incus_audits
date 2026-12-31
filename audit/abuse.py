@@ -744,10 +744,27 @@ def reconcile(db, ts, node=None):
             notify(db,case,case['node_name'] or '未知节点',status,case['snapshot'],error)
 
 
+def history_guard(ts):
+    """Keep reservations, active reviews and the full safety-budget horizon.
+
+    Case rows may be the only remaining evidence after restoring an archive
+    without command rows, so a history purge must not replenish the budget.
+    Only append this constant predicate to queries against abuse_cases.
+    """
+    terminal = "('succeeded','failed','expired','cancelled','suppressed')"
+    cutoff = ts - NODE_DAILY_WINDOW
+    return (f" AND status IN {terminal} AND ai_status NOT IN ('pending','running')"
+            " AND (status='suppressed' OR (created<=? AND finished<=?))"
+            ' AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.id=abuse_cases.id AND '
+            "(c.status='pending' OR (c.status='expired' AND c.delivered IS NOT NULL AND c.expires+?>?)))",
+            (cutoff, cutoff, control.ACK_GRACE, ts))
+
+
 def maintain(db, ts, retention_days):
     reconcile(db, ts)
     db.execute('DELETE FROM abuse_observations WHERE sampled<?', (ts - MAX_WINDOW * 60 - 120,))
-    db.execute('DELETE FROM abuse_cases WHERE finished<?', (ts - retention_days * 86400,))
+    guard, args = history_guard(ts)
+    db.execute('DELETE FROM abuse_cases WHERE finished<?' + guard, (ts - retention_days * 86400, *args))
 
 
 def enrich(db, nodes):

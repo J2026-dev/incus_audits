@@ -1,5 +1,6 @@
 import { api, onUnauthorized } from "./api.js";
 import {createManagementViews} from "./management.js";
+import {createDataViews} from "./data.js";
 import {INSTANCE_COLUMNS, INSTANCE_SORT_KEYS, defaultPreferences, normalizePreferences,
   loadPreferences, savePreferences, clearPreferences} from "./preferences.js";
 
@@ -9,6 +10,7 @@ onUnauthorized(() => {
   ++seq;
   state = null;
   dashboardReady = false;
+  dataViews.dispose();
   resetHostHistory();
   resetPoolHistory();
   preferenceScope = null;
@@ -45,6 +47,7 @@ const paths = {
   audit:
     "M10 2q0 8-8 9 8 1 8 10 1-9 9-10-8-1-9-9ZM19 2v5M16.5 4.5h5M19 16v6M16 19h6",
   settings: "M4 7h4M12 7h8M4 17h8M16 17h4M8 4h4v6H8zM12 14h4v6h-4z",
+  data: "M3 6c0-4 18-4 18 0s-18 4-18 0Zm0 0v6c0 4 18 4 18 0V6M3 12v6c0 4 18 4 18 0v-6",
   traffic: "M7 21V3L2 8M7 3l5 5M17 3v18l5-5M17 21l-5-5",
   plus: "M4 12h16M12 4v16",
   save: "M5 3h12l4 4v14H3V3h2ZM7 3v6h10V3M7 21v-8h10v8",
@@ -60,6 +63,7 @@ const pages = {
   events: "风险中心",
   agents: "Agent 管理",
   audit: "AI 审计",
+  data: "数据与清理",
   settings: "系统设置",
 };
 const mobile = {
@@ -68,6 +72,7 @@ const mobile = {
   events: "风险",
   agents: "节点",
   audit: "审计",
+  data: "数据",
   settings: "设置",
 };
 const levels = { process: "进程快照", snapshot: "指标快照（旧版）", hour: "1 小时趋势", day: "24 小时复核" };
@@ -116,6 +121,7 @@ const actionPermissions = {
   backupPlans: "backup", backupPlanRefresh: "backup", backupPlanBack: "backup", backupPlanCreate: "backup",
   backupPlanEdit: "backup", backupPlanDisable: "backup", backupPlanDelete: "backup", backupPlanHistory: "backup",
   purge: "data", policyPage: "settings",
+  dataRefresh: "data", dataRetentionRefresh: "data", dataNodeReload: "data",
   loadAI: SUPERUSER, integration: SUPERUSER, disableIntegration: SUPERUSER,
   operations: SUPERUSER, administrators: SUPERUSER, createAdministrator: SUPERUSER, editAdministrator: SUPERUSER, deleteAdministrator: SUPERUSER,
 };
@@ -124,6 +130,8 @@ const formPermissions = {
   "maintenance-form": "nodes", "instance-meta-form": "nodes", review: "audit",
   "container-control-form": "control", "abuse-policy-form": "control", "remote-backup-form": "backup",
   policies: "settings", config: "settings", purge: "data",
+  "data-preview-form": "data", "data-clean-form": "data",
+  "data-global-policy-form": SUPERUSER, "data-node-policy-form": "data",
   integration: SUPERUSER, "ai-integration": SUPERUSER, "administrator-form": SUPERUSER,
 };
 const hasPermission = (permission, dashboard = state) => {
@@ -284,7 +292,7 @@ async function refresh() {
 }
 function render() {
   syncInstancePreferences();
-  if (page === "audit" && !hasPermission("audit")) {
+  if (["audit", "data"].includes(page) && !hasPermission(page)) {
     page = "overview";
     history.replaceState(null, "", "#overview");
   }
@@ -296,6 +304,7 @@ function render() {
   account.title = account.textContent;
   $("nav").innerHTML = Object.entries(pages)
     .filter(([key]) => key !== "audit" || hasPermission("audit"))
+    .filter(([key]) => key !== "data" || hasPermission("data"))
     .map(([k, v]) =>
       btn(
         icon(k, 21) +
@@ -319,15 +328,19 @@ function render() {
   else if (hostHistoryRequest && !hostHistoryCurrent(hostHistoryRequest)) hostHistoryRequest = null;
   if (!selectedHistoryPool()) resetPoolHistory();
   else if (poolHistoryRequest && !poolHistoryCurrent(poolHistoryRequest)) poolHistoryRequest = null;
-  $("main").innerHTML = { overview, nodes, events, agents, audit, settings }[
-    page
-  ]();
+  if (page === "data") dataViews.mount($("main"));
+  else {
+    dataViews.dispose();
+    $("main").replaceChildren();
+    $("main").innerHTML = { overview, nodes, events, agents, audit, settings }[page]();
+  }
   if (page === "settings" && hasPermission(SUPERUSER)) loadAIIntegration();
   if (page === "nodes" && hostHistoryOpen && !hostHistoryRequest) loadHostHistory();
   if (poolHistorySelection && !poolHistoryRequest) loadPoolHistory();
 }
 function go(key) {
   if (!Object.hasOwn(pages, key)) return;
+  if (key === "data" && !hasPermission("data")) throw permissionDenied();
   page = key;
   location.hash = key;
   render();
@@ -335,8 +348,13 @@ function go(key) {
   window.scrollTo(0, 0);
 }
 window.onhashchange = () => {
-  if (state && page !== location.hash.slice(1))
-    go(location.hash.slice(1) || "overview");
+  if (state && page !== location.hash.slice(1)) {
+    const next = location.hash.slice(1) || "overview";
+    if (next === "data" && !hasPermission("data")) {
+      history.replaceState(null, "", "#overview");
+      go("overview");
+    } else go(next);
+  }
 };
 function stat(id, label, value, sub) {
   return `<section class="card stat"><div class="metric"><i>${icon(id, 19)}</i>${label}</div><strong>${value}</strong><small>${sub}</small></section>`;
@@ -1156,6 +1174,9 @@ function showDetail(title, subtitle, body, options) {
 const managementViews = createManagementViews({api, showDetail, hasPermission, getState:() => state,
   escapeHTML:esc, formatDate:date, formatBytes:bytes,
   renderBackupSummary:(row, options) => remoteBackupSummary(row, {...options, historical:true})});
+const dataViews = createDataViews({api, hasPermission, getState:() => state,
+  isActive:() => page === "data" && location.hash === "#data",
+  escapeHTML:esc, formatDate:date, formatBytes:bytes});
 const cdnNames = {cloudflare:"Cloudflare", fastly:"Fastly", cloudfront:"Amazon CloudFront", akamai:"Akamai"};
 const cdnLabel = loc => cdnNames[loc.cdn] || loc.cdn;
 const regions = typeof Intl.DisplayNames === "function" ? new Intl.DisplayNames(["zh-CN"], {type:"region"}) : null;
@@ -2692,7 +2713,7 @@ function manageStorage() {
   form.requestSubmit();
 }
 function systemSettings(c) {
-  return policyPanel(c) + `<section class="card">${head("告警阈值与保留策略")}<form id="config"><div class="fields">${Object.entries(fields)
+  return policyPanel(c) + `<section class="card">${head("告警阈值与备份设置")}<form id="config"><div class="fields">${Object.entries(fields).filter(([k]) => !["raw_hours", "trend_days", "event_days"].includes(k))
     .map(([k, v]) => `<label>${v}<input type="number" required name="${k}" value="${c[k]}" min="${k === "backup_hours" ? 0 : 1}" ${k === "subnet_scan" ? 'max="256"' : ""}></label>`).join("")}
     </div><div class="row line"><p>套餐占用取可识别的 CPU、单网卡上下行配额占用中的最大值。</p><div class="spacer"></div><button class="primary">保存设置</button></div></form></section>`;
 }
@@ -2708,7 +2729,7 @@ function dataSettings(c) {
   return `<section class="card">${head("数据管理")}
     ${canBackup ? `<div class="row line"><div><b>上传一致性快照</b><small>上次成功：${c.backup_ts ? date(c.backup_ts) : "暂无记录"}</small>${state.services.dav ? "" : '<small>尚未配置 WebDAV，需由全权管理员配置。</small>'}</div><div class="spacer"></div>${state.services.dav ? btn("立即备份", "backup") : btn("配置 WebDAV", "integration", "dav")}</div>
       <div class="row line"><div><b>恢复数据库</b><small>本地备份与 WebDAV 归档的恢复步骤、换机与回退。</small></div><div class="spacer"></div>${btn("恢复指引", "restoreGuide")}</div>` : ""}
-    ${canManageData ? `<div class="row line"><div><b>历史数据管理</b><small>查看占用与记录数，按节点和时间范围预览后清理。</small></div><div class="spacer"></div>${btn("查看与清理", "purge")}</div>` : ""}</section>`;
+    ${canManageData ? `<div class="row line"><div><b>数据与清理</b><small>独立查看主控库占用、预览清理范围与设置保留策略。</small></div><div class="spacer"></div>${btn("查看与清理", "purge")}</div>` : ""}</section>`;
 }
 function settings() {
   const c = state.settings, full = hasPermission(SUPERUSER);
@@ -2777,7 +2798,7 @@ async function loadOperations() {
   if (!hasPermission(SUPERUSER)) return;
   if (!$("#operation-records")) {
     showDetail("统一操作记录", "请求结果与 Agent 作业现态独立显示；排队、下发或领取不代表执行成功。",
-      `${btn(icon("refresh", 15) + " 刷新记录", "operations")}<small>统一操作记录独立保留 90 天，此处最多显示最近 100 条；计划删除不删除操作记录。操作者列为当次记录的账号，计划来源为历史标识，不代表计划目前仍启用或存在。</small><div id="operation-records"></div>`, {readOnly: true});
+      `${btn(icon("refresh", 15) + " 刷新记录", "operations")}<small>统一操作记录按主控数据保留策略独立保留，此处最多显示最近 100 条；计划删除不删除操作记录。操作者列为当次记录的账号，计划来源为历史标识，不代表计划目前仍启用或存在。</small><div id="operation-records"></div>`, {readOnly: true});
   }
   const panel = $("#operation-records"), button = $("#modal [data-action=operations]");
   const active = () => modal.open && panel.isConnected && hasPermission(SUPERUSER);
@@ -2940,6 +2961,7 @@ document.addEventListener("click", async (e) => {
   const n = state.nodes.find((n) => n.id === +id);
   try {
     if (!hasPermission(actionPermissions[action])) throw permissionDenied();
+    if (await dataViews.handleAction(action, b)) return;
     if (await managementViews.handleAction(action, id || "")) return;
     switch (action) {
       case "instanceDisplay":
@@ -3129,7 +3151,7 @@ document.addEventListener("click", async (e) => {
         restoreGuide();
         return;
       case "purge":
-        manageStorage();
+        go("data");
         return;
       case "ack":
         await api("ack", { id: +id });
@@ -3166,6 +3188,7 @@ document.addEventListener("submit", async (e) => {
   const f = e.target, formId = f.getAttribute("id");
   if (f.inert || (formId !== "sign" && !state)) return;
   if (!hasPermission(formPermissions[formId])) return failure(permissionDenied());
+  if (dataViews.handlesForm(formId)) return dataViews.handleSubmit(f, e.submitter);
   if (formId === "administrator-form") return submitAdministrator(f);
   if (formId === "instance-display-form") return saveInstanceDisplay(f);
   if (formId === "remote-backup-form") return submitRemoteBackup(f);
@@ -3232,6 +3255,7 @@ document.addEventListener("submit", async (e) => {
   }
 });
 document.addEventListener("input", (e) => {
+  if (dataViews.handleInput(e)) return;
   if (e.target.id === "search") {
     query = e.target.value;
     $("#instances").innerHTML = instances();
@@ -3243,6 +3267,7 @@ document.addEventListener("input", (e) => {
   }
 });
 document.addEventListener("change", (e) => {
+  if (dataViews.handleChange(e)) return;
   if (managementViews.handleChange(e)) return;
   const { id, value } = e.target;
   if (id === "night") {

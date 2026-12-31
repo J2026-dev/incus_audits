@@ -127,16 +127,24 @@ class HostHistory(unittest.TestCase):
                                                        first=self.ts, last=self.ts))
 
     def test_history_uses_one_sample_stream(self):
+        self.push(dict(cpu=99))
+        self.ts += 3600
         self.push(dict(cpu=7))
+        with s.connect(self.path, True) as db:
+            db.execute('INSERT INTO node_retention(node,raw_hours,trend_days,event_days) VALUES(?,?,?,?)',
+                       (1, 1, 7, 30))
         with s.connect(self.path) as db:
             streamed = Mock(wraps=db)
             # Iterator only: streaming must not depend on cursor.fetchall().
             streamed.stream = Mock(side_effect=lambda sql, args: iter(db.execute(sql, args)))
-            data = host_history.history(streamed, dict(node=1, hours=1))
+            data = host_history.history(streamed, dict(node=1, hours=6))
             streamed.stream.assert_called_once()
-            self.assertEqual(streamed.execute.call_count, 2)  # node and settings only
+            self.assertIn('FROM host_samples', streamed.stream.call_args.args[0])
+            self.assertEqual(streamed.execute.call_count, 2)  # node and effective retention
             self.assertTrue(all('host_samples' not in call.args[0]
                                 for call in streamed.execute.call_args_list))
+        self.assertEqual(data['retention'], 1)
+        self.assertEqual(data['samples'], 1)
         self.assertEqual(data['summary']['cpu'], dict(count=1, mean=7, min=7, max=7,
                                                      first=self.ts, last=self.ts))
 

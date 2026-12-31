@@ -86,7 +86,8 @@ def history(db, data):
     s.require(node, '节点已撤销')
     catalog = db.execute('SELECT * FROM pool_series WHERE node=? AND epoch=? AND pool=?',
                          (ident, node['host_epoch'], pool)).fetchone()
-    retention = s.settings(db)['raw_hours']
+    from . import data_retention
+    retention = data_retention.effective(db, ident)['raw_hours']
     ts = s.now()
     end, start, step = ts + 1, ts + 1 - min(hours, retention) * 3600, host_history.STEPS[hours]
     first = start // step * step

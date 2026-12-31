@@ -20,6 +20,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from audit import administrators, operations, abuse, control, inspection, storage, host_history, pool_history, maintenance, instance_meta, remote_backup, remote_restore, backup_schedules, health, store as s
+from audit import data_cleanup, data_retention
 from audit.database import dump_postgres
 from audit.services import evidence, telegram_command
 from test_pool_history import pool, storage as pool_storage
@@ -29,9 +30,11 @@ from backup_status import TIMELINE_PHASES
 
 EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations',
              'backup_latest', 'maintenance_holds', 'remote_backup_workers', 'remote_backup_jobs',
-             'remote_restore_workers', 'remote_restore_jobs', 'backup_schedules', 'backup_schedule_slots')
+             'remote_restore_workers', 'remote_restore_jobs', 'backup_schedules', 'backup_schedule_slots',
+             'data_inventory_state', 'data_retention_runs')
 TABLES = ('pairing', 'nodes', 'host_snapshot', 'host_samples', 'pool_samples', 'pool_series', 'samples', 'hourly', 'events',
-          'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases', 'remote_backup_workers', 'remote_backup_jobs', 'remote_restore_workers', 'remote_restore_jobs', 'backup_schedule_slots', 'backup_schedules', 'administrators', 'operations')
+          'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases', 'remote_backup_workers', 'remote_backup_jobs', 'remote_restore_workers', 'remote_restore_jobs', 'backup_schedule_slots', 'backup_schedules', 'administrators', 'operations',
+          'data_inventory_state', 'node_retention', 'data_retention_runs')
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy' / 'iaudit'
 
 
@@ -47,6 +50,9 @@ def seed_new_runtime(db, ts):
                (plan, 2, 'test-generation', 'p/ct', uuid, 'old-owner', 1, 'daily', None, 1, 0, 10, 0, ts, ts, ts + 60, ts))
     db.execute('INSERT INTO backup_schedule_slots(plan,slot,cycle,observed,outcome,job) VALUES(?,?,?,?,?,?)',
                (plan, ts, 'daily:fixture', ts, 'queued', source))
+    sampled = db.execute('SELECT sampled FROM nodes WHERE id=1').fetchone()[0]
+    data_cleanup.capture(db, 1, sampled, True)
+    db.execute('INSERT INTO data_retention_runs(scope_node,utc_day) VALUES(?,?)', (1, ts // 86400))
 
 
 def deploy_args(tool, flag):
@@ -58,6 +64,43 @@ def deploy_args(tool, flag):
         raise AssertionError(f'Expected one deployment {tool} command with {flag}')
     args = lines[0][lines[0].index(tool) + 1:]
     return args[:next((i for i, arg in enumerate(args) if arg in ('<', '>')), len(args))]
+
+
+def deploy_restore_sections():
+    """Extract only the restore policy and post-confirmation branch for mocked Bash."""
+    lines = DEPLOY.read_text(encoding='utf-8').splitlines()
+    branch = next(i for i, line in enumerate(lines) if line.strip() == 'restore)')
+    probe = next(i for i in range(branch, len(lines)) if lines[i].lstrip().startswith('archive_toc='))
+    confirm = next(i for i in range(probe, len(lines)) if lines[i].lstrip().startswith('read -rp '))
+    stop = next(i for i in range(confirm, len(lines)) if lines[i].strip() == '"${dc[@]}" stop api')
+    end = next(i for i in range(stop, len(lines)) if lines[i].strip() == 'esac;;')
+    return '\n'.join(lines[probe:confirm]), '\n'.join(lines[stop:end])
+
+
+def deploy_cleanup_sql(archive):
+    """Expand the real fixed SQL fragments using a real archive TOC, without Docker."""
+    probe, body = deploy_restore_sections()
+    cleanup = next(line.strip() for line in body.splitlines() if ' postgres psql ' in line)
+    toc = subprocess.run(['pg_restore', '--list', str(archive)], capture_output=True, check=True, timeout=60)
+    script = r'''set -euo pipefail
+file=$1
+fake_dc() {
+    case "$*" in
+        'exec -T postgres pg_restore --list') cat;;
+        'exec -T postgres psql '*) [[ ${@: -2:1} == -c ]]; printf '%s\n' "${@: -1}";;
+        *) return 99;;
+    esac
+}
+dc=(fake_dc)
+''' + probe + '\n' + cleanup.removesuffix(' >/dev/null')
+    # Git Bash does not provide /dev/stdin redirection for a Python pipe.
+    # Feed the genuine archive listing through a portable temporary file.
+    with tempfile.TemporaryDirectory() as tmp:
+        toc_file = Path(tmp) / 'archive.toc'
+        toc_file.write_bytes(toc.stdout)
+        result = subprocess.run([shutil.which('bash'), '-c', script, '--', toc_file.as_posix()],
+                                capture_output=True, check=True, timeout=15)
+    return result.stdout.decode('utf-8').strip()
 
 
 def disposable_db_args(args, dbname):
@@ -107,7 +150,8 @@ class PostgreSQLBackupUnit(unittest.TestCase):
             self.assertIn(flag, args)
         cleanup = deploy_args('psql', 'public.commands')
         self.assertIn('ON_ERROR_STOP=1', cleanup)
-        for table in ('abuse_observations', 'backup_latest', 'maintenance_holds', 'remote_backup_workers', 'remote_backup_jobs'):
+        for table in ('abuse_observations', 'backup_latest', 'maintenance_holds', 'remote_backup_workers',
+                      'remote_backup_jobs', 'data_inventory_state', 'data_retention_runs'):
             self.assertIn(f'public.{table}', cleanup[cleanup.index('-c') + 1])
         self.assertIn('UPDATE public.abuse_policies SET enabled=0', cleanup[cleanup.index('-c') + 1])
 
@@ -116,11 +160,7 @@ class PostgreSQLBackupUnit(unittest.TestCase):
     def test_deploy_restore_fail_closed(self):
         # Run only the restore branch after confirmation, with fake compose and
         # backup functions. No root, Docker, database, files or services needed.
-        lines = DEPLOY.read_text(encoding='utf-8').splitlines()
-        branch = next(i for i, line in enumerate(lines) if line.strip() == 'restore)')
-        start = next(i for i in range(branch, len(lines)) if lines[i].strip() == '"${dc[@]}" stop api')
-        end = next(i for i in range(start, len(lines)) if lines[i].strip() == 'esac;;')
-        body = '\n'.join(lines[start:end])
+        probe, body = deploy_restore_sections()
         script = r'''set -euo pipefail
 failure=$1
 file=/dev/null
@@ -132,6 +172,7 @@ fake_dc() {
     case "$*" in
         'stop api') step stop;;
         'start api') step start;;
+        'exec -T postgres pg_restore --list') step list;;
         'exec -T postgres pg_restore '*) step restore;;
         'exec -T postgres psql '*) step cleanup;;
         *) return 99;;
@@ -141,16 +182,17 @@ fake_backup() { [[ $* == backup ]] && step backup; }
 dc=(fake_dc)
 case restore in
     restore)
-''' + body + '\nesac\n'
+''' + probe + '\n' + body + '\nesac\n'
         for failure, expected in (
-            ('backup', ['stop', 'backup']),
-            ('restore', ['stop', 'backup', 'restore']),
-            ('cleanup', ['stop', 'backup', 'restore', 'cleanup']),
-            ('none', ['stop', 'backup', 'restore', 'cleanup', 'start']),
+            ('list', ['list']),
+            ('backup', ['list', 'stop', 'backup']),
+            ('restore', ['list', 'stop', 'backup', 'restore']),
+            ('cleanup', ['list', 'stop', 'backup', 'restore', 'cleanup']),
+            ('none', ['list', 'stop', 'backup', 'restore', 'cleanup', 'start']),
         ):
             with self.subTest(failure=failure):
                 result = subprocess.run([shutil.which('bash'), '-c', script, 'fake_backup', failure],
-                                        capture_output=True, text=True, encoding='utf-8', timeout=10)
+                                        capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10)
                 steps = [line.removeprefix('STEP ') for line in result.stderr.splitlines()
                          if line.startswith('STEP ')]
                 self.assertEqual(steps, expected, result.stderr)
@@ -204,9 +246,20 @@ class PostgreSQL(unittest.TestCase):
             db.execute('ALTER TABLE remote_backup_jobs DROP COLUMN timeline')
             db.execute('ALTER TABLE remote_backup_jobs DROP COLUMN progress')
             db.execute('ALTER TABLE remote_backup_jobs DROP COLUMN progress_at')
+            for table in ('samples', 'events', 'reports'):
+                db.execute(f'ALTER TABLE {table} DROP COLUMN host_epoch')
+            db.execute("INSERT INTO samples(ts,node,target,metrics) VALUES(?,1,'legacy/ct','{}')", (self.ts,))
+            db.execute("INSERT INTO events(id,node,target) VALUES(-1,1,'legacy/ct')")
+            db.execute("INSERT INTO reports(id,ts,target) VALUES(-1,?,'legacy/ct')", (self.ts,))
         s.init(None)
         with s.connect(None, True) as db:
             self.assertEqual(db.execute('SELECT current_database()').fetchone()[0], 'ia_test')
+            for table in ('samples', 'events', 'reports'):
+                with self.subTest(table=table):
+                    legacy = db.execute(f"SELECT host_epoch FROM {table} WHERE target='legacy/ct'").fetchone()
+                    self.assertIsNotNone(legacy)
+                    self.assertIsNone(legacy[0])
+                db.execute(f"DELETE FROM {table} WHERE target='legacy/ct'")
             self.assertEqual(s.dashboard(db)['nodes'], [], 'requires a fresh database')
             token = s.enroll(db,s.issue(db,'test'))
             s.issue(db,'pending')
@@ -344,7 +397,7 @@ class PostgreSQL(unittest.TestCase):
         self.request = dict(id=1, target='p/ct', confirm='p/ct', uuid=self.instance['uuid'], action='ban')
         self.report(self.instance)
 
-    def report(self, *instances, token=None, response=True, sampled=None):
+    def report(self, *instances, token=None, response=True, sampled=None, inventory_complete=None):
         token = token or self.token
         with s.connect(None, True) as db:
             if sampled is None:
@@ -354,8 +407,10 @@ class PostgreSQL(unittest.TestCase):
                 if previous and previous[0] is not None and self.ts <= previous[0]:
                     self.ts = previous[0] + 1
                 sampled = self.ts
-            return s.report(db, token, dict(instances=list(instances),
-                            version='test', arch='test', sampled=sampled), response=response)
+            payload = dict(instances=list(instances), version='test', arch='test', sampled=sampled)
+            if inventory_complete is not None:
+                payload['inventory_complete'] = inventory_complete
+            return s.report(db, token, payload, response=response)
 
     def enqueue(self, **changes):
         with s.connect(None, True) as db:
@@ -377,6 +432,272 @@ class PostgreSQL(unittest.TestCase):
     def maintain(self):
         with s.connect(None, True) as db:
             s.maintain(db)
+
+    def cleanup_preview(self, **changes):
+        with s.connect(None) as db:
+            return data_cleanup.preview(db, {'mode': 'history', 'node': 1, 'before': self.ts} | changes)
+
+    @staticmethod
+    def cleanup_payload(preview):
+        return {k: preview[k] for k in ('mode', 'node', 'start', 'before', 'counts', 'token')} | {
+            'confirm': '清除历史',
+        }
+
+    def cleanup_confirm(self, payload):
+        with s.connect(None, True) as db:
+            return data_cleanup.clean(db, payload)
+
+    def test_data_cleanup_signed_range_and_legacy_payload(self):
+        self.seed_control()
+        start, before = self.ts - 20, self.ts - 10
+        with s.connect(None, True) as db:
+            for ts in (start - 2, start, before - 1, before):
+                db.execute("INSERT INTO samples(ts,node,target,metrics) VALUES(?,1,'p/archive','{}')", (ts,))
+        legacy = self.cleanup_preview(before=before)
+        self.assertEqual(legacy['counts']['samples'], 3)
+        preview = self.cleanup_preview(start=start, before=before)
+        self.assertEqual((preview['start'], preview['before'], preview['first'], preview['last']),
+                         (start, before, start, before - 1))
+        self.assertEqual(preview['counts']['samples'], 2)
+        payload = self.cleanup_payload(preview)
+        # Changing the signed lower bound must fail even if the selected rows don't change.
+        with self.assertRaisesRegex(ValueError, '重新预览'):
+            self.cleanup_confirm(payload | {'start': start - 1})
+        with s.connect(None, True) as db:
+            db.execute("UPDATE samples SET metrics='24' WHERE node=1 AND ts=?", (start,))
+        # The PostgreSQL named cursor must detect an in-place change, not just row counts.
+        with self.assertRaisesRegex(ValueError, '重新预览'):
+            self.cleanup_confirm(payload)
+        preview = self.cleanup_preview(start=start, before=before)
+        self.assertEqual(self.cleanup_confirm(self.cleanup_payload(preview))['deleted'], preview['counts'])
+        legacy = self.cleanup_preview(before=before)
+        self.assertEqual(legacy['counts']['samples'], 1)
+        payload = self.cleanup_payload(legacy)
+        del payload['start']
+        self.assertEqual(self.cleanup_confirm(payload)['deleted'], legacy['counts'])
+        with s.connect(None) as db:
+            self.assertEqual([row[0] for row in db.execute("SELECT ts FROM samples WHERE target='p/archive'")],
+                             [before])
+
+    def test_data_cleanup_log_range_keeps_outside_rows_and_receipt(self):
+        start, before = self.ts - 20, self.ts - 10
+        with s.connect(None, True) as db:
+            for ts in (start - 1, start, before - 1, before):
+                db.execute("INSERT INTO logs(ts,action) VALUES(?,'fixture')", (ts,))
+                operations.record(db, ts, 'root', 'data/policy')
+        preview = self.cleanup_preview(mode='logs', node=0, start=start, before=before)
+        self.assertEqual(preview['counts'], {'logs': 2, 'operations': 2})
+        self.assertEqual(self.cleanup_confirm(self.cleanup_payload(preview))['deleted'], preview['counts'])
+        with s.connect(None) as db:
+            self.assertEqual([row[0] for row in db.execute('SELECT ts FROM logs ORDER BY ts')],
+                             [start - 1, before, self.ts])
+            self.assertEqual([row[0] for row in db.execute('SELECT ts FROM operations ORDER BY ts')],
+                             [start - 1, before])
+
+    def test_data_cleanup_rolls_back_actual_delete_count_mismatch(self):
+        self.seed_control()
+        old = self.ts - 100
+        with s.connect(None, True) as db:
+            db.execute("INSERT INTO samples(ts,node,target,metrics) VALUES(?,1,'p/archive','{}')", (old,))
+            db.execute("INSERT INTO host_samples VALUES(1,'archive',?,'{}')", (old,))
+        preview = self.cleanup_preview()
+        self.assertEqual((preview['counts']['samples'], preview['counts']['host_samples']), (1, 1))
+        # A real PostgreSQL BEFORE DELETE trigger suppresses one deletion after
+        # an earlier table was deleted; the outer transaction must roll back both.
+        with self.assertRaisesRegex(ValueError, '重新预览'), s.connect(None, True) as db:
+            db.execute('CREATE FUNCTION guard_archive() RETURNS trigger LANGUAGE plpgsql '
+                       'AS $$ BEGIN RETURN NULL; END; $$')
+            db.execute('CREATE TRIGGER guard_archive BEFORE DELETE ON host_samples '
+                       'FOR EACH ROW EXECUTE FUNCTION guard_archive()')
+            data_cleanup.clean(db, self.cleanup_payload(preview))
+        self.assertEqual(self.cleanup_preview()['counts'], preview['counts'])
+
+    def test_data_cleanup_orphans_require_current_complete_report(self):
+        self.seed_control()
+        first_report = self.ts
+        start = first_report - 10
+        with s.connect(None, True) as db:
+            epoch = db.execute('SELECT host_epoch FROM nodes WHERE id=1').fetchone()[0]
+            for ts in (start - 1, start):
+                db.execute("INSERT INTO samples(ts,node,target,metrics,host_epoch) VALUES(?,1,'p/absent','{}',?)",
+                           (ts, epoch))
+            db.execute("INSERT INTO samples(ts,node,target,metrics,host_epoch) VALUES(?,1,'p/ct','{}',?)",
+                       (start, epoch))
+            db.execute("INSERT INTO samples(ts,node,target,metrics) VALUES(?,2,'p/absent','{}')", (start,))
+        # A legacy report, and then a duplicate claiming completeness, cannot authorize deletion.
+        self.report(self.instance, sampled=first_report, inventory_complete=True)
+        skipped = self.cleanup_preview(mode='orphans', start=start)
+        self.assertEqual(skipped['counts']['samples'], 0)
+        self.assertEqual([row['node'] for row in skipped['skipped']], [1])
+        self.report(self.instance, inventory_complete=True)
+        accepted = self.cleanup_preview(mode='orphans', start=start)
+        self.assertEqual(accepted['skipped'], [])
+        self.assertEqual(accepted['counts']['samples'], 1)
+        # A newer incomplete heartbeat invalidates the preview rather than reusing the old flag.
+        self.report(self.instance, inventory_complete=False)
+        with self.assertRaisesRegex(ValueError, '重新预览'):
+            self.cleanup_confirm(self.cleanup_payload(accepted))
+        self.report(self.instance, inventory_complete=True)
+        accepted = self.cleanup_preview(mode='orphans', start=start)
+        self.assertEqual(self.cleanup_confirm(self.cleanup_payload(accepted))['deleted'], accepted['counts'])
+        with s.connect(None) as db:
+            self.assertEqual([(r['node'], r['ts']) for r in db.execute(
+                "SELECT node,ts FROM samples WHERE target='p/absent' ORDER BY node,ts")],
+                [(1, start - 1), (2, start)])
+            self.assertIsNotNone(db.execute("SELECT 1 FROM samples WHERE target='p/ct' AND ts=?", (start,)).fetchone())
+
+    def test_data_cleanup_orphans_protects_renamed_uuid(self):
+        self.seed_control()
+        self.report(self.instance, inventory_complete=True)
+        sampled = self.ts
+        old = sampled - 10
+        with s.connect(None, True) as db:
+            epoch = db.execute('SELECT host_epoch FROM nodes WHERE id=1').fetchone()[0]
+            for target, ident in (('p/old-name', self.instance['uuid'].upper()), ('p/gone', str(uuid4()))):
+                db.execute('INSERT INTO samples(ts,node,target,metrics,host_epoch) VALUES(?,?,?,?,?)',
+                           (old, 1, target, json.dumps({'uuid': ident}), epoch))
+                db.execute('INSERT INTO events(node,target,ended,uuid,host_epoch) VALUES(?,?,?,?,?)',
+                           (1, target, old, ident, epoch))
+            # A valid complete list only justifies deleting data before its sample time.
+            db.execute("INSERT INTO samples(ts,node,target,metrics,host_epoch) "
+                       "VALUES(?,1,'p/newer-than-inventory','{}',?)", (sampled, epoch))
+        self.ts += 5
+        preview = self.cleanup_preview(mode='orphans')
+        self.assertEqual(preview['skipped'], [])
+        self.assertEqual(preview['counts'], {'samples': 1, 'events': 1, 'reports': 0})
+        self.assertEqual(self.cleanup_confirm(self.cleanup_payload(preview))['deleted'], preview['counts'])
+        with s.connect(None) as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT target FROM samples WHERE target<>'p/ct' ORDER BY ts")],
+                             ['p/old-name', 'p/newer-than-inventory'])
+            self.assertEqual([r[0] for r in db.execute('SELECT target FROM events')], ['p/old-name'])
+
+    def test_data_cleanup_orphans_only_delete_current_host_epoch_after_rebind(self):
+        self.seed_control()
+        instance = dict(self.instance, name='retired', disk=100, disk_total=100)
+        target = 'p/retired'
+        self.report(instance, inventory_complete=True)
+        with s.connect(None, True) as db:
+            previous_epoch = db.execute('SELECT host_epoch FROM nodes WHERE id=1').fetchone()[0]
+            self.assertIsNotNone(previous_epoch)
+            db.execute('INSERT INTO reports(ts,node,target,host_epoch) VALUES(?,1,?,?)',
+                       (self.ts, target, previous_epoch))
+            # Legacy rows predate epoch stamping even though their node and target are known.
+            db.execute("INSERT INTO samples(ts,node,target,metrics) VALUES(?,1,?,'{}')", (self.ts, target))
+            db.execute('INSERT INTO events(node,target,ended) VALUES(1,?,?)', (target, self.ts))
+            db.execute('INSERT INTO reports(ts,node,target) VALUES(?,1,?)', (self.ts, target))
+            self.ts += 1
+            replacement = s.enroll(db, s.rebind(db, {'id': 1, 'confirm': 'node'}))
+
+        self.ts += 1
+        self.report(instance, token=replacement, inventory_complete=True)
+        with s.connect(None, True) as db:
+            current_epoch = db.execute('SELECT host_epoch FROM nodes WHERE id=1').fetchone()[0]
+            self.assertIsNotNone(current_epoch)
+            self.assertNotEqual(current_epoch, previous_epoch)
+            db.execute('INSERT INTO reports(ts,node,target,host_epoch) VALUES(?,1,?,?)',
+                       (self.ts, target, current_epoch))
+
+        # The first empty report closes the current incident. The next puts its
+        # end time strictly before the complete inventory's exclusive cutoff.
+        self.report(token=replacement, inventory_complete=True)
+        self.report(token=replacement, inventory_complete=True)
+        preview = self.cleanup_preview(mode='orphans')
+        self.assertEqual(preview['skipped'], [])
+        self.assertEqual(preview['counts'], {'samples': 1, 'events': 1, 'reports': 1})
+        self.assertEqual(self.cleanup_confirm(self.cleanup_payload(preview))['deleted'], preview['counts'])
+        with s.connect(None) as db:
+            for table in ('samples', 'events', 'reports'):
+                with self.subTest(table=table):
+                    self.assertCountEqual([r[0] for r in db.execute(
+                        f'SELECT host_epoch FROM {table} WHERE node=1 AND target=?', (target,))],
+                        [previous_epoch, None])
+
+    def test_data_retention_legacy_policy_cutoff_and_rebind(self):
+        self.seed_control()
+        override = {'raw_hours': 48, 'trend_days': 14, 'event_days': 45}
+        before = self.ts - 36 * 3600
+        with s.connect(None, True) as db:
+            policy = data_retention.configure(db, {'action': 'node', 'node': 1,
+                                                  'confirm': data_retention.CONFIRM, **override})
+            self.assertEqual(policy['global']['cleanup_minute'], -1)
+            self.assertEqual(policy['nodes'], [{'node': 1, **override, 'cleanup_minute': -1}])
+            for node in (1, 2, 999):
+                db.execute("INSERT INTO samples(ts,node,target,metrics) VALUES(?,?,'p/archive','{}')", (before, node))
+            for ts in (self.ts - 48 * 3600 - 1, self.ts - 48 * 3600):
+                db.execute("INSERT INTO samples(ts,node,target,metrics) VALUES(?,1,'p/boundary','{}')", (ts,))
+            self.assertEqual(db.execute("SELECT count(*) FROM samples WHERE target='p/archive'").fetchone()[0], 3)
+        self.maintain()
+        with s.connect(None, True) as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT node FROM samples WHERE target='p/archive'")], [1])
+            self.assertEqual([r[0] for r in db.execute("SELECT ts FROM samples WHERE target='p/boundary'")],
+                             [self.ts - 48 * 3600])
+            replacement = s.enroll(db, s.rebind(db, {'id': 1, 'confirm': 'node'}))
+            self.assertEqual(data_retention.listing(db, {})['nodes'], policy['nodes'])
+        self.report(token=replacement)
+        with s.connect(None, True) as db:
+            s.update_node(db, {'id': 1, 'confirm': 'node'})
+            self.assertEqual(data_retention.listing(db, {})['nodes'], [])
+
+    def test_data_retention_daily_utc_independent_scope_and_legacy_update(self):
+        day = self.ts // 86400
+        midnight = day * 86400
+        self.ts = midnight + 3599
+        self.seed_control()
+        global_policy = dict(action='global', confirm=data_retention.CONFIRM, raw_hours=24, trend_days=14,
+                             event_days=30, logs_days=90, operations_days=90)
+        node_policy = dict(action='node', node=1, confirm=data_retention.CONFIRM,
+                           raw_hours=48, trend_days=14, event_days=45)
+        with s.connect(None, True) as db:
+            data_retention.configure(db, global_policy | {'cleanup_minute': 60})
+            data_retention.configure(db, node_policy | {'cleanup_minute': 120})
+            data_retention.configure(db, global_policy)
+            policy = data_retention.configure(db, node_policy)
+            self.assertEqual(policy['global']['cleanup_minute'], 60)
+            self.assertEqual(policy['nodes'][0]['cleanup_minute'], 120)
+        old = midnight - 3 * 86400
+
+        def seed_archive():
+            with s.connect(None, True) as db:
+                for node in (1, 2):
+                    db.execute("INSERT INTO samples(ts,node,target,metrics) VALUES(?,?,'p/archive','{}')", (old, node))
+
+        def assert_state(nodes, runs):
+            with s.connect(None) as db:
+                self.assertEqual([r[0] for r in db.execute(
+                    "SELECT node FROM samples WHERE target='p/archive' ORDER BY node")], nodes)
+                self.assertEqual([(r[0], r[1]) for r in db.execute(
+                    'SELECT scope_node,utc_day FROM data_retention_runs ORDER BY scope_node')], runs)
+
+        seed_archive()
+        self.maintain()
+        assert_state([1, 2], [])
+        self.ts = midnight + 3600
+        self.maintain()
+        assert_state([1], [(0, day)])
+        self.ts = midnight + 7200
+        self.maintain()
+        assert_state([], [(0, day), (1, day)])
+        seed_archive()
+        self.ts += 30
+        self.maintain()
+        assert_state([1, 2], [(0, day), (1, day)])
+        self.ts += 86400
+        self.maintain()
+        assert_state([], [(0, day + 1), (1, day + 1)])
+
+    def test_data_retention_upgrades_pre_schedule_policy(self):
+        self.seed_control()
+        with s.connect(None, True) as db:
+            db.execute('ALTER TABLE node_retention DROP COLUMN cleanup_minute')
+            db.execute('DROP TABLE data_retention_runs')
+            db.execute('INSERT INTO node_retention(node,raw_hours,trend_days,event_days) VALUES(1,48,14,45)')
+        s.init(None)
+        with s.connect(None) as db:
+            policy = data_retention.listing(db, {})
+            self.assertEqual(policy['global']['cleanup_minute'], -1)
+            self.assertEqual(policy['nodes'], [dict(node=1, raw_hours=48, trend_days=14, event_days=45,
+                                                    cleanup_minute=-1)])
+            self.assertEqual(db.execute('SELECT count(*) FROM data_retention_runs').fetchone()[0], 0)
 
     def test_concurrent_duplicate_report_and_complete_hourly_rollup(self):
         self.seed_control()
@@ -844,6 +1165,7 @@ class PostgreSQL(unittest.TestCase):
                 self.assertEqual(dict(administrators.account(db, 'recovery')), before)
                 self.assertEqual(len(administrators.listing(db)['administrators']), 1)
 
+    @unittest.skipUnless(shutil.which('bash'), 'requires Bash to expand the actual restore policy')
     def test_backup_and_restore_never_replay_commands(self):
         self.seed_control()
         self.instance['inspect_capable'] = True
@@ -887,6 +1209,9 @@ class PostgreSQL(unittest.TestCase):
                        'VALUES(?,?,?,?,?,?,?,?,?)',
                        (backup_id,2,'p/ct',self.instance['uuid'],0,'claimed',self.ts,self.ts+300,self.ts))
             seed_new_runtime(db, self.ts)
+            data_retention.configure(db, dict(action='node', node=1, confirm=data_retention.CONFIRM,
+                                              raw_hours=48, trend_days=14, event_days=45, cleanup_minute=60))
+            saved_retention = data_retention.listing(db, {})
             for table in EPHEMERAL:
                 self.assertGreater(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 0)
         source = self.tasks()
@@ -905,7 +1230,7 @@ class PostgreSQL(unittest.TestCase):
                                stdout=stream, check=True, timeout=60)
             self.assertEqual(self.tasks(), source)  # dumping must not consume the live queue
             with s.connect(None) as db:
-                for table in ('pairing', 'outbox'):
+                for table in ('pairing', 'outbox', 'data_inventory_state', 'data_retention_runs'):
                     self.assertEqual(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 1)
             raw_dump = ['pg_dump', '--no-password', '--dbname=ia_test', '-Fc', '--no-owner', '--no-acl']
             # Historical/incorrect backup with command data, and genuine pre-control schema.
@@ -920,14 +1245,15 @@ class PostgreSQL(unittest.TestCase):
                 db.execute('DROP TABLE backup_latest')
                 db.execute('DROP TABLE remote_backup_jobs,remote_backup_workers')
                 db.execute('DROP TABLE remote_restore_jobs,remote_restore_workers,backup_schedule_slots,backup_schedules')
+                db.execute('DROP TABLE data_inventory_state,data_retention_runs,node_retention')
             subprocess.run([*raw_dump, '-f', str(archives['legacy'])], check=True, timeout=60)
 
             restore_args = disposable_db_args(deploy_args('pg_restore', '--clean'), 'ia_restore')
-            cleanup = deploy_args('psql', 'public.commands')
-            cleanup_sql = cleanup[cleanup.index('-c') + 1]
             previous = previous_inspection = None
             for kind, archive in archives.items():
                 with self.subTest(archive=kind):
+                    cleanup_sql = deploy_cleanup_sql(archive)
+                    self.assertEqual('DROP TABLE IF EXISTS public.node_retention;' in cleanup_sql, kind == 'legacy')
                     # The current role owns both disposable databases. This reproduces
                     # pg_restore options and the actual cleanup SQL, not Docker/auth setup.
                     subprocess.run(['pg_restore', *restore_args, str(archive)], check=True, timeout=60)
@@ -936,6 +1262,7 @@ class PostgreSQL(unittest.TestCase):
                             self.assertEqual(db.execute('SELECT count(*) FROM nodes').fetchone()[0], 2)
                             self.assertGreater(db.execute('SELECT count(*) FROM samples').fetchone()[0], 0)
                             self.assertGreater(db.execute('SELECT count(*) FROM logs').fetchone()[0], 0)
+                            self.assertEqual(data_retention.listing(db, {}), saved_retention)
                             restored_ids = {r['id'] for r in db.execute('SELECT id FROM commands')}
                             restored_inspections = {r['id'] for r in db.execute('SELECT id FROM inspection_jobs')}
                             self.assertEqual(json.loads(db.execute('SELECT evidence FROM reports').fetchone()[0]),capture)
@@ -951,14 +1278,20 @@ class PostgreSQL(unittest.TestCase):
                                 # archive leaves destination-only commands intact.
                                 self.assertEqual(restored_ids, {previous})
                                 self.assertEqual(restored_inspections,{previous_inspection})
+                            if kind in ('full', 'legacy'):
+                                self.assertEqual(db.execute('SELECT complete FROM data_inventory_state').fetchone()[0], 1)
+                                self.assertGreater(db.execute('SELECT count(*) FROM data_retention_runs').fetchone()[0], 0)
                         with s.connect(None, True) as db:
                             db.execute(cleanup_sql)
                         s.init(None)  # exactly what a restarted controller does
                         self.assertEqual(self.tasks(), [])
                         with s.connect(None) as db:
+                            expected_retention = saved_retention | {'nodes': []} if kind == 'legacy' else saved_retention
+                            self.assertEqual(data_retention.listing(db, {}), expected_retention)
                             for table in ('inspection_jobs', 'abuse_observations', 'backup_latest', 'maintenance_holds',
                                           'remote_backup_workers', 'remote_backup_jobs', 'remote_restore_workers',
-                                          'remote_restore_jobs', 'backup_schedules', 'backup_schedule_slots'):
+                                          'remote_restore_jobs', 'backup_schedules', 'backup_schedule_slots',
+                                          'data_inventory_state', 'data_retention_runs'):
                                 self.assertEqual(db.execute('SELECT count(*) FROM ' + table).fetchone()[0],0)
                             self.assertFalse(abuse.get_policy(db,1)[0]['enabled'])
                             for job in old_inspections | ({previous_inspection} if previous_inspection else set()):

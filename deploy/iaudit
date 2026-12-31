@@ -436,6 +436,7 @@ PY
                     --exclude-table-data=public.remote_backup_workers --exclude-table-data=public.remote_backup_jobs \
                     --exclude-table-data=public.remote_restore_workers --exclude-table-data=public.remote_restore_jobs \
                     --exclude-table-data=public.backup_schedules --exclude-table-data=public.backup_schedule_slots \
+                    --exclude-table-data=public.data_inventory_state --exclude-table-data=public.data_retention_runs \
                     --exclude-table=public.administrators > "$path"
                 "${dc[@]}" exec -T postgres pg_restore --list < "$path" >/dev/null
                 echo "备份已验证：$path";;
@@ -448,7 +449,13 @@ PY
                     read -rp '请输入可信 .dump 文件的绝对路径：' file
                 fi
                 [[ $file == /* && -f $file ]] || exit 1
-                "${dc[@]}" exec -T postgres pg_restore --list < "$file" >/dev/null
+                archive_toc=$("${dc[@]}" exec -T postgres pg_restore --list < "$file")
+                legacy_retention_sql=''
+                # --clean does not drop destination-only relations. A pre-1.0
+                # archive cannot identify which destination overrides apply.
+                if ! grep -Eq '^[0-9]+; [0-9]+ [0-9]+ TABLE DATA public node_retention[[:space:]]' <<< "$archive_toc"; then
+                    legacy_retention_sql='DROP TABLE IF EXISTS public.node_retention; '
+                fi
                 read -rp '仅可使用可信备份！恢复将覆盖当前库，输入 RESTORE 确认：' confirm
                 [[ $confirm == RESTORE ]] || exit 1
                 "${dc[@]}" stop api
@@ -459,7 +466,7 @@ PY
                 "${dc[@]}" exec -T postgres pg_restore -U postgres --role=auditor --no-owner --no-acl --clean --if-exists --single-transaction --exit-on-error -d incusaudits < "$file"
                 # Reset live state and disarm policies in one statement, even if the dump predates them.
                 # Keep case history; the API recreates the dropped tables on startup.
-                "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d incusaudits -c 'DO $$ BEGIN DROP TABLE IF EXISTS public.commands, public.inspection_jobs, public.abuse_observations, public.backup_latest, public.maintenance_holds, public.remote_backup_jobs, public.remote_backup_workers, public.remote_restore_jobs, public.remote_restore_workers, public.backup_schedule_slots, public.backup_schedules; IF to_regclass($rel$public.abuse_policies$rel$) IS NOT NULL THEN UPDATE public.abuse_policies SET enabled=0; END IF; END; $$;' >/dev/null
+                "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d incusaudits -c 'DO $$ BEGIN DROP TABLE IF EXISTS public.commands, public.inspection_jobs, public.abuse_observations, public.backup_latest, public.maintenance_holds, public.remote_backup_jobs, public.remote_backup_workers, public.remote_restore_jobs, public.remote_restore_workers, public.backup_schedule_slots, public.backup_schedules, public.data_inventory_state, public.data_retention_runs; '"${legacy_retention_sql:-}"'IF to_regclass($rel$public.abuse_policies$rel$) IS NOT NULL THEN UPDATE public.abuse_policies SET enabled=0; END IF; END; $$;' >/dev/null
                 "${dc[@]}" start api
                 trap - EXIT
                 echo '恢复完成。自动封禁策略已停用，请核对后按需重新启用。';;

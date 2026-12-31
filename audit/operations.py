@@ -35,7 +35,7 @@ ACTIONS = frozenset({
     'administrators', 'administrators/create', 'administrators/update', 'administrators/delete',
     'integrations', 'pair', 'rebind', 'pair/cancel', 'node', 'node/rename', 'node/interval',
     'node/revoke', 'ack', 'settings', 'audit', 'backup', 'maintenance', 'instance-meta',
-    'abuse/policy', 'purge', 'root/passwd', 'backup/schedule',
+    'abuse/policy', 'purge', 'root/passwd', 'backup/schedule', 'data/clean', 'data/policy',
 }).union(_ACTION_TABLE)
 _OUTCOMES = frozenset({'applied', 'queued', 'failed', 'rejected'})
 _TERMINAL = ('succeeded', 'failed', 'cancelled', 'expired', 'uncertain')
@@ -133,7 +133,7 @@ def listing(db, ts):
     items = {}
     for row in db.execute('SELECT id,ts,actor,action,node,node_name,target,job,outcome,job_status,job_finished,'
                           'scheduled_plan,instance_uuid,scheduled_at '
-                          'FROM operations WHERE ts>? ORDER BY ts DESC,id DESC LIMIT ?', (ts - RETENTION, LIMIT)):
+                          'FROM operations ORDER BY ts DESC,id DESC LIMIT ?', (LIMIT,)):
         item = dict(row)
         cached_status, cached_finished = item.pop('job_status'), item.pop('job_finished')
         plan, uuid, slot = item.pop('scheduled_plan'), item.pop('instance_uuid'), item.pop('scheduled_at')
@@ -165,10 +165,10 @@ def _preserve(db, ts, table, condition, params, *, expire_pending=False):
     # The predicate only selects known finish times. Only changed entries are
     # written, including when several audit requests reference the same job.
     db.execute(f'''UPDATE operations AS o SET job_status={status},job_finished={finished}
-                   FROM {table} j WHERE {_job_match(table)} AND o.ts>? AND ({condition})
+                   FROM {table} j WHERE {_job_match(table)} AND ({condition})
                    AND (o.job_status IS NULL OR o.job_status<>{status}
                         OR o.job_finished IS NULL OR o.job_finished<>{finished})''',
-               (*_JOB_ACTIONS[table], ts - RETENTION, *params))
+               (*_JOB_ACTIONS[table], *params))
 
 
 def preserve_node(db, ts, node):
@@ -226,7 +226,12 @@ def snapshot_jobs(db, ts):
                   (*_TERMINAL, cutoff, ts, cutoff), expire_pending=True)
 
 
-def maintain(db, ts):
-    """Prune the 90-day window and snapshot jobs before their normal cleanup."""
-    db.execute('DELETE FROM operations WHERE ts<=?', (ts - RETENTION,))
+def maintain(db, ts, retention_days=None):
+    """Prune configured history and snapshot jobs before their normal cleanup."""
+    from .store import number, settings
+
+    if retention_days is None:
+        retention_days = settings(db)['operations_days']
+    number(retention_days, 1, 3650)
+    db.execute('DELETE FROM operations WHERE ts<=?', (ts - retention_days * 86400,))
     snapshot_jobs(db, ts)

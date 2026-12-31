@@ -19,11 +19,9 @@ def scope(db, data):
             where += ' AND node=?'
             args.append(node)
         if table == 'abuse_cases':
-            # An expired but delivered task can still acknowledge until the
-            # grace deadline; don't erase its outcome correlation prematurely.
-            where += " AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.id=abuse_cases.id AND c.status='expired' "
-            where += 'AND c.delivered IS NOT NULL AND c.expires+300>?)'
-            args.append(now())
+            guard, extra = abuse.history_guard(now())
+            where += guard
+            args.extend(extra)
         yield table, field, where, args
 
 

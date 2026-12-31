@@ -491,6 +491,10 @@ class Services:
             with s.connect(self.path) as db:
                 risk_audit.validate(db, data)
                 host, payload = evidence(db, data['id'], target, level, self.geo)
+                # Bind the report to the same read snapshot as the evidence,
+                # not a replacement host which may enroll during model I/O.
+                source = db.execute('SELECT host_epoch FROM nodes WHERE id=?', (data['id'],)).fetchone()
+                host_epoch = source['host_epoch'] if source else None
                 if level == 'process':
                     captured = process_analysis.derived_evidence(inspection.for_analysis(
                         db, data['id'], target, data['inspection']))
@@ -514,9 +518,10 @@ class Services:
             if captured is not None:
                 captured['audit_preset'] = preset
             with s.connect(self.path, True) as db:
-                db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence) VALUES(?,?,?,?,?,?,?)',
+                db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence,host_epoch) VALUES(?,?,?,?,?,?,?,?)',
                            (s.now(), host, target, level, content[:16000], data['id'],
-                            json.dumps(captured, ensure_ascii=False, separators=(',', ':')) if captured is not None else None))
+                            json.dumps(captured, ensure_ascii=False, separators=(',', ':')) if captured is not None else None,
+                            host_epoch))
                 s.log(db, f'AI 审计 · {host} · {target} · {level} · {label}' +
                       (' · 已保存证据，AI失败' if captured is not None and captured['ai_status'] == 'failed' else ''))
         finally:
@@ -536,7 +541,7 @@ class Services:
                              "WHERE a.ai_status='running' ORDER BY a.finished,a.id LIMIT 1").fetchone()
             if row:
                 return dict(row), 'interrupted'
-            row = db.execute(f"SELECT {columns} FROM abuse_cases a JOIN commands c ON c.id=a.id "
+            row = db.execute(f"SELECT {columns},n.host_epoch AS report_host_epoch FROM abuse_cases a JOIN commands c ON c.id=a.id "
                              "AND c.status='succeeded' LEFT JOIN nodes n ON n.id=a.node "
                              "WHERE a.status='succeeded' AND a.ai_status='pending' "
                              "AND a.finished>=? AND a.finished<=? "
@@ -563,10 +568,10 @@ class Services:
             row = db.execute('SELECT ai_status FROM abuse_cases WHERE id=?', (case['id'],)).fetchone()
             if not row or row['ai_status'] != case['ai_status']:
                 return
-            report_id = db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence) '
-                                   'VALUES(?,?,?,?,?,?,?) RETURNING id',
+            report_id = db.execute('INSERT INTO reports(ts,host,target,level,body,node,evidence,host_epoch) '
+                                   'VALUES(?,?,?,?,?,?,?,?) RETURNING id',
                                    (s.now(), case['host'] or '未知节点', case['target'], 'auto_abuse',
-                                    content[:16000], case['node'], encoded)).fetchone()[0]
+                                    content[:16000], case['node'], encoded, case.get('report_host_epoch'))).fetchone()[0]
             db.execute('UPDATE abuse_cases SET ai_status=?,ai_report=?,evidence=NULL WHERE id=?',
                        (status, report_id, case['id']))
             s.log(db, f'自动封禁复核 · {status} · 报告 #{report_id}')
@@ -670,7 +675,8 @@ class Services:
                                       'backup_latest', 'maintenance_holds',
                                        'remote_backup_jobs', 'remote_backup_workers',
                                        'remote_restore_jobs', 'remote_restore_workers',
-                                       'backup_schedules', 'backup_schedule_slots'):
+                                       'backup_schedules', 'backup_schedule_slots', 'data_inventory_state',
+                                       'data_retention_runs'):
                             if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                                 dest.execute('DELETE FROM ' + table)
                         if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='abuse_policies'").fetchone():

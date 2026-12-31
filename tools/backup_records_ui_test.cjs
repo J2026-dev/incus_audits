@@ -44,7 +44,7 @@ async function main() {
       await expect(row).toContainText('来源计划：'+PLAN);await expect(row).toContainText('绑定实例 UUID：'+SOURCE);
       await expect(row).toContainText('触发时段 UTC：'+new Date((NOW-100)*1000).toISOString().replace('.000Z','Z'));
       await expect(row).toContainText('已排队');await expect(row).toContainText('待下发');await expect(row).not.toContainText('执行成功');
-      await expect(h.page.locator('dialog')).toContainText('独立保留 90 天');await expect(h.page.locator('dialog')).toContainText('最近 100 条');
+      await expect(h.page.locator('dialog')).toContainText('按主控数据保留策略独立保留');await expect(h.page.locator('dialog')).toContainText('最近 100 条');
       await outside(h,true);
     },{timezone:'Asia/Shanghai'});
     await test('02-restore-and-plan-config-route-labels',async h=>{

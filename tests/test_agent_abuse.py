@@ -228,9 +228,35 @@ class AutomaticBan(unittest.TestCase):
         sampler.control_available = sampler.allow_control = True
         self.assertFalse(sampler.measure([api.item], 'member-a', 1)[0]['auto_ban_capable'])
         sampler.allow_auto_ban = True
-        self.assertTrue(sampler.measure([api.item], 'member-a', 2)[0]['auto_ban_capable'])
+        namespaces = {sampler.proc_root / '1' / 'ns' / 'net': 'net:[100]',
+                      sampler.proc_root / '42' / 'ns' / 'net': 'net:[200]'}
+        with patch('agent.os.readlink', side_effect=lambda path: namespaces[Path(path)]):
+            self.assertTrue(sampler.measure([api.item], 'member-a', 2)[0]['auto_ban_capable'])
         self.assertTrue(api.auto()['ok'])
         self.assertTrue(sampler.measure([api.item], 'member-a', 3)[0]['auto_ban_capable'])
+
+    def test_automatic_requires_known_distinct_network_namespaces(self):
+        api = SnapshotIncus()
+        api.item['state'] = {'pid': 42}
+        sampler = agent.Sampler(connections=False)
+        sampler.control_available = sampler.allow_control = sampler.allow_auto_ban = True
+        host_path = sampler.proc_root / '1' / 'ns' / 'net'
+        instance_path = sampler.proc_root / '42' / 'ns' / 'net'
+        for host, instance in (('net:[100]', None), (None, 'net:[200]'),
+                               (None, None), ('net:[100]', 'net:[100]')):
+            with self.subTest(host=host, instance=instance):
+                namespaces = {host_path: host, instance_path: instance}
+
+                def readlink(path):
+                    value = namespaces[Path(path)]
+                    if value is None:
+                        raise FileNotFoundError('synthetic namespace unavailable')
+                    return value
+
+                with patch('agent.os.readlink', side_effect=readlink):
+                    row = sampler.measure([api.item], 'member-a', 1)[0]
+                self.assertFalse(row['auto_ban_capable'])
+                self.assertNotIn('subnet_scan', row)
 
 
     def test_automatic_excludes_raw_network_overrides_and_shared_pid(self):

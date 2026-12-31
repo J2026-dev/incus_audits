@@ -15,15 +15,15 @@ CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY, name TEXT UNIQUE, hash 
  created INTEGER, seen INTEGER, sampled INTEGER, interval INTEGER DEFAULT 15, version TEXT, arch TEXT,
  snapshot TEXT DEFAULT '[]', host_epoch TEXT, pool_sampled INTEGER, coverage_since INTEGER, management_revision TEXT);
 CREATE TABLE IF NOT EXISTS host_snapshot(node INTEGER PRIMARY KEY, sampled INTEGER, metrics TEXT);
-CREATE TABLE IF NOT EXISTS samples(ts INTEGER, node INTEGER, target TEXT, metrics TEXT);
+CREATE TABLE IF NOT EXISTS samples(ts INTEGER, node INTEGER, target TEXT, metrics TEXT, host_epoch TEXT);
 CREATE INDEX IF NOT EXISTS samples_time ON samples(ts);
 CREATE INDEX IF NOT EXISTS samples_target ON samples(node,target,ts);
 CREATE TABLE IF NOT EXISTS hourly(hour INTEGER,node INTEGER,peak INTEGER,rx INTEGER,tx INTEGER,
  PRIMARY KEY(hour,node));
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,node INTEGER,host TEXT,target TEXT,
- kind TEXT, severity TEXT, detail TEXT, first INTEGER, last INTEGER, hits INTEGER DEFAULT 1, ack INTEGER, ended INTEGER, end_reason TEXT, uuid TEXT, node_revision TEXT);
+ kind TEXT, severity TEXT, detail TEXT, first INTEGER, last INTEGER, hits INTEGER DEFAULT 1, ack INTEGER, ended INTEGER, end_reason TEXT, uuid TEXT, node_revision TEXT, host_epoch TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS active ON events(node,target,kind) WHERE ended IS NULL;
-CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY,ts INTEGER,host TEXT,target TEXT,level TEXT,body TEXT,node INTEGER,evidence TEXT);
+CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY,ts INTEGER,host TEXT,target TEXT,level TEXT,body TEXT,node INTEGER,evidence TEXT,host_epoch TEXT);
 CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY,ts INTEGER,action TEXT);
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value INTEGER);
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY,ts INTEGER,body TEXT,kind TEXT);
@@ -47,7 +47,8 @@ CREATE INDEX IF NOT EXISTS inspection_finished ON inspection_jobs(finished);
 RULES = {'quota_pct': (90, 1, 100), 'cpu': (180, 1, 100000), 'disk': (85, 1, 100), 'tcp': (1000, 1, 10000000),
          'src_count': (100, 1, 10000000), 'dst_count': (100, 1, 10000000), 'subnet_scan': (16, 1, 256),
          'memory_pct': (90, 1, 100), 'processes': (512, 1, 1000000), 'mbps': (500, 1, 1000000), 'raw_hours': (24, 1, 336), 'trend_days': (7, 7, 365),
-         'event_days': (30, 1, 365), 'backup_hours': (0, 0, 720)}
+         'event_days': (30, 1, 365), 'logs_days': (90, 1, 3650), 'operations_days': (90, 1, 3650), 'cleanup_minute': (-1, -1, 1439),
+         'backup_hours': (0, 0, 720)}
 # 0: metrics only, 1: risk center, 2: risk center + Telegram.
 ALERT_KINDS = ('quota_pct', 'cpu', 'memory_pct', 'processes', 'tcp', 'disk', 'mbps', 'offline',
                'src_count', 'dst_count', 'rate_limit', 'subnet_scan')
@@ -87,15 +88,20 @@ def now():
 
 
 def init(path):
+    from . import data_cleanup, data_retention
+
     initialize(path, SCHEMA + abuse.SCHEMA + host_history.SCHEMA + pool_history.SCHEMA
                + maintenance.SCHEMA + instance_meta.SCHEMA + backup_projection.SCHEMA + remote_backup.SCHEMA
-               + remote_restore.SCHEMA + backup_schedules.SCHEMA + administrators.SCHEMA + operations.SCHEMA)
+               + remote_restore.SCHEMA + backup_schedules.SCHEMA + administrators.SCHEMA + operations.SCHEMA
+               + data_retention.SCHEMA + data_cleanup.SCHEMA)
     with connect(path, True) as db:
         # Upgrade existing installations and restored pre-policy snapshots in place.
         for table, column, dtype in [('nodes', 'host_epoch', 'TEXT'), ('nodes', 'pool_sampled', 'BIGINT'), ('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
                                      ('reports', 'node', 'BIGINT'), ('reports', 'evidence', 'TEXT'),
                                      ('events', 'uuid', 'TEXT'),
                                      ('events', 'node_revision', 'TEXT'),
+                                     ('samples', 'host_epoch', 'TEXT'), ('events', 'host_epoch', 'TEXT'),
+                                     ('reports', 'host_epoch', 'TEXT'),
                                      ('nodes', 'coverage_since', 'BIGINT'), ('nodes', 'management_revision', 'TEXT'),
                                      ('remote_backup_jobs', 'timeline', 'TEXT'),
                                      ('remote_backup_jobs', 'progress', 'TEXT'),
@@ -104,6 +110,8 @@ def init(path):
                                      ('operations', 'scheduled_plan', 'TEXT'),
                                      ('operations', 'instance_uuid', 'TEXT'),
                                      ('operations', 'scheduled_at', 'BIGINT'),
+                                     ('node_retention', 'cleanup_minute',
+                                      'BIGINT NOT NULL DEFAULT -1 CHECK(cleanup_minute BETWEEN -1 AND 1439)'),
                                      ('abuse_observations', 'cadence', 'BIGINT'),
                                      ('abuse_observations', 'prior_sampled', 'BIGINT')]:
             columns = db.execute(f'SELECT * FROM {table} LIMIT 0').description
@@ -144,7 +152,8 @@ def apply_policies(db, changes):
 
 
 def configure(db, data):
-    require(data and set(data) <= RULES.keys())
+    # Master audit retention requires the data-policy route's superuser check.
+    require(data and set(data) <= RULES.keys() - {'logs_days', 'operations_days', 'cleanup_minute'})
     for k, v in data.items():
         put(db, k, number(v, *RULES[k][1:]))
     apply_policies(db, data)
@@ -201,6 +210,7 @@ def enroll(db, code):
         inspection.clear_node(db, existing[0])
         db.execute("UPDATE nodes SET hash=?,created=?,seen=NULL,sampled=NULL,snapshot='[]',arch=NULL,version=NULL,host_epoch=NULL,pool_sampled=NULL,coverage_since=NULL WHERE id=?",
                    (digest(token), now(), existing[0]))
+        db.execute('DELETE FROM data_inventory_state WHERE node=?', (existing[0],))
         db.execute('DELETE FROM host_snapshot WHERE node=?', (existing[0],))
         pool_history.clear_node(db, existing[0])
         maintenance.clear_node(db, existing[0])
@@ -251,6 +261,9 @@ def update_node(db, data):
         control.clear_node(db, ident)
         inspection.clear_node(db, ident)
         db.execute('DELETE FROM nodes WHERE id=?', (ident,))
+        db.execute('DELETE FROM node_retention WHERE node=?', (ident,))
+        db.execute('DELETE FROM data_retention_runs WHERE scope_node=?', (ident,))
+        db.execute('DELETE FROM data_inventory_state WHERE node=?', (ident,))
         maintenance.clear_node(db, ident)
         backup_projection.clear(db, ident)
         instance_meta.maintain(db)
@@ -363,7 +376,7 @@ def checks(row):
             'mbps': ((rx + tx) / 125000 if None not in (rx, tx) else None, '总带宽', ' Mbps')}
 
 
-def transition(db, node, target, kind, detail, severity, ts, cfg, *, instance_uuid=None):
+def transition(db, node, target, kind, detail, severity, ts, cfg, *, instance_uuid=None, host_epoch=None):
     mode = cfg['alert_' + kind]
     if mode == 0:
         return
@@ -382,10 +395,10 @@ def transition(db, node, target, kind, detail, severity, ts, cfg, *, instance_uu
         db.execute('UPDATE events SET ended=? WHERE id=?', (ts, current[0]))
         ident = current[0]
     elif severity:
-        ident = db.execute('''INSERT INTO events(node,target,kind,host,detail,severity,first,last,uuid,node_revision)
-                              VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id''',
+        ident = db.execute('''INSERT INTO events(node,target,kind,host,detail,severity,first,last,uuid,node_revision,host_epoch)
+                              VALUES(?,?,?,?,?,?,?,?,?,?,?) RETURNING id''',
                            (*key, node['name'], detail, severity, ts, ts, instance_uuid,
-                            node['management_revision'] if 'management_revision' in node.keys() else None)).fetchone()[0]
+                            node['management_revision'] if 'management_revision' in node.keys() else None, host_epoch)).fetchone()[0]
     else:
         return
     if mode != 2:
@@ -522,6 +535,7 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
         raise Denied
     ts = now()
     require(isinstance(data['instances'], list) and len(data['instances']) <= 5000)
+    require(type(data.get('inventory_complete', False)) is bool)
     rows = [clean(r) for r in data['instances']]
     ident = node['id']
     sampled = number(data['sampled'])
@@ -558,6 +572,8 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
                 r.pop(metric, None)
     db.execute('UPDATE nodes SET snapshot=?,version=?,arch=?,seen=?,sampled=? WHERE id=?',
                (json.dumps(rows, separators=(',', ':')), version, arch, ts, sampled, ident))
+    from . import data_cleanup
+    data_cleanup.capture(db, ident, sampled, data.get('inventory_complete', False))
     db.execute('INSERT INTO host_snapshot(node,sampled,metrics) VALUES(?,?,?) '
                'ON CONFLICT(node) DO UPDATE SET sampled=excluded.sampled,metrics=excluded.metrics',
                (ident, sampled, json.dumps(host)))
@@ -574,13 +590,14 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
         metrics = {k: r[k] for k in (*METRICS, 'src', 'dst', 'subnet_scan') if r.get(k) is not None}
         if r.get('uuid'):
             metrics['uuid'] = r['uuid']
-        db.execute('INSERT INTO samples VALUES(?,?,?,?)', (sampled, ident, target, json.dumps(metrics)))
+        db.execute('INSERT INTO samples(ts,node,target,metrics,host_epoch) VALUES(?,?,?,?,?)',
+                   (sampled, ident, target, json.dumps(metrics), epoch))
         info = r['info']
         if cfg['alert_rate_limit'] and info.get('network') and ';' not in info['network']:
             missing = [title for key, title in [('rx_limit', '下行'), ('tx_limit', '上行')] if not info.get(key)]
             detail = '单网卡未报告' + '、'.join(missing) + '限速配置' if missing else '已报告双向限速配置'
             transition(db, node, target, 'rate_limit', detail, '中风险' if missing else None, ts, cfg,
-                       instance_uuid=r.get('uuid'))
+                       instance_uuid=r.get('uuid'), host_epoch=epoch)
         for kind, (value, title, unit) in checks(r).items():
             if value is None:
                 continue  # Missing data is not evidence of recovery.
@@ -597,7 +614,8 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
                            f" · ESTABLISHED {scan['established']} · 仅观察到 SYN_SENT {scan['syn_only']}")
                 if scan['port'] in (80, 443, 8080, 8443):
                     detail += ' · Web 端口按仅观察到 SYN_SENT 的目的 IP 计阈值'
-            transition(db, node, target, kind, detail, severity, ts, cfg, instance_uuid=r.get('uuid'))
+            transition(db, node, target, kind, detail, severity, ts, cfg,
+                       instance_uuid=r.get('uuid'), host_epoch=epoch)
     # A stopped/deleted instance is no longer consuming the monitored resources.
     inactive = {r['project'] + '/' + r['name'] for r in rows if r['status'] == 'Stopped'}
     active = db.execute("SELECT target,kind FROM events WHERE node=? AND target!='' AND ended IS NULL", (ident,)).fetchall()
@@ -656,28 +674,23 @@ def expire_outbox(db, ts):
 
 
 def maintain(db):
+    from . import data_retention
+
     ts, cfg = now(), settings(db)
-    operations.maintain(db, ts)
+    operations.snapshot_jobs(db, ts)
     control.maintain(db, ts)
     inspection.maintain(db, ts)
     remote_backup.maintain(db, ts)
     remote_restore.maintain(db, ts)
-    abuse.maintain(db, ts, cfg['event_days'])
+    abuse.reconcile(db, ts)
     for node in db.execute('SELECT id,name,created,seen,interval FROM nodes'):
         if not online(node, ts) and ts - node['created'] > 60:
             transition(db, node, '', 'offline', '未收到节点心跳', '高风险', ts, cfg)
     db.execute('DELETE FROM pairing WHERE expires<=?', (ts,))
     expire_outbox(db, ts)
-    db.execute('DELETE FROM samples WHERE ts<?', (ts - cfg['raw_hours'] * 3600,))
-    db.execute('DELETE FROM host_samples WHERE ts<?', (ts - cfg['raw_hours'] * 3600,))
-    pool_history.maintain(db, ts - cfg['raw_hours'] * 3600)
+    data_retention.maintain(db, ts, cfg)
     maintenance.maintain(db, ts)
     instance_meta.maintain(db)
-    db.execute('DELETE FROM hourly WHERE hour<?', (ts - cfg['trend_days'] * 86400,))
-    cutoff = ts - cfg['event_days'] * 86400
-    db.execute('DELETE FROM events WHERE ended<?', (cutoff,))
-    db.execute('DELETE FROM reports WHERE ts<?', (cutoff,))
-    db.execute('DELETE FROM logs WHERE ts<?', (ts - 90 * 86400,))
 
 
 def records(db, sql, params=()):
@@ -705,8 +718,9 @@ def dashboard(db):
                 pending=records(db, 'SELECT name,expires FROM pairing WHERE expires>? ORDER BY expires DESC LIMIT 100', (ts,)),
                 trend=records(db, '''SELECT hour,CAST(sum(peak) AS BIGINT) peak,CAST(sum(rx) AS BIGINT) rx,CAST(sum(tx) AS BIGINT) tx FROM hourly
                                       WHERE hour>=? GROUP BY hour ORDER BY hour''', (ts-ts%3600-167*3600,)),
-                events=records(db, 'SELECT * FROM events ORDER BY (ended IS NULL AND ack IS NULL) DESC, '
-                                   'ended IS NULL DESC,last DESC LIMIT 500'),
+                events=records(db, 'SELECT id,node,host,target,kind,severity,detail,first,last,hits,ack,ended,'
+                                   'end_reason,uuid,node_revision FROM events ORDER BY '
+                                   '(ended IS NULL AND ack IS NULL) DESC,ended IS NULL DESC,last DESC LIMIT 500'),
                 active=counts['active'], unacked=counts['unacked'],
                 reports=records(db, 'SELECT id,ts,host,target,level,body,node,(evidence IS NOT NULL) AS has_evidence '
                                    'FROM reports ORDER BY ts DESC,id DESC LIMIT 30'),
@@ -724,7 +738,8 @@ def network(db, data):
     if not snapshot:
         require(db.execute('SELECT 1 FROM samples WHERE node=? AND target=? LIMIT 1', (ident, target)).fetchone() or
                 db.execute('SELECT 1 FROM events WHERE node=? AND target=? LIMIT 1', (ident, target)).fetchone(), '实例不存在')
-    retention = settings(db)['raw_hours']
+    from . import data_retention
+    retention = data_retention.effective(db, ident)['raw_hours']
     step = {1: 60, 24: 900, 168: 3600, 336: 7200}[hours]
     start = now() - min(hours, retention) * 3600
     query = 'SELECT ts,metrics FROM samples WHERE node=? AND target=? AND ts>=? ORDER BY ts DESC'

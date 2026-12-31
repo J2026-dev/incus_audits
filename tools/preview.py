@@ -18,6 +18,7 @@ FILES = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascrip
          '/index.html': ('index.html', 'text/html'),
          '/version.js': ('version.js', 'text/javascript'),
          '/api.js': ('api.js', 'text/javascript'),
+         '/data.js': ('data.js', 'text/javascript'),
          '/management.js': ('management.js', 'text/javascript'),
          '/preferences.js': ('preferences.js', 'text/javascript'),
          '/style.css': ('style.css', 'text/css')}

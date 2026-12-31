@@ -200,14 +200,19 @@ class OperationsTest(unittest.TestCase):
                           (command, 'succeeded', self.ts), (command, 'succeeded', self.ts)])
 
     def test_retention_boundary_and_stable_bounded_order(self):
+        retention_days = 120  # A non-default policy catches any fixed 90-day cutoff.
+        cutoff = self.ts - retention_days * 86400
         with connect(self.path, True) as db:
-            ops.record(db, self.ts - ops.RETENTION, 'owner', 'settings')
-            ops.record(db, self.ts - ops.RETENTION + 1, 'owner', 'settings')
-        self.assertEqual([r['ts'] for r in self.list_at()], [self.ts - ops.RETENTION + 1])
+            store.put(db, 'operations_days', retention_days)
+            ops.record(db, cutoff + 1, 'owner', 'settings')
+            ops.record(db, cutoff, 'owner', 'settings')
+        # Reads list persisted rows; only maintenance enforces the policy.
+        self.assertEqual([r['ts'] for r in self.list_at()], [cutoff + 1, cutoff])
         with connect(self.path, True) as db:
+            ops.maintain(db, self.ts)
+            self.assertEqual([r[0] for r in db.execute('SELECT ts FROM operations')], [cutoff + 1])
             for n in range(ops.LIMIT + 5):
                 ops.record(db, self.ts, 'owner', 'settings', target=str(n))
-            ops.maintain(db, self.ts)
             self.assertEqual(db.execute('SELECT count(*) FROM operations').fetchone()[0], ops.LIMIT + 6)
         self.assertEqual([int(item['target']) for item in self.list_at()], list(range(ops.LIMIT + 4, 4, -1)))
 

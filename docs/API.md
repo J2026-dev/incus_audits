@@ -1,6 +1,6 @@
 # HTTP 协议 v1
 
-本轮新增隔离恢复、UTC 计划备份及事件绑定审计，契约见文末独立章节；所有新增网页写入仍受会话权限、CSRF 头及节点版本检查约束。
+1.0 新增数据盘点、签名清理预览和保留策略接口；隔离恢复、UTC 计划备份及事件绑定审计见各自章节。网页写入受会话权限和 CSRF 头约束；操作节点配置或业务任务时按各端点要求校验节点版本。
 
 所有业务接口以 `/api/v1` 开头，使用 UTF-8 JSON；时间戳为 Unix 秒，容量和流量为字节，速率为 B/s。成功为 200，空结果为 `{}`。400 参数错误、401 认证失败或过期、403 已登录但缺少权限、404 路径不存在、409 节点配置或绑定已变化、502 外部服务或存储错误。常规错误返回 `{"error":"说明"}`。心跳检查为 `GET /healthz`，不带业务前缀，仅内部访问。后端不提供 HTML。
 
@@ -35,8 +35,8 @@
 | POST `/backup` | `{}` → `{"name":"incus-audits-....dump"}`，同步上传 |
 | POST `/backup/history` | `backup` 权限；七字段筛选请求 → 远程容器备份保留任务、回执及游标，见备份历史章节。只读，不发起备份或恢复。 |
 | POST `/system/health` | 仅全权账号；`{}` → 系统健康只读快照，见下文。不发起外部探测或维护。 |
-| POST `/storage` | `{"node":1,"start":0,"end":null}` → 只读预览。节点 0 为全部，时间为 `[start,end)`，null 结束时间由服务端填充。返回数据库总字节 `size`、实际 `end`、首尾时间 `first,last` 和 `counts:{samples,hourly,events,reports,abuse_cases}`。只选完整小时、结束时间匹配的事件；无编号的旧报告仅参与全部节点清理。 |
-| POST `/purge` | 传入预览的 `node,start,end`（均为整数）、`counts` 和 `confirm:"清除历史"`。事务内删除记录并核对各类数量，不匹配则回滚。保留当前快照、活动告警、操作日志、配置和备份；重置自动观察窗口、取消未下发自动任务，不删除 Incus 快照。 |
+| POST `/storage` | `{"node":1,"start":0,"end":null}` → 只读预览。节点 0 为全部，时间为 `[start,end)`，null 结束时间由服务端填充。返回数据库总字节 `size`、实际 `end`、首尾时间 `first,last` 和 `counts:{samples,host_samples,pool_samples,hourly,events,reports,abuse_cases}`。只选完整小时、结束时间匹配的事件；无编号的旧报告仅参与全部节点清理。 |
+| POST `/purge` | 传入预览的 `node,start,end`（均为整数）、`counts` 和 `confirm:"清除历史"`。事务内删除记录并核对各类数量，不匹配则回滚。保留当前快照、活动告警、操作日志、配置和备份；这是旧兼容端点：删除重叠的临时取证任务，重置自动观察窗口、取消未下发自动任务并阻止重发，不撤回已下发工作或删除 Incus 快照。新客户端见下文 `/data/clean`。 |
 
 账号权限在服务端校验。所有已登录账号可查看监控、网络、节点和存储池趋势，以及封禁窗口覆盖诊断。不具备 `audit` 的账号不会收到审计报告或进程证据；不具备 `nodes` 的账号不返回待配对记录。可授予权限：
 
@@ -47,15 +47,15 @@
 | `audit` | `/audit`、`/inspection`、`/inspection/status`、`/audit/evidence` |
 | `control` | `/control`、`/abuse/policy` |
 | `backup` | `/backup`、`/backup/request`、`/backup/history` |
-| `data` | `/storage`、`/purge` |
-| `settings` | `/settings`（含保留期、告警规则、数据库备份调度） |
+| `data` | `/data/inventory`、`/data/preview`、`/data/clean`、`/data/retention`、`/data/policy`，以及兼容 `/storage`、`/purge`；日志模式和全局策略写入另需全权 |
+| `settings` | `/settings`（含兼容的全局 `raw_hours`、`trend_days`、`event_days`、告警及数据库备份调度，不接受 `logs_days`、`operations_days`、`cleanup_minute`） |
 | 仅全权账号 | GET/POST `/administrators`、GET/POST `/integrations`、POST `/system/health` |
 
 `dashboard.administrator` 为 `{username,superuser,permissions}`，其中 `permissions` 是有效权限 ID；全权管理员包含表中所有可授予权限及专属能力。登录名不区分 ASCII 大小写。Agent 接口继续使用独立的配对/令牌认证。
 
 自 v0.12，`rebind`、`node`、`maintenance`、`instance-meta`、`abuse/policy`、`control`、`backup/request`、`inspection` 请求必须附上确认时使用的 `node_revision`（取自 `dashboard.nodes[].revision`）。节点设置写入、重新绑定准备及实际绑定会更换该版本；普通心跳不更换。服务端在执行写事务内比较，不一致、缺失或节点已撤销返回 `409`，不下发请求；应刷新并重新人工确认，不能取新版本后自动重试。Agent 令牌协议不变。后续各接口的原字段说明省略了这一通用字段。
 
-`GET /operations` 仅全权账号可读，返回最近 100 条、最多保留 90 天的 `{operations:[{id,ts,actor,action,node,node_name,target,job,outcome,finished,status}]}`。其中 `outcome` 是网页请求层的 `applied` / `queued` / `rejected` / `failed`；Agent 回执另以 `status` 和 `finished` 表示，`sent`、`claimed`、`expired`、`uncertain`、`unknown` 不代表执行成功或一定没有执行。记录不含密码、配对码、令牌、请求正文、备注、异常文本或 WebDAV 路径。当前覆盖网页写操作、网页发起的 Agent 作业回执、root 密码重置及计划备份下发（附 schedule 来源）；自动封禁策略、Telegram 和其他宿主机命令继续使用原事件或日志，不假冒为网页管理员操作。未回填旧日志。操作记录随审计数据库归档保存，不作为作业恢复或重放依据。
+`GET /operations` 仅全权账号可读，返回最近 100 条、默认保留 90 天（可改 `operations_days`）的 `{operations:[{id,ts,actor,action,node,node_name,target,job,outcome,finished,status}]}`。其中 `outcome` 是网页请求层的 `applied` / `queued` / `rejected` / `failed`；Agent 回执另以 `status` 和 `finished` 表示，`sent`、`claimed`、`expired`、`uncertain`、`unknown` 不代表执行成功或一定没有执行。记录不含密码、配对码、令牌、请求正文、备注、异常文本或 WebDAV 路径。当前覆盖网页写操作、网页发起的 Agent 作业回执、root 密码重置及计划备份下发（附 schedule 来源）；自动封禁策略、Telegram 和其他宿主机命令继续使用原事件或日志，不假冒为网页管理员操作。未回填旧日志。操作记录随审计数据库归档保存，不作为作业恢复或重放依据。
 
 `dashboard` 顶层键：
 
@@ -66,6 +66,34 @@
 - `events[]`：活动优先、最多 500 条，字段 `id,node,host,target,kind,severity,detail,first,last,hits,ack,ended,uuid,node_revision`（后两者历史可为 null）。`ack`、`ended` 为时间或 null。`end_reason` 为 `disabled` 表示因策略停用而结束，不代表指标恢复。
 - `reports[]`：最近 30 条 `id,ts,node,host,target,level,body,has_evidence`，模型响应不可信，前端仅安全转义和有限 Markdown 渲染；大证据对象由独立接口按需读取。`logs[]` 为最近 30 条 `{ts,action}`。
 - `settings` 包含阈值与保留期；`backup_ts`、`mute` 等运行状态只读。客户端忽略未知字段。
+
+## 数据与清理（v1.0）
+
+均为同源 `POST /api/v1/data/...`，使用管理端 Cookie、`Content-Type: application/json` 和 `X-Audit: 1`；不是 Agent Bearer 协议。需要 `data` 权限，本节另注明的操作仅全权账号。演示模式可读，不执行 `clean` 或 `policy` 写入。
+
+| 路径 | 请求与响应 |
+| --- | --- |
+| `/data/inventory` | `{}` → `{generated_at,engine,physical_bytes,logical_bytes,tables,nodes,unassigned,estimate_note}`。`engine` 为 `postgresql` 或 `sqlite`；表项 `{table,rows,logical_bytes}`，节点项 `{node,name,rows,logical_bytes,tables}`，`unassigned:{rows,logical_bytes}`。整库物理大小与白名单逻辑估算不可相加，缺失统计/受影响合计为 `null`。`logs`、`operations` 归主控，不按操作目标节点分配。 |
+| `/data/preview` | `{mode,node,before}`，可带 `start`。返回 `{mode,node,start,before,counts,first,last,skipped,token}`；只读，不返回候选原文。`counts` 按表名返回非负整数；无匹配时 `first,last` 为 `null`；`skipped` 是 `{node,reason}` 数组。`logs` 仅全权账号。 |
+| `/data/clean` | `{mode,node,start,before,counts,token,confirm:"清除历史"}` → `{deleted}`（同样按表计数）。传回预览的有效范围及完整计数和凭证，不传 `first,last,skipped`；仅当预览的 `start=0` 才可省略 `start`。`before` 不接受 `null`。`logs` 仅全权账号。 |
+| `/data/retention` | `{}` → `{global,nodes,cadence_seconds}`。`global` 包含五项保留期及 `cleanup_minute`；`nodes` 仅列现存节点的覆盖项 `{node,raw_hours,trend_days,event_days,cleanup_minute}`；`cadence_seconds` 是维护循环检查间隔 30 秒，不是执行时限。 |
+| `/data/policy` | `action:"global"`（仅全权）提交五项全局保留期；`action:"node"` 提交 `node,node_revision,raw_hours,trend_days,event_days`；两者均可选整数 `cleanup_minute`。`action:"inherit"` 只提交 `node,node_revision` 和通用字段以删除该节点覆盖。三者均需 `confirm:"保存清理策略"`，成功返回与 `/data/retention` 同结构。节点写入核对并更新节点版本，缺失、过时或已撤销返回 409。 |
+
+### 时间范围与确认
+
+- `mode` 为 `history`、`orphans` 或 `logs`；`node=0` 表示全部，正整数指定节点，`logs` 只接受 `0`。`start` 是非负 UTC Unix 整数秒，省略为 `0`（显式 `null` 无效）。`before` 必须传入；预览可用 `null` 让主控固定当前秒，否则为正整数。有效范围满足 `start < before <= 主控当前秒 + 1`。
+- `history` 匹配 `[start,before)`：`samples/host_samples/pool_samples` 的 `ts`、`hourly.hour` 的完整 UTC 小时桶（整个桶在范围内）、`events.ended`、`reports.ts`、`abuse_cases.finished`；活动事件不匹配。自动处置记录必须为可清理的终态，创建和结束均不能在最近 24 小时预算保护内，仍关联待确认命令、迟到确认宽限或待处理/运行 AI 复核的记录保留。全部历史可含已撤销节点。
+- `orphans` 也接受 `start`，逐节点以 `[start,min(before,该节点被接受的完整盘点采样秒))` 匹配 `samples.ts`、`events.ended`、`reports.ts`。返回的 `before` 保持请求截止（`null` 则返回预览确定的当前秒），不替换为最早盘点时间。只处理绑定到当前宿主代际且不在视图中的非空 `project/name`；重绑前和没有可信代际的旧记录保留（可用 `history` 按时间清理）；同名旧 UUID 保留，采样和事件还保留已改名但明确 UUID 仍在视图中的记录；报告没有通用 UUID，只按 target 匹配。跳过无法核实的节点；视图中缺席不证明宿主永久删除。盘点最多 200 节点、候选快照合计至多 16 Mi 字符。
+- `logs` 也接受 `start`，按 `[start,before)` 匹配主控 `logs.ts` 与 `operations.ts`。
+- 确认事务重新核验账号、签名、计数及候选内容，结果变化或超限不提交。`token` 有效 300 秒、进程重启失效；8 秒是内部工作预算，不是 HTTP 响应时限。超时或失败后先核实状态，再重新预览，不自动重试。新 `clean` 不重置观察、取消待下发任务、移除取证队列或触发宿主操作；旧 `/purge` 保留其原有副作用。成功写入清理日志和统一操作记录。
+
+示例：`POST /api/v1/data/preview` 请求 `{"mode":"history","node":0,"start":1798588800,"before":1798675200}`。客户端确认时从响应读出 `mode,node,start,before,counts,token`，再加 `confirm`；不自行换算或复用上次响应。
+
+### 保留策略与 UTC 执行
+
+`raw_hours` 默认 24（1–336），`trend_days` 默认 7（7–365），`event_days` 默认 30（1–365），`logs_days` 和 `operations_days` 各默认 90（1–3650）。全局策略适用于没有覆盖的节点、无现存节点归属的历史和主控日志/操作记录；节点覆盖有独立的时刻，仅控制该节点历史。`cleanup_minute:-1`（默认）每轮检查；`0..1439` 为 UTC 日内分钟，在该时刻及之后检查，当日首次成功提交后不重复。遗漏该字段时保留已有值，新建节点覆盖默认 `-1`。恢复继承使用全局时刻；同一范围的每日完成标记不会因修改设置而重置。
+
+普通停机/重启后当天到点可补执行，不跨日补跑；按范围持久化的已完成 UTC 日也防止时钟回退时再次执行旧日每日任务。1.0 审计归档保留全局/节点策略和历史，排除日执行标记及临时完整盘点。旧归档没有 `public.node_retention` 的 `TABLE DATA` 条目时，恢复清除目的端遗留覆盖，避免节点串用。恢复数据库不是普通重启。数据表、保护和操作流程见 [数据管理](DATA_MANAGEMENT.md)。
 
 ## AI 配置（v0.5.0）
 
@@ -120,7 +148,7 @@ Agent 只执行只读、范围验证的取证；`POST /inspection/result` 要求
 
 归档排除 `abuse_observations` 数据，保留策略/案例历史，官方恢复流程关闭自动策略、清空临时观察与任务表；历史队列及 AI 请求不重放。节点撤销、重新绑定、历史清理和策略变化均关联观察或任务清理。演示模式不能启动自动封禁。
 
-### 策略采样容量提示（未发布）
+### 策略采样容量提示
 
 `GET /dashboard` 的 `nodes[].abuse_policy_capacity` 按节点当前采集周期和已保存的 `abuse_policy` 计算，结构为 `{interval_seconds,rules}`。`rules` 固定包含 `traffic`、`new_tcp`、`tcp`、`src`、`dst`，每项均为 `{required,nominal_max,status}`；即使策略或单条规则停用也照常计算。`interval_seconds` 为节点的配置周期（秒）。仅当周期异常、不是 5–300 范围内的整数时（例如遗留无效配置），整个字段为 `null`，表示提示不可用，不表示容量为零或不足。
 
@@ -159,6 +187,8 @@ Agent 只执行只读、范围验证的取证；`POST /inspection/result` 要求
 
 `project,name,status` 必填；未知数值可省略或为 null，禁止用 0 代替未知。`rx/tx` 为网卡累计，`*_bytes` 为本周期增量。`info` 只允许镜像、存储池、配额、CPU、内存和网卡展示字段。主控可补充 `cpu_pct`、`rx_pct`、`tx_pct` 作为套餐占用率。`processes` 为进程数，`tcp` 为 ESTABLISHED，`new_tcp` 是连续有效采样中新增可观察的 ESTABLISHED 套接字数（不是全部真实短连接）；`sample_span` 为本次增量跨度秒数（向上取整，1–600），`tcp_total` 不含监听，`syn` 为握手状态合计，`time_wait` 为等待关闭计时的数量。`listen` 为最多 128 个 TCP 监听端口，`listen_count` 是实际端口数。`src_count`、`dst_count` 为估计来源/去向的不同 IP 数量。仅在被控显式开启时提交 `src`、`dst`（各最多 16 个 IP 到并发数的映射），不提交原始连接表、载荷、密码或完整配置。
 
+1.0 `/report` 可选 `inventory_complete`（JSON 布尔值，省略视为 `false`）。Agent 仅在可信单宿主（非集群）Incus 返回的完整本地容器清单与本次报告一致时声明 `true`；集群不声明完整，避免成员迁移被误认为已删除。主控只随被接受的采样记录该标记，不刷新被拒绝上报的盘点。它供孤立历史清理判断，不是持久删除证明，不授予任何处置或宿主操作权限。旧 Agent 仍可上报。
+
 ### 被控控制能力与结果
 
 实例可上报 `uuid`（本地非零 `volatile.uuid`）、`ban`（布尔，是否有本系统受管标记，非一般 Incus 启动保护）、`ban_capable`（布尔）。旧上报仍有效；缺少 UUID/显式封禁状态或能力时主控不可控制。只有本机配置 `allow_control:true`、Incus 可信且支持 `instance_protection_start`、实例非临时且本地、处于 Running/Stopped 并满足保护归属等条件，Agent 才报告可控制。默认/未授权为只读；主控不能远程修改该开关。
@@ -194,9 +224,9 @@ Agent 的实例快照可含 `subnet_scan:{window_seconds:120,port,destinations,s
 v0.10.0 的本机独立业务备份由宿主机手动运行；后续版本提供独立授权的远程任务接口及只读任务历史（见文末），不将备份执行加入普通心跳采集流程。业务配置/凭据仍不属于 `/integrations`、数据库备份或 Agent token 文件。
 
 
-## 节点历史资源（下一版本开发）
+## 节点历史资源
 
-管理员认证 `POST /api/v1/host-history`（同源、`X-Audit: 1`）请求 `{"node":1,"hours":24}`；`hours` 只接受 1、6、24、72、168、336。返回 `node,hours,start,end,step,retention,interval,expected,samples,rows`，时间为 UTC Unix 秒，范围 `[start,end)`，依据 `raw_hours` 截断。每个 `rows[]` 元素含 `ts`（UTC 桶起点）、`samples`（有效上报条数）、`coverage`（逐字段有效值计数）及 `cpu,memory_pct,disk_pct,rx_rate,tx_rate,running,instances`。桶边界对齐 UTC，首尾桶可能部分覆盖。各值为对应字段有效样本的算术平均，不是时间加权平均、峰值或累计量；缺测为 `null`，有测量的 0 保留为 0。`expected` 仅为按当前节点 `interval` 估算的样本数，不能直接作为精确在线率；配置周期调整、启动或保留范围会改变预期覆盖。
+管理员认证 `POST /api/v1/host-history`（同源、`X-Audit: 1`）请求 `{"node":1,"hours":24}`；`hours` 只接受 1、6、24、72、168、336。返回 `node,hours,start,end,step,retention,interval,expected,samples,rows`，时间为 UTC Unix 秒，范围 `[start,end)`，依据该节点有效的 `raw_hours` 截断。每个 `rows[]` 元素含 `ts`（UTC 桶起点）、`samples`（有效上报条数）、`coverage`（逐字段有效值计数）及 `cpu,memory_pct,disk_pct,rx_rate,tx_rate,running,instances`。桶边界对齐 UTC，首尾桶可能部分覆盖。各值为对应字段有效样本的算术平均，不是时间加权平均、峰值或累计量；缺测为 `null`，有测量的 0 保留为 0。`expected` 仅为按当前节点 `interval` 估算的样本数，不能直接作为精确在线率；配置周期调整、启动或保留范围会改变预期覆盖。
 
 CPU 为整机百分比；内存和磁盘由单次有效用量/总量求百分比，零分母或超总量视为未知；磁盘仅宿主采样锚点文件系统，不代表所有 Incus 存储池。网络速率为所选默认路由接口 B/s（不是所有接口的合计，不叠加实例流量）。`running` / `instances` 为上报的本地容器运行/总数，不代表所有集群成员或虚拟机；旧版缺少整机数值时仍可显示已上报的容器数量。
 
@@ -208,7 +238,7 @@ CPU 为整机百分比；内存和磁盘由单次有效用量/总量求百分比
 Telegram `/health [页码]` 是已授权私聊中的只读命令，分页输出节点心跳、容量时间与覆盖、各池独立容量记录、TG 队列；不发起额外采集、不暴露凭据、不执行容器操作。历史/缺测不表示实时状态或零用量。
 
 
-## 逐池容量、维护和实例注记（未发布）
+## 逐池容量、维护和实例注记
 
 - `POST /pool-history` 需管理员会话，正文 `{node,pool,hours}`；`hours` 接受 1/6/24/72/168/336，受 `raw_hours` 截断。UTC 对齐的 `rows` 每桶只取最近测量（不是平均和峰值），`measured_at` 是观测时刻；`missing` 与 `unavailable` 分列、无效用量为 `null`。`samples` 是去重观测次数，`observed_buckets` 是有观测的桶数，`latest` 是查询窗口内最近原始观测；`series_started_at`、`interval` 标记代际起点和名义缓存周期。各池独立，换口径/确认移除会分代，不承诺识别未观测的同名重建。`pressure` 只反映在线节点新鲜且仍匹配最新心跳的池用量：`normal` / `warning`（≥80%） / `critical`（≥90%），否则 `unknown`；这不是告警，不触发处置或推送。`/storage` 与 `/purge` 的历史计数包含 `pool_samples`，不清理当前节点/池投影或防重放水位。
 - `POST /maintenance` 管理请求 `{node,target,uuid,minutes,reason}`。节点级 `target`/`uuid` 均为 `null`；实例级两者必填且必须指向最新接受清单的唯一身份。`minutes` 为 1–1440 时暂停，`0` 仅清除管理员暂停；原因最多 256 个可打印字符，新增必须非空。主控只暂停自动封禁、清空暂停范围的规则证据并停止尚未首次送达的自动预约；已送达结果仍接受且不再重发。普通告警、取证及手动操作不受暂停影响。一次成功的手动解封另设 30 分钟保护，重复回执不顺延；部署未新增 Agent 权限。`/dashboard` 节点与实例 `maintenance` 为 `null` 或 `{until,reason,source,admin_until,unban_until}`，`until` 显示该范围最晚保护结束；`admin_until` 只表示可单独移除的管理员暂停，`unban_until` 是解封保护的独立期限。普通日志与外部通知不含自由文本理由。
@@ -217,7 +247,7 @@ Telegram `/health [页码]` 是已授权私聊中的只读命令，分页输出�
 - TG `/digest [1|7]` 是已授权私聊的手动只读摘要，不是定时推送。窗口为 UTC 滚动半开区间；当前活动/待阅风险、节点在线、队列是即时快照。摘要仅返回计数，不发送目标、地址、自由文本、通知正文或回执内容。成功回执、失败、未下发取消/过期和结果不确定分开显示。
 
 
-## 自动封禁的连续采样门槛（未发布）
+## 自动封禁的连续采样门槛
 
 保持现有 `/abuse/policy` 结构、阈值和窗口；覆盖门槛固定，仅能减少自动处置，不影响普通风险告警、历史统计、手动操作或已下发任务的回执。单节点的名义周期为 `interval` 秒，有效相邻报告最大间隔为 `interval + max(3, min(30, floor(interval/3)))` 秒（15 秒周期对应 20 秒）。这不是整个窗口的在线率，不按零值或平均值补齐缺口。
 
@@ -392,7 +422,7 @@ Agent-only 接口使用当前节点 Bearer 令牌，不接受网页 Cookie 代�
 
 启用/更新只安排未来，UTC 周期最多一次尝试，错过/离线/忙不补跑；领取窗口半开，不能冒充停机总时限。领取前同事务复核，撤权/重绑/身份变化停用且不自动复活。计划/时隙表数据从数据库归档排除，恢复旧库清除，防任务重放。
 
-自动排队另写统一操作记录 `action:'backup/scheduled'`，含 `schedule:{plan,uuid,slot}`；其 90 天保留不依赖计划是否被删除。网页恢复 `restore/request` 记录后端确认的完整目标名。不记录业务凭据或归档内容。
+自动排队另写统一操作记录 `action:'backup/scheduled'`，含 `schedule:{plan,uuid,slot}`；其保留由全局 `operations_days` 控制，默认 90 天，不依赖计划是否被删除。网页恢复 `restore/request` 记录后端确认的完整目标名。不记录业务凭据或归档内容。
 
 ## 风险中心快捷审计身份绑定
 

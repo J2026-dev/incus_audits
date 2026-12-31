@@ -17,7 +17,7 @@ const ORIGIN = 'http://backup-progress.test';
 const NOW = 2000000000;
 const UUID = '11111111-1111-4111-8111-111111111111';
 const XSS = '<img src=x onerror="globalThis.__xss=1"><script>globalThis.__xss=1</script>';
-const SOURCES = ['index.html', 'style.css', 'api.js', 'app.js', 'management.js', 'preferences.js', 'version.js'];
+const SOURCES = ['index.html', 'style.css', 'api.js', 'app.js', 'data.js', 'management.js', 'preferences.js', 'version.js'];
 const PHASES = ['preflight', 'stop', 'snapshot', 'export', 'recovery', 'upload', 'cleanup'];
 const LABELS = ['前置检查', '停止实例', '创建快照', '导出归档', '恢复原状态', '上传归档', '清理临时文件'];
 const STATES = {running:'执行中（被控报告）', confirmed:'已确认（被控报告）',

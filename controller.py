@@ -17,6 +17,7 @@ import time
 from urllib.parse import urlsplit
 
 from audit import remote_backup, remote_restore, backup_schedules, risk_audit
+from audit import data_cleanup, data_inventory, data_retention
 from audit import store as s
 from audit.services import Services
 from audit.geoip import GeoDB
@@ -47,6 +48,8 @@ WEB_PERMISSIONS = {
     'restore/request': 'backup', 'restore/options': 'backup', 'restore/history': 'backup',
     'backup/schedules': 'backup', 'backup/schedule': 'backup',
     'system/health': 'superuser', 'storage': 'data', 'purge': 'data',
+    'data/inventory': 'data', 'data/preview': 'data', 'data/clean': 'data',
+    'data/retention': 'data', 'data/policy': 'data',
     'abuse/coverage': None, 'host-history': None, 'pool-history': None, 'network': None,
 }
 
@@ -444,6 +447,13 @@ class Handler(BaseHTTPRequestHandler):
             with s.connect(app.path) as db:
                 result = storage.preview(db, data)
             return self.send(result)
+        if route in ('data/inventory', 'data/preview', 'data/retention'):
+            with s.connect(app.path) as db:
+                self.session(db, 'superuser' if route == 'data/preview' and data.get('mode') == 'logs' else permission)
+                result = (data_inventory.inventory(db, data) if route == 'data/inventory' else
+                          data_retention.listing(db, data) if route == 'data/retention' else
+                          data_cleanup.preview(db, data))
+            return self.send(result)
         if path == '/api/v1/backup/history':
             with s.connect(app.path) as db:
                 self.session(db, permission)
@@ -496,6 +506,17 @@ class Handler(BaseHTTPRequestHandler):
         else:
             with s.connect(app.path, True) as db:
                 self.begin_operation(self.session(db, permission), route, data)
+                if route == 'data/clean' and data.get('mode') == 'logs':
+                    self.session(db, 'superuser')
+                if route == 'data/policy':
+                    s.require(not app.demo, '演示模式不保存清理策略')
+                    if data.get('action') == 'global':
+                        self.session(db, 'superuser')
+                    else:
+                        node = self.operation_node(db, data.get('node'))
+                        revision = data.pop('node_revision', None)
+                        if not node or not node['management_revision'] or revision != node['management_revision']:
+                            raise StaleNode
                 if route in NODE_WRITES:
                     node = self.operation_node(db, data.get(NODE_WRITES[route]))
                     revision = data.pop('node_revision', None)
@@ -505,6 +526,8 @@ class Handler(BaseHTTPRequestHandler):
                         risk_audit.validate(db, data | {'node_revision': revision})
                         data.pop('event')
                 elif route == 'purge':
+                    self.operation_node(db, data.get('node'))
+                elif route == 'data/clean':
                     self.operation_node(db, data.get('node'))
                 if path == '/api/v1/pair':
                     result['code'] = s.issue(db, data['name'])
@@ -546,6 +569,13 @@ class Handler(BaseHTTPRequestHandler):
                     result = abuse.configure(db, data)
                 elif path == '/api/v1/purge':
                     result = storage.purge(db, data)
+                elif route == 'data/clean':
+                    s.require(not app.demo, '演示模式不清理历史')
+                    result = data_cleanup.clean(db, data)
+                elif route == 'data/policy':
+                    result = data_retention.configure(db, data)
+                    if data.get('action') != 'global':
+                        s.rotate_node_revision(db, node['id'])
                 else:
                     return self.send({}, 404)
                 if route in NODE_CONFIGURATION:
