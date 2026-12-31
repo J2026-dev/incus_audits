@@ -1,6 +1,6 @@
 """Ingress regressions: actual TLS files, local port conflicts and CDN URL choices."""
-from contextlib import redirect_stdout
-from io import StringIO
+from contextlib import ExitStack, redirect_stdout
+from io import BytesIO, StringIO
 import os
 from pathlib import Path
 import shutil
@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import urllib.error
 
 from deploy import network, wizard
@@ -24,6 +24,49 @@ if not OPENSSL and os.name == 'nt':
 
 
 class Ingress(unittest.TestCase):
+    def test_direct_summary_has_no_cloudflare_guidance(self):
+        for selected in ({}, dict(IA_WEB_MODE='direct')):
+            with self.subTest(selected=selected), redirect_stdout(StringIO()) as output:
+                network.summary(dict(AUDIT_DOMAIN='audit.example.com') | selected)
+            self.assertEqual(output.getvalue().splitlines(), [
+                '网站及 Agent 配对地址：https://audit.example.com',
+                '放行 TCP 80/443；Caddy 自动签发及续期 HTTPS 证书。',
+            ])
+
+    def test_cloudflare_summary_separates_hostname_ssl_and_origin_port_rules(self):
+        for origin, external in (('18443', None), ('18443', '443'), ('8443', '8443'), ('2053', '2053')):
+            values = dict(AUDIT_DOMAIN='audit.example.com', IA_WEB_MODE='cloudflare', IA_ORIGIN_PORT=origin)
+            if external:
+                values['IA_PUBLIC_PORT'] = external
+            with self.subTest(origin=origin, external=external), redirect_stdout(StringIO()) as output:
+                network.summary(values)
+            lines = output.getvalue().splitlines()
+            expected = 'https://audit.example.com' + (':' + external if external not in (None, '443') else '')
+            self.assertEqual(lines[0], '网站及 Agent 配对地址：' + expected)
+            ssl_rule, = (line for line in lines if line.startswith('配置规则 (Configuration Rule)'))
+            self.assertIn('(http.host eq "audit.example.com")', ssl_rule)
+            self.assertIn('Full (strict) / Strict', ssl_rule)
+            self.assertIn('API ssl="strict"', ssl_rule)
+            port_rule, = (line for line in lines if '源站规则 (Origin Rule)' in line)
+            self.assertIn('(http.host eq "audit.example.com")', port_rule)
+            self.assertIn(f'Destination port（目标端口）设为 {origin}（IA_ORIGIN_PORT）', port_rule)
+            self.assertIn('保留原 Host 和 SNI', port_rule)
+            self.assertIn('规则 → 概述 → 创建规则 → 配置规则', output.getvalue())
+            self.assertIn('不是「源服务器规则」', output.getvalue())
+            self.assertIn('填写以下条件及 SSL 设置后点击部署', output.getvalue())
+            self.assertIn('若其他子域名依赖 Flexible，可保留全局 Flexible，不改其他子域名', output.getvalue())
+            self.assertIn('无需把原有严格模式降级', output.getvalue())
+            self.assertIn(f'防火墙/安全组放行 Cloudflare 到源站 TCP {origin}', output.getvalue())
+            self.assertIn('DNS 指向实际主控并开启橙云代理', output.getvalue())
+            self.assertIn('Always Use HTTPS', output.getvalue())
+            self.assertIn('不等同于加密回源', output.getvalue())
+            if external in (None, '443'):
+                self.assertTrue(port_rule.startswith('源站规则'))
+                self.assertNotIn('使用带端口的公开地址', output.getvalue())
+            else:
+                self.assertTrue(port_rule.startswith('如配置源站规则'))
+                self.assertIn(f'未改写端口时 Cloudflare 将回源到同一端口 {origin}', output.getvalue())
+
     def test_legacy_and_cloudflare_ports_and_public_urls(self):
         legacy = dict(AUDIT_DOMAIN='audit.example.com')
         self.assertEqual(network.published_ports(legacy), {80, 443})
@@ -82,7 +125,6 @@ class Ingress(unittest.TestCase):
         self.assertIsNone(network.NoRedirect().redirect_request(None, None, 302, 'Found', {}, 'https://other.invalid'))
 
     def test_public_probe_rejects_broken_proxy_despite_anonymous_401(self):
-        from unittest.mock import MagicMock
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             (folder / 'compose.env').write_text('AUDIT_DOMAIN=audit.example.com\n')
@@ -102,6 +144,118 @@ class Ingress(unittest.TestCase):
                         network.probe(folder)
                         request = factory.return_value.open.call_args.args[0]
                         self.assertEqual(request.data, b'[]')
+
+
+class PublicProbe(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.values = dict(AUDIT_DOMAIN='audit.example.com', IA_WEB_MODE='cloudflare',
+                           IA_ORIGIN_PORT='18443', IA_PUBLIC_PORT='443', IA_TLS_BUNDLE='bundle-' + 'a' * 32)
+        self.output = self.stack.enter_context(redirect_stdout(StringIO()))
+        self.stack.enter_context(patch.object(network, 'read_env', return_value=self.values))
+        self.stack.enter_context(patch.object(network, 'certificate_files'))
+        self.stack.enter_context(patch.object(network.socket, 'create_connection'))
+        context = self.stack.enter_context(patch.object(network.ssl, 'create_default_context')).return_value
+        context.verify_flags = 0
+        tls = context.wrap_socket.return_value.__enter__.return_value
+        tls.makefile.return_value.__enter__.return_value.readline.return_value = b'HTTP/1.1 200 OK\r\n'
+        self.opener = self.stack.enter_context(patch.object(network.urllib.request, 'build_opener')).return_value
+
+    def test_homepage_protocol_signature_is_exact_bounded_and_private(self):
+        signature = b'Client sent an HTTP request to an HTTPS server'
+        cases = (
+            (400, b'<pre>' + signature + b'</pre>', True),
+            (400, b'x' * (4096 - len(signature)) + signature, True),
+            (400, b'x' * (4097 - len(signature)) + signature, False),
+            (400, b'Bad request', False),
+            (400, signature[:-1], False),
+            (400, signature.lower(), False),
+            (502, signature, False),
+        )
+        for selected, origin, external in (('direct', '18443', '443'), ('cloudflare', '18443', '443'),
+                                            ('cloudflare', '8443', '8443')):
+            self.values.update(IA_WEB_MODE=selected, IA_ORIGIN_PORT=origin, IA_PUBLIC_PORT=external)
+            for status, body, matched in cases:
+                with self.subTest(mode=selected, origin=origin, status=status, body=body[:60]):
+                    payload = BytesIO(body + b'\nprivate-response-marker\x1b[31m')
+                    error = urllib.error.HTTPError('https://private-url.invalid/?secret', status, 'private-reason',
+                                                   {'Set-Cookie': 'private-header'}, payload)
+                    self.opener.open.reset_mock()
+                    self.opener.open.side_effect = error
+                    with patch.object(payload, 'read', wraps=payload.read) as read:
+                        with self.assertRaises(ValueError) as raised:
+                            network.probe(Path('unused-test-config'))
+                        if status == 400:
+                            read.assert_called_once_with(4096)
+                        else:
+                            read.assert_not_called()
+                    self.assertTrue(payload.closed)
+                    message = str(raised.exception)
+                    self.assertTrue(message.startswith('公网入口尚未通过'))
+                    self.assertEqual('HTTP/HTTPS 协议不匹配签名' in message, matched)
+                    if matched:
+                        self.assertIn('响应不能确定具体出错环节', message)
+                    if matched and selected == 'cloudflare':
+                        self.assertIn('本域名是否仍以 Flexible 回源', message)
+                        self.assertIn('Configuration Rule', message)
+                        self.assertIn('(http.host eq "audit.example.com")', message)
+                        self.assertIn('Full (strict) / Strict', message)
+                        self.assertIn('API ssl="strict"', message)
+                        self.assertIn('保留全局 Flexible，不改其他子域名', message)
+                        self.assertIn(f'(Origin Rule) 目标端口应为 {origin}', message)
+                        self.assertIn('保留原 Host 和 SNI', message)
+                        self.assertIn('Always Use HTTPS 不能代替加密回源', message)
+                    else:
+                        self.assertNotIn('Flexible', message)
+                        self.assertNotIn('Configuration Rule', message)
+                        self.assertNotIn('Origin Rule', message)
+                    for private in ('private-response-marker', 'private-url', 'private-reason', 'private-header', '\x1b'):
+                        self.assertNotIn(private, message + self.output.getvalue())
+                    self.opener.open.assert_called_once_with(network.public_url(self.values) + '/', timeout=12)
+
+    def test_unreadable_homepage_error_uses_generic_private_diagnostic(self):
+        payload = BytesIO()
+        self.opener.open.side_effect = urllib.error.HTTPError('https://audit.example.com/', 400, '', {}, payload)
+        with patch.object(payload, 'read', side_effect=OSError('private-read-error')):
+            with self.assertRaisesRegex(ValueError, '^公网入口尚未通过') as raised:
+                network.probe(Path('unused-test-config'))
+        self.assertNotIn('协议不匹配签名', str(raised.exception))
+        self.assertNotIn('private-read-error', str(raised.exception))
+        self.assertTrue(payload.closed)
+
+    def test_api_401_and_login_validation_400_are_preserved_without_signature_diagnosis(self):
+        signature = b'Client sent an HTTP request to an HTTPS server'
+        for origin, external in (('18443', '443'), ('8443', '8443')):
+            self.values.update(IA_ORIGIN_PORT=origin, IA_PUBLIC_PORT=external)
+            url = network.public_url(self.values)
+            for broken in (None, 'dashboard', 'login'):
+                with self.subTest(external=external, broken=broken):
+                    html = MagicMock()
+                    html.__enter__.return_value.status = 200
+                    html.__enter__.return_value.read.return_value = b'<title>Incus Audits</title>'
+                    dashboard = urllib.error.HTTPError(url, 400 if broken == 'dashboard' else 401, '', {}, BytesIO(signature))
+                    login_body = signature if broken == 'login' else '{"error":"请求参数不正确"}'.encode('utf8')
+                    login = urllib.error.HTTPError(url, 400, '', {}, BytesIO(login_body))
+                    self.opener.open.reset_mock()
+                    self.opener.open.side_effect = [html, dashboard, login]
+                    if broken:
+                        with self.assertRaisesRegex(ValueError, '^公网入口尚未通过') as raised:
+                            network.probe(Path('unused-test-config'))
+                        self.assertNotIn('协议不匹配签名', str(raised.exception))
+                        self.assertNotIn('Flexible', str(raised.exception))
+                    else:
+                        network.probe(Path('unused-test-config'))
+                    calls = self.opener.open.call_args_list
+                    self.assertEqual(calls[0].args[0], url + '/')
+                    self.assertEqual(calls[1].args[0].full_url, url + '/api/v1/dashboard')
+                    if broken != 'dashboard':
+                        request = calls[2].args[0]
+                        self.assertEqual(request.full_url, url + '/api/v1/login')
+                        self.assertEqual(request.data, b'[]')
+                        self.assertEqual(request.get_header('Origin'), url)
+                    dashboard.close()
+                    login.close()
 
 
 @unittest.skipUnless(OPENSSL, 'requires OpenSSL to create ephemeral test certificates')
@@ -153,6 +307,9 @@ class OriginTLS(unittest.TestCase):
             self.assertEqual((bundle / 'origin.key').read_text(), key.read_text())
             self.assertNotIn(key.read_text(), (folder / 'compose.env').read_text())
             self.assertNotIn(key.read_text(), output.getvalue())
+            self.assertIn('「配置规则」决定 HTTPS 加密回源', output.getvalue())
+            self.assertIn('「源服务器规则」决定回源目标端口', output.getvalue())
+            self.assertIn('规则 → 概述 → 创建规则 → 配置规则', output.getvalue())
             with (patch.object(wizard, 'save', side_effect=save), patch.object(network, 'check_ports'),
                   patch('builtins.input', side_effect=[''] * 9)):
                 wizard.configure(folder)

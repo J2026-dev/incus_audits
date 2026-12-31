@@ -237,6 +237,8 @@ def ingress(folder, values):
                                         default=values['IA_ORIGIN_PORT'] if int(values['IA_ORIGIN_PORT']) in network.CF_HTTPS_PORTS else '8443')
         values['IA_PUBLIC_PORT'] = values['IA_ORIGIN_PORT']
     print('在 Cloudflare → SSL/TLS → Origin Server 创建覆盖审计域名的 Origin CA 证书。')
+    print('若其他子站需要 Flexible，可保留全站设置；仅为本审计域名创建「配置规则」，将 SSL 设为 Full (strict)。')
+    print('「配置规则」决定 HTTPS 加密回源；「源服务器规则」决定回源目标端口，二者不能相互替代。完成安装后显示具体配置指引。')
     print('可直接粘贴 PEM 证书和未加密私钥，或从本机文件导入；也可使用其他受信任 CA 证书。证书由管理员更新。')
     print(f'校验通过并完成向导后自动保存到 {folder / "tls"}，无需手工创建证书文件。')
     current = None

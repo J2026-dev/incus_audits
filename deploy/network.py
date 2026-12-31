@@ -17,6 +17,7 @@ import urllib.request
 CF_HTTPS_PORTS = {443, 2053, 2083, 2087, 2096, 8443}
 PEM_LIMIT = 131072
 PARAMETER_ERROR = '请求参数不正确'
+HTTP_TO_HTTPS_SIGNATURE = b'Client sent an HTTP request to an HTTPS server'
 
 
 def read_env(folder):
@@ -182,11 +183,18 @@ def summary(values):
         return
     origin = port(values['IA_ORIGIN_PORT'])
     print(f'源站只发布 TCP {origin}（HTTPS），不发布 80/443。')
-    print('Cloudflare：DNS 橙云代理；SSL/TLS 选择 Full (strict)；为本域名开启 Always Use HTTPS。')
+    print(f'Cloudflare：本域名 DNS 指向实际主控并开启橙云代理；防火墙/安全组放行 Cloudflare 到源站 TCP {origin}。')
+    print('控制台入口：规则 → 概述 → 创建规则 → 配置规则（不是「源服务器规则」）；名称可填「审计站 HTTPS 回源」，填写以下条件及 SSL 设置后点击部署。')
+    match = f'(http.host eq "{values["AUDIT_DOMAIN"]}")'
+    print(f'配置规则 (Configuration Rule)：匹配当前主机名 {match}，SSL 设为 Full (strict) / Strict（API ssl="strict"）。')
+    print('仅覆盖审计域名的回源加密模式；若其他子域名依赖 Flexible，可保留全局 Flexible，不改其他子域名，无需把原有严格模式降级。')
+    rule = f'源站规则 (Origin Rule)：匹配 {match}，Destination port（目标端口）设为 {origin}（IA_ORIGIN_PORT）；保留原 Host 和 SNI。'
     if values.get('IA_PUBLIC_PORT', '443') == '443':
-        print(f'Origin Rules：匹配主机名 {values["AUDIT_DOMAIN"]}，Destination port 改为 {origin}；保留原 Host 和 SNI。')
+        print(rule)
     else:
-        print('使用带端口的公开地址；未改写端口时 Cloudflare 将回源到同一端口。')
+        print(f'使用带端口的公开地址；未改写端口时 Cloudflare 将回源到同一端口 {origin}。')
+        print('如配置' + rule + ' 不要改为其他端口。')
+    print('为本域名开启 Always Use HTTPS；它只将访客 HTTP 重定向到 HTTPS，不等同于加密回源，不能代替上述 SSL 配置规则。')
     print('缓存规则：本域名绕过缓存（至少 /api/v1/*）；Agent 接口避免交互式浏览器验证。')
     print('Origin CA 证书由管理员更新；现有 Agent 若公开地址变化，需在被控重新配置配对。')
     print('本机校验匹配关系、域名及有效期；证书签发信任与 Full (strict) 回源结果需在 Cloudflare 确认。')
@@ -217,10 +225,27 @@ def probe(folder):
                     raise ValueError('本机 HTTPS 回源检查失败')
         print('本机高位端口 HTTPS 与已配置证书：通过')
     opener = urllib.request.build_opener(NoRedirect)
+    failure = '公网入口尚未通过，请检查 DNS、CDN 回源端口、Full (strict)、缓存及验证规则'
     try:
-        with opener.open(url + '/', timeout=12) as response:
-            if response.status != 200 or b'Incus Audits' not in response.read(262144):
-                raise ValueError('公网返回的网页与预期不符')
+        try:
+            with opener.open(url + '/', timeout=12) as response:
+                if response.status != 200 or b'Incus Audits' not in response.read(262144):
+                    raise ValueError('公网返回的网页与预期不符')
+        except urllib.error.HTTPError as exc:
+            # Only inspect the first page's bounded error body, never API errors.
+            # The signature identifies a protocol mismatch, not its specific hop.
+            with exc:
+                if exc.code == 400 and HTTP_TO_HTTPS_SIGNATURE in exc.read(4096):
+                    failure = ('公网入口尚未通过：首页 HTTP 400 命中 HTTP/HTTPS 协议不匹配签名；'
+                               '请检查链路中是否有代理以明文 HTTP 连接 HTTPS 端口，响应不能确定具体出错环节。')
+                    if mode(values) == 'cloudflare':
+                        failure += ('请核查本域名是否仍以 Flexible 回源：创建配置规则 (Configuration Rule)，'
+                                    f'仅匹配 (http.host eq "{values["AUDIT_DOMAIN"]}")，'
+                                    'SSL 设 Full (strict) / Strict（API ssl="strict"），'
+                                    '保留全局 Flexible，不改其他子域名；源站规则 (Origin Rule) 目标端口应为 '
+                                    f'{port(values["IA_ORIGIN_PORT"])}，保留原 Host 和 SNI。'
+                                    'Always Use HTTPS 不能代替加密回源。')
+            raise
         request = urllib.request.Request(url + '/api/v1/dashboard', headers={'X-Audit': '1', 'Sec-Fetch-Site': 'same-origin'})
         try:
             opener.open(request, timeout=12).close()
@@ -243,7 +268,7 @@ def probe(folder):
         else:
             raise ValueError('公网 API 代理链检查失败')
     except (OSError, ValueError):
-        raise ValueError('公网入口尚未通过，请检查 DNS、CDN 回源端口、Full (strict)、缓存及验证规则') from None
+        raise ValueError(failure) from None
     print('公网 HTTPS、页面、API 代理链与未登录认证：通过')
 
 

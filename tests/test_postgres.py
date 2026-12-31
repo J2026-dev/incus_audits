@@ -226,6 +226,9 @@ class PostgreSQL(unittest.TestCase):
             history = host_history.history(db, dict(node=1,hours=1))
             self.assertEqual(history['samples'], 2)
             self.assertEqual(next(b['cpu'] for b in history['rows'] if b['samples']), 42)
+            self.assertEqual(history['summary']['cpu'], dict(count=2, mean=42, min=42, max=42,
+                             first=observed, last=self.ts))
+            self.assertEqual((history['first_sample'], history['last_sample']), (observed, self.ts))
             pool_query = dict(node=1,pool='pool-a',hours=1)
             pools = pool_history.history(db,pool_query)
             self.assertEqual((pools['samples'],pools['pressure'],pools['latest']['used']),(1,'warning',82))
@@ -234,10 +237,82 @@ class PostgreSQL(unittest.TestCase):
             self.assertEqual(preview['counts']['samples'], 2)
             storage.purge(db, dict(scope, counts=preview['counts'], confirm='清除历史'))
             self.assertEqual(storage.preview(db, scope)['counts']['samples'], 0)
-            self.assertEqual(host_history.history(db, dict(node=1,hours=1))['samples'], 0)
+            cleared = host_history.history(db, dict(node=1,hours=1))
+            self.assertEqual(cleared['samples'], 0)
+            self.assertIsNone(cleared['first_sample'])
+            self.assertIsNone(cleared['last_sample'])
+            self.assertEqual(cleared['summary']['cpu'], dict(count=0, mean=None, min=None,
+                             max=None, first=None, last=None))
             self.assertEqual(pool_history.history(db,pool_query)['samples'], 0)
             self.assertEqual(s.dashboard(db)['nodes'][0]['host']['backup_status'], receipt)
             self.assertEqual(len(s.dashboard(db)['nodes'][0]['instances']), 1)
+
+    def test_host_history_raw_summary_window_and_generation(self):
+        first = self.ts
+        with s.connect(None, True) as db:
+            token = s.enroll(db, s.issue(db, 'history'))
+            other = s.enroll(db, s.issue(db, 'other-history'))
+
+            def push(host, bearer=token, sampled=None):
+                return s.report(db, bearer, dict(arch='test', version='test', host=host,
+                                instances=[], sampled=self.ts if sampled is None else sampled))
+
+            def query(node=1, hours=1):
+                return host_history.history(db, dict(node=node, hours=hours))
+
+            push(dict(cpu=0, rx_rate=0))
+            push(dict(cpu=99))  # Same timestamp is not a second accepted sample.
+            self.ts += 15
+            push(dict(cpu=100))
+            self.ts += 15
+            push({})  # An accepted report can have no valid CPU measurement.
+            push(dict(cpu=99), bearer=other)
+            data = query()
+            self.assertEqual(data['samples'], 3)
+            self.assertEqual(data['summary']['cpu'], dict(count=2, mean=50, min=0, max=100,
+                             first=first, last=first + 15))
+            self.assertEqual(next(r['cpu'] for r in data['rows'] if r['samples']), 50)
+            self.assertEqual(data['summary']['rx_rate'], dict(count=1, mean=0, min=0, max=0,
+                             first=first, last=first))
+            self.assertEqual(data['summary']['tx_rate'], dict(count=0, mean=None, min=None,
+                             max=None, first=None, last=None))
+            self.assertEqual(data['summary']['running'], dict(count=3, mean=0, min=0, max=0,
+                             first=first, last=self.ts))
+            self.assertEqual((data['first_sample'], data['last_sample']), (first, self.ts))
+            self.assertEqual(query(node=2)['summary']['cpu']['mean'], 99)
+            self.assertNotIn('host_epoch', data)
+            json.dumps(data, allow_nan=False)
+
+            push(dict(cpu=7), sampled=self.ts + 2)
+            self.assertEqual(query(), data)  # Future report is accepted but not yet visible.
+            self.ts += 2
+            self.assertEqual(query()['summary']['cpu'], dict(count=3, mean=35.667, min=0,
+                             max=100, first=first, last=self.ts))
+
+            self.ts = first + 3600
+            s.configure(db, {'raw_hours': 1})
+            retained = query(hours=6)
+            self.assertEqual((retained['start'], retained['end']), (first + 1, self.ts + 1))
+            self.assertEqual(retained['samples'], 3)
+            self.assertEqual(retained['summary']['cpu'], dict(count=2, mean=53.5, min=7,
+                             max=100, first=first + 15, last=first + 32))
+            self.assertIsNone(retained['summary']['rx_rate']['mean'])
+
+            token = s.enroll(db, s.rebind(db, dict(id=1, confirm='history')))
+            self.assertEqual(query()['samples'], 0)
+            self.assertIsNone(query()['first_sample'])
+            push(dict(cpu=25), bearer=token)
+            fresh = query()
+            self.assertEqual(fresh['summary']['cpu'], dict(count=1, mean=25, min=25, max=25,
+                             first=self.ts, last=self.ts))
+            self.assertEqual((fresh['first_sample'], fresh['last_sample']), (self.ts, self.ts))
+            scope = dict(node=1, start=0, end=self.ts + 1)
+            counts = storage.preview(db, scope)['counts']
+            self.assertEqual(counts['host_samples'], 5)
+            storage.purge(db, dict(scope, counts=counts, confirm='清除历史'))
+            self.assertEqual(query()['samples'], 0)
+            self.assertEqual(query()['summary']['cpu']['count'], 0)
+            self.assertEqual(query(node=2)['summary']['cpu']['mean'], 99)
 
     def seed_control(self):
         with s.connect(None, True) as db:

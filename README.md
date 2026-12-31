@@ -45,14 +45,23 @@ setup=$(curl -fsSL https://raw.githubusercontent.com/J2026-dev/incus_audits/main
 
 | 入口选择 | 公开 URL 示例 | 主机回源端口与用户操作 |
 |---|---|---|
-| 对外标准 HTTPS `443` | `https://audit.example.com` | 回源端口可选 `1024..65535`，默认 `8443`；用户手工为该主控域名创建 Origin Rule，将 Destination port（目标端口）设为所选回源端口，保留原 Host 和 SNI。公网 `443` 由 Cloudflare 提供，不要求主机绑定 `443` |
-| 对外 URL 带端口 | `https://audit.example.com:8443` | 仅可选高位 HTTPS 端口 `2053/2083/2087/2096/8443`，默认 `8443`；外部端口与主机回源端口必须同值，用户需核查没有将目标端口改为其他值的规则 |
+| 对外标准 HTTPS `443` | `https://audit.example.com` | 回源端口可选 `1024..65535`，默认 `8443`；须为该主控域名创建 Origin Rule，将 Destination port（目标端口）设为所选 `IA_ORIGIN_PORT`（例如 `18443`），保留原 Host 和 SNI。公网 `443` 由 Cloudflare 提供，不要求主机绑定 `443`，公开 URL 不附加回源端口 |
+| 对外 URL 带端口 | `https://audit.example.com:8443` | 仅可选高位 HTTPS 端口 `2053/2083/2087/2096/8443`，默认 `8443`；外部端口与主机回源端口必须同值。未改写时回源到同一端口；如有 Origin Rule，其目标端口也须为该值，并保留原 Host 和 SNI，不能改为其他端口 |
 
-向导/`summary` 提示用户启用域名的橙云代理、将 SSL/TLS 设为 **Full (strict)**、为本域名开启 Always Use HTTPS、绕过缓存（至少 `/api/v1/*`），并避免对 Agent 接口启用交互式浏览器验证。这些提示不代表相应 Cloudflare 配置已验证。
+首次安装和 `sudo iaudit config` 的命令行摘要（`summary`）会区分以下两类规则。若其他子域名必须继续使用 **Flexible**，保留现有全局 Flexible，仅覆盖审计域名；不要为解决审计站点问题改动其他站点的加密模式。以下 `audit.example.com` 为示例，规则应使用向导保存的当前主机名：
+
+控制台入口为 **规则 → 概述 → 创建规则 → 配置规则**，不是「源服务器规则」。规则名称可填「审计站 HTTPS 回源」；条件选「主机名 → 等于 → 当前审计域名」，添加下述 SSL 设置后点击「部署」。若现有全局已是严格模式，无需改成 Flexible；这里说明的是其他子站依赖 Flexible 时的独立覆盖办法。界面中的「源服务器规则」也称「源站规则」，仅在第二步单独设置端口。
+
+1. **配置规则（Configuration Rule）控制回源加密**：匹配主机名等于当前审计域名，表达式例如 `(http.host eq "audit.example.com")`，不要用整个区域或通配符匹配。将 **SSL** 设为 **Full (strict)**；配置规则界面可能显示为 **Strict**，API 值是 `ssl: "strict"`。仅对该主机名使用 HTTPS 并校验回源证书，其他子域名继续沿用全局 Flexible。
+2. **源站规则（Origin Rule）控制目标端口**：同样按 `(http.host eq "audit.example.com")` 精确匹配，**Destination port（目标端口）设为所选 `IA_ORIGIN_PORT`**（例如 `18443`），保留原 **Host 和 SNI**，无需覆盖它们。标准公开 `443` 入口必须用此规则转到高位回源端口；带端口入口未改写时沿用同一端口，如设置规则也应保持同值。端口规则不会把 Flexible 改为 HTTPS 回源，不能代替第一条 SSL 配置规则。
+
+该域名 DNS 应指向**实际运行主控的源站**并启用橙云代理；防火墙及安全组须放行 Cloudflare 到**所选 TCP 回源端口**（例如 `18443`，不是固定只放行 `8443` 或 `443`）。为本域名开启 **Always Use HTTPS**，它只将访客 HTTP 请求重定向到 HTTPS，**不等同于加密回源**，也不能代替 SSL 配置规则。为本域名绕过缓存（至少 `/api/v1/*`），并避免对 Agent 接口启用交互式浏览器验证。这些提示不代表相应 Cloudflare 配置已验证。
 
 向导、配置摘要（`summary`）和网络 `probe` 共用同一 `public_url` 计算：标准 `443` 不附加回源端口，带端口入口保留对外端口。摘要将其显示为“网站及 Agent 配对地址”；该地址目前不会自动写入网页 Agent 安装命令。`sudo iaudit config` 可修改域名、入口模式、回源/对外端口及导入证书，自动选用对应入口覆盖文件并重建 API、前端。已配对 Agent 的地址不会自动更新或重新绑定；公开 URL 变化时，用户须在对应被控逐台自行迁移地址或重新配对，并核对恢复上报。
 
 `sudo iaudit probe` 先检查数据库与内部 API；网络部分在 `cloudflare` 模式下先检查本机回源：校验证书文件，通过 `127.0.0.1:回源端口` 建立 TLS，以配置域名为 SNI，使用已导入证书作为信任锚校验证书和主机名，并要求 `GET /` 返回 HTTP `200`。以导入证书作为本机信任锚不证明其签发 CA 被 Cloudflare 信任，仍需用户在 Cloudflare 确认 Full (strict) 回源结果。本机回源检查不验证公网防火墙，也不单独检查本机仪表板 API。随后通过 `public_url` 检查公网 HTTPS：首页须返回 `200` 且包含 `Incus Audits` 页面标识，未登录 `/api/v1/dashboard` 须返回 `401`，还会向 `/api/v1/login` POST JSON `[]`，要求返回 `400` 且 JSON `error` 为“请求参数不正确”，以确认请求经内部反代令牌校验后到达参数校验；这不提供账号或密码，不进行账号登录尝试。以上公网请求均不接受重定向。公网检查失败会报告“公网入口尚未通过”，提示核查 DNS、CDN 回源端口、Full (strict)、缓存及验证规则；本机通过不等于公网就绪。公网检查不强制检查真实 Cloudflare 响应标识，也不读取 CF 控制台配置，检查通过仅说明该 URL 的网页、API 代理链与未登录认证响应符合预期，不能证明已经过 Cloudflare 或其配置正确。
+
+若公网**首页**返回 HTTP `400`，且响应前 **4 KiB** 含精确签名 `Client sent an HTTP request to an HTTPS server`，`probe` 保留“公网入口尚未通过”前缀并给出 HTTP/HTTPS 协议不匹配提示；不输出原始响应、响应头或异常详情。该签名不能确定具体出错环节；Cloudflare 模式下应核查该主机名是否仍以 Flexible 明文回源，并按上述两条规则分别设置 Strict 和所选目标端口，同时检查其他代理的回源协议。其他 `400` 不据此判断为 Flexible；API 登录参数校验的预期 `400` 仍按原来的 JSON 内容验证，不使用这条首页诊断。
 
 验证进度：真实本机 **Caddy 2.10.2** 已完成回环 TLS、域名 SNI、普通域名及 `域名:8443` Host 场景，并通过实际 Controller 的测试账号登录。该受控登录验证与日常 `probe` 的无账号参数校验请求不同。**Compose 2.39.4** 的配置合并、端口映射及只读挂载验证已通过；尚未实跑 Linux Docker 发布模式，真实 Cloudflare 专用域名集成验收也未完成。这几层验证分别记录，不相互替代。
 
@@ -69,7 +78,7 @@ sudo docker compose --env-file /etc/incus-audits/compose.env -f compose.yaml -f 
 sudo docker compose --env-file /etc/incus-audits/compose.env -f compose.yaml -f compose.cloudflare.yaml up -d --build --wait
 ```
 
-官方参考：[代理支持的网络端口](https://developers.cloudflare.com/fundamentals/reference/network-ports/)、[Origin Rules 设置（Destination port）](https://developers.cloudflare.com/rules/origin-rules/features/)、[Origin CA 证书](https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/)。Cloudflare 端配置均由用户操作。
+官方参考：[配置规则 SSL 设置（Strict / API strict）](https://developers.cloudflare.com/rules/configuration-rules/settings/)、[SSL/TLS 加密模式与按主机名配置](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/)、[代理支持的网络端口](https://developers.cloudflare.com/fundamentals/reference/network-ports/)、[Origin Rules 设置（Destination port）](https://developers.cloudflare.com/rules/origin-rules/features/)、[Origin CA 证书](https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/)。Cloudflare 端配置均由用户操作。
 
 ### 被控
 
@@ -273,9 +282,11 @@ sudo iaudit container-backup default example-container 12345678-1234-4123-8123-1
 恢复演练应将可信文件下载到私有目录，先校验 SHA-256，在测试环境恢复成新实例身份（支持该选项的 Incus 如 `incus import backup.tar.gz new-container --copy`；需检查目标网络、配置和其他设备，不启动未知业务容器）。网页恢复、预定备份、保留策略和更多容量口径在 [长期功能路线图](docs/ROADMAP.md) 持续推进。
 
 
-### 节点历史监控（开发中）
+### 节点历史监控
 
 主控为每次有效节点上报保存一份简化的整机历史，按时间段展示 CPU、内存、宿主采样文件系统、默认路由网卡速率和本地已上报的容器数量。缺测保留为空，不伪装为 0；每个字段按实际有效样本取平均。记录与容器流量不相加，重新绑定后的宿主趋势与旧代隔离。历史沿用管理台「原始数据保留」设置；数据清理预览和 PostgreSQL 数据库归档包含新增节点历史。升级前的数据不回填。独立业务备份的凭据和数据仍留在被控宿主机。
+
+从「节点与实例 → 宿主机资源历史」或「Agent 管理 → 资源历史」进入，可选最近 1 小时、6 小时、24 小时、3 天、7 天、14 天共六种时间窗。CPU、内存、宿主采样文件系统、默认路由网卡下行/上行、运行中/全部实例共七项指标展示原始有效样本均值、最低/最高、有效/实际报告数量、缺测覆盖及首末观测时间；均值不是时间加权，采样极值也不是采样间隔内的瞬时峰值。保留期不足所选时间窗时提示截短，不回填缺失历史。本轮增量须线上升级后用真实上报验收；详见 [使用说明与统计口径](docs/HOST_HISTORY.md)。
 
 
 自动处置的附加保护：策略默认关闭，节点存在未完成请求、间隔不足、已用完滚动预算或同批多个实例同时出现异常时，不新增自动封禁；后台保留未执行原因供人工复核，不将风险指标直接当作违规结论。TG 可在已授权私聊使用 `/health` 查看节点心跳、容量覆盖和各存储池记录。独立业务备份状态命令还显示本机最近一次备份的最小安全回执；本机回执默认不上报；远程备份使用独立任务记录，不会触发定时备份。

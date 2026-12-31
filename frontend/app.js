@@ -447,6 +447,7 @@ function hostHistoryControls() {
 function hostHistoryCurrent(request) {
   return Boolean(state && page === "nodes" && hostHistoryOpen &&
     hostHistoryRequest === request && node()?.id === request.node &&
+    node().revision === request.revision &&
     (!request.seen || node().seen >= request.seen) && hostHistoryHours === request.hours);
 }
 function paintHostHistory(request) {
@@ -455,7 +456,7 @@ function paintHostHistory(request) {
 }
 async function loadHostHistory() {
   if (!state || page !== "nodes" || !hostHistoryOpen || !node()) return;
-  const request = {node:node().id, seen:node().seen, hours:hostHistoryHours, status:"loading"};
+  const request = {node:node().id, revision:node().revision, seen:node().seen, hours:hostHistoryHours, status:"loading"};
   hostHistoryRequest = request;
   paintHostHistory(request);
   try {
@@ -502,16 +503,32 @@ function hostHistoryRows(data) {
   return data.rows.filter(r => r && Number.isFinite(r.ts) && r.ts + data.step > data.start && r.ts < data.end)
     .sort((a, b) => a.ts - b.ts);
 }
+function hostHistoryStats(data, metric) {
+  // Peaks must come from raw accepted samples, never from bucket means. Keep
+  // older controllers useful, but do not invent their missing extrema/times.
+  const stats = data.summary?.[metric.key], total = historyNumber(data.samples);
+  if (!stats || !Number.isInteger(stats.count) || stats.count < 0 || total == null || stats.count > total) return null;
+  if (stats.count === 0) return stats.mean == null && stats.min == null && stats.max == null ? stats : null;
+  if (![stats.mean, stats.min, stats.max].every(v => historyNumber(v) != null) ||
+      stats.min > stats.max || stats.min - stats.mean > 0.00051 || stats.mean - stats.max > 0.00051 ||
+      !Number.isInteger(stats.first) || !Number.isInteger(stats.last) || stats.first > stats.last ||
+      stats.first < data.start || stats.last >= data.end) return null;
+  return stats;
+}
 function hostHistoryChart(data, rows, metric, cap) {
   const valid = rows.flatMap(r => {
     const v = historyValue(r, metric);
     return v ? [{...v, ts:r.ts, samples:historyNumber(r.samples)}] : [];
   });
-  const count = valid.reduce((sum, v) => sum + v.count, 0);
-  const average = count ? valid.reduce((sum, v) => sum + v.value * v.count, 0) / count : null;
+  const stats = hostHistoryStats(data, metric);
+  const count = stats ? stats.count : valid.reduce((sum, v) => sum + v.count, 0);
+  const average = stats ? stats.mean : count ? valid.reduce((sum, v) => sum + v.value * v.count, 0) / count : null;
   const total = historyNumber(data.samples);
-  const heading = `<div class="host-history-metric"><b>${metric.label}</b><small>有效采样加权平均</small><strong>${historyFormat(metric, average)}</strong>
-    <small>指标覆盖 ${unit(count)} / ${unit(total)} 条实际记录</small></div>`;
+  const missing = total == null ? null : Math.max(0, total - count);
+  const heading = `<div class="host-history-metric"><b>${metric.label}</b><small>${stats ? "有效原始采样平均" : "有效采样加权平均（分桶近似）"}</small><strong>${historyFormat(metric, average)}</strong>
+    <small>指标覆盖 ${unit(count)} / ${unit(total)} 条实际记录 · 缺测 ${unit(missing)} 条</small></div>
+    <div class="host-history-extrema"><span>采样最低<b>${stats ? historyFormat(metric, stats.min) : "—"}</b></span><span>采样最高<b>${stats ? historyFormat(metric, stats.max) : "—"}</b></span></div>
+    <small class="host-history-observed">${stats?.count ? `有效观测 ${date(stats.first)} 至 ${date(stats.last)}` : stats ? "该指标没有有效观测" : "旧主控未提供原始采样极值与观测时间"}</small>`;
   if (!valid.length) return `<div class="host-history-card">${heading}<div class="host-history-empty">该指标暂无有效采样</div></div>`;
   const w = 340, h = 120, left = 82, right = w - 10, top = 10, base = h - 10;
   const x = t => left + (right - left) * (t - data.start) / (data.end - data.start);
@@ -545,6 +562,8 @@ function hostHistoryResult() {
   const data = request.data, rows = hostHistoryRows(data);
   const samples = historyNumber(data.samples), expected = historyNumber(data.expected);
   const interval = historyNumber(data.interval), retention = historyNumber(data.retention);
+  const first = data.first_sample, last = data.last_sample;
+  const observed = Number.isInteger(first) && Number.isInteger(last) && first >= data.start && first <= last && last < data.end;
   const duration = data.step >= 3600 ? unit(data.step / 3600, " 小时") : data.step >= 60 ? unit(data.step / 60, " 分钟") : unit(data.step, " 秒");
   const caps = {pct:100, rate:1, count:1};
   for (const row of rows) for (const metric of hostHistoryMetrics) {
@@ -556,10 +575,12 @@ function hostHistoryResult() {
   caps.count = historyCeiling(caps.count);
   return `<div class="host-history-summary" role="status"><b>${date(data.start)} 至 ${date(data.end)}（不含）</b>
       <small>实际记录 ${unit(samples)} 条 · 当前采样周期 ${unit(interval, " 秒")} · 按当前周期估算约 ${unit(expected)} 次（非采样可靠率，历史周期可能不同）</small>
-      <small>每桶 ${duration} · 明细保留 ${unit(retention, " 小时")} · 重新绑定后从新时间线开始显示。</small></div>
+      <small>每桶 ${duration} · 明细保留 ${unit(retention, " 小时")} · 重新绑定后从新时间线开始显示。</small>
+      ${observed ? `<small>实际首末报告 ${date(first)} 至 ${date(last)}；两者之间不代表持续采样。</small>` : ""}
+      ${retention != null && request.hours > retention ? `<small class="host-history-retention">所选 ${unit(request.hours, " 小时")} 超过明细保留范围，仅查询最近 ${unit(retention, " 小时")}；不会补回已清理或升级前的数据。</small>` : ""}</div>
     ${samples === 0 ? empty("所选时段暂无宿主机采样", "可能尚未上报、超出保留范围或节点已重新绑定；缺失数据不补零。") : `<div class="host-history-charts">${hostHistoryMetrics.map(m => hostHistoryChart(data, rows, m, caps[m.kind])).join("")}</div>
-      <small class="host-history-note"><i></i>阴影 / 断线 = 该指标缺失，不作插值。曲线点为桶内有效采样平均值；实例数为上报数量的平均值（非峰值）。磁盘为宿主机所测锚点文件系统（非存储池合计），速率为默认路由所选网卡的字节/秒（非全部网卡或容器流量合计）。</small>`}
-    <small>仅展开、切换节点或时段、点击刷新历史时读取；上方实际查询时间不随实时快照自动变化。</small>`;
+      <small class="host-history-note"><i></i>阴影 / 断线 = 整桶没有该指标有效数据，不作插值；桶内少量采样不代表整桶完整覆盖。曲线点为桶内平均值，采样最高/最低取自有效原始记录，不是曲线极值，也不代表采样间隔内的真实瞬时峰值。缺测数只计算已接收报告中缺失的指标，不包括未收到的报告。实例数为上报数量，磁盘为宿主机所测锚点文件系统（非存储池合计），速率为默认路由所选网卡的字节/秒（非全部网卡或容器流量合计）。</small>`}
+    <small>仅展开、切换节点或时段、节点绑定/配置版本变更、点击刷新历史时读取；普通实时快照更新不会重复查询历史。</small>`;
 }
 
 // Each measurement has its own denominator. Several pools can share one

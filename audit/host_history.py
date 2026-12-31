@@ -41,7 +41,7 @@ def record(db, node, sampled, host, instances):
 
 
 def history(db, data):
-    """Sample-weighted (not time-weighted) means and per-metric sample counts.
+    """Sample-weighted means, raw-sample summaries and per-metric counts.
 
     Empty buckets are explicit. The expected count is an approximation using
     the current configured sampling interval; intervals can change historically.
@@ -61,11 +61,18 @@ def history(db, data):
                         **{key: None for key in METRICS})
                for ts in range(first, end, step)}
     total = 0
+    first_sample = last_sample = None
+    summary = {key: dict(count=0, mean=None, min=None, max=None, first=None, last=None)
+               for key in METRICS}
+    sums = dict.fromkeys(METRICS, 0)
     query = 'SELECT ts,metrics FROM host_samples WHERE node=? AND epoch=? AND ts>=? AND ts<? ORDER BY ts'
     for row in getattr(db, 'stream', db.execute)(query, (ident, node['host_epoch'], start, end)):
         bucket = buckets[row['ts'] // step * step]
         bucket['samples'] += 1
         total += 1
+        if first_sample is None:
+            first_sample = row['ts']
+        last_sample = row['ts']
         metrics = json.loads(row['metrics'])
         for key in METRICS:
             value = metrics.get(key)
@@ -73,12 +80,26 @@ def history(db, data):
                 continue
             bucket[key] = (bucket[key] or 0) + value
             bucket['coverage'][key] += 1
+            stats = summary[key]
+            if not stats['count']:
+                stats['min'] = stats['max'] = value
+                stats['first'] = row['ts']
+            else:
+                stats['min'] = min(stats['min'], value)
+                stats['max'] = max(stats['max'], value)
+            stats['count'] += 1
+            stats['last'] = row['ts']
+            sums[key] += value
     for bucket in buckets.values():
         for key in METRICS:
             count = bucket['coverage'][key]
             if count:
                 bucket[key] = round(bucket[key] / count, 3)
+    for key, stats in summary.items():
+        if stats['count']:
+            stats['mean'] = round(sums[key] / stats['count'], 3)
     interval = node['interval']
     return dict(node=ident, hours=hours, start=start, end=end, step=step, retention=retention,
                 rows=list(buckets.values()), samples=total, interval=interval,
+                summary=summary, first_sample=first_sample, last_sample=last_sample,
                 expected=(end - start + interval - 1) // interval)
