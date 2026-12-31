@@ -21,12 +21,14 @@ import tempfile
 import agent
 from agent_backup import BackupTarget, load_config, probe_local_incus, run_backup
 from agent_backup_cli import CONF, CONFIG, PAIR, control_disabled, private_config_slot
+from backup_status import validate_backup_timeline
 
 AUTH = CONF / 'remote-backup.json'
 LOCK = CONF / 'backup-maintenance.lock'
 AUTH_LIMIT = 1024
 CLAIM = '/api/v1/backup/claim'
 RESULT = '/api/v1/backup/result'
+TIMELINE = '/api/v1/backup/timeline'
 CONSENT = 'AUTHORIZE REMOTE BACKUP'
 JOB_FIELDS = {'id', 'target', 'uuid', 'allow_stop'}
 OBJECT_NAME = re.compile(r'ia-backup-[0-9a-f]{64}\.tar\.gz')
@@ -212,6 +214,7 @@ def _worker_once():
     except Exception:
         print('remote_backup_claim_pairing_changed', file=sys.stderr)
         return 1  # Never use stale credentials to acknowledge the claim.
+    timeline = None
     try:
         target, allow_stop = _parse_job(job)
         if _ready_config(fingerprint) != config:
@@ -221,15 +224,35 @@ def _worker_once():
         payload = dict(id=ident, status='failed', error='preflight')
     else:
         try:
-            payload = _outcome(ident, run_backup(exec_config, target, allow_stop=allow_stop, incus_socket=socket_path))
+            outcome = run_backup(exec_config, target, allow_stop=allow_stop, incus_socket=socket_path)
+            payload = _outcome(ident, outcome)
+            # Observational metadata must never alter the backup's outcome or
+            # make an older controller reject its legacy final result.
+            try:
+                timeline = validate_backup_timeline(getattr(outcome, 'timeline', None), outcome=payload['status'])
+            except (Exception, KeyboardInterrupt):
+                pass
         except (Exception, KeyboardInterrupt):
             payload = _needs_review(ident)
     try:
-        _post(pair, RESULT, payload)
+        acknowledgment = _post(pair, RESULT, payload)
+        if (type(acknowledgment) is not dict or acknowledgment.keys() != {'ok'} or
+                acknowledgment['ok'] is not True):
+            raise ValueError('Result not confirmed')
     except Exception:
         # No re-execution or result retry. The server owns unresolved claims.
         print('remote_backup_result_unconfirmed', file=sys.stderr)
         return 1
+    if timeline is not None:
+        try:
+            acknowledgment = _post(pair, TIMELINE, dict(id=ident, timeline=timeline))
+            if (type(acknowledgment) is not dict or acknowledgment.keys() != {'ok'} or
+                    acknowledgment['ok'] is not True):
+                raise ValueError('Timeline not confirmed')
+        except (Exception, KeyboardInterrupt):
+            # A rolling-upgrade old controller may not implement this route.
+            # No result retry, no backup re-execution, and no changed exit code.
+            print('remote_backup_timeline_unconfirmed', file=sys.stderr)
     return 0
 
 

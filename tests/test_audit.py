@@ -55,7 +55,12 @@ class Sampling(unittest.TestCase):
                                     'user.user-data': 'tenant-password'},
                    expanded_devices={'os': {'type': 'disk', 'path': '/', 'size': '512MiB'},
                                      'eth0': {'type': 'nic', 'limits.max': '100Mbit'}})
-        sampler = agent.Sampler(connections=False)
+        # Synthetic PID 91 must not resolve to an unrelated real host process.
+        # A shared host netns correctly suppresses network attribution in the
+        # sampler, so isolate procfs for this counters/allowance-only fixture.
+        proc = tempfile.TemporaryDirectory()
+        self.addCleanup(proc.cleanup)
+        sampler = agent.Sampler(connections=False, proc_root=Path(proc.name))
         first = sampler.measure([row, dict(row, type='virtual-machine'),dict(row, location='b')], 'a', 1)
         self.assertEqual(len(first), 1)
         self.assertNotIn('tenant-password', str(first))

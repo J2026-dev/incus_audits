@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from audit import administrators, auth, store as s
 from controller import Controller
+from backup_status import TIMELINE_PHASES
 
 
 PASSWORD = 'local-management-test-password'
@@ -53,7 +54,7 @@ class ManagementAPI(unittest.TestCase):
         self.agent = enrolled['token']
         with s.connect(self.path, True) as db:
             self.node = db.execute('SELECT id FROM nodes WHERE name=?', ('management-node',)).fetchone()[0]
-            s.enroll(db, s.issue(db, 'other-management-node'))
+            self.other_agent = s.enroll(db, s.issue(db, 'other-management-node'))
             self.other_node = db.execute('SELECT id FROM nodes WHERE name=?', ('other-management-node',)).fetchone()[0]
             now = s.now()
             jobs = [
@@ -104,6 +105,58 @@ class ManagementAPI(unittest.TestCase):
     def database_state(self):
         with s.connect(self.path) as db:
             return tuple(db.iterdump())
+
+    def timeline(self):
+        return dict(version=1, duration_ms=14, stages=[dict(
+            phase=phase, status='skipped' if phase in ('stop', 'recovery') else 'confirmed',
+            started_ms=index * 2, finished_ms=index * 2 + 1)
+            for index, phase in enumerate(TIMELINE_PHASES)])
+
+    def test_final_timeline_agent_auth_and_browser_readonly_projection(self):
+        job = '33333333-3333-4333-8333-000000000001'
+        payload = dict(id=job, timeline=self.timeline())
+        before = self.database_state()
+        for cookie in (None, self.full, self.backup, self.monitor):
+            self.request('backup/timeline', 401, payload, cookie)
+        self.request('backup/timeline', 401, payload,
+                     headers={'Authorization': 'Bearer ' + self.other_agent})
+        self.assertEqual(self.database_state(), before)
+        headers = {'Authorization': 'Bearer ' + self.agent, 'X-Audit': None, 'Origin': None}
+        self.request('backup/timeline', 200, payload, headers=headers)
+        frozen = self.database_state()
+        self.request('backup/timeline', 200, payload, headers=headers)
+        self.assertEqual(self.database_state(), frozen)
+        history, _ = self.request('backup/history', 200, HISTORY, self.backup)
+        row = next(row for row in history['rows'] if row['id'] == job)
+        self.assertEqual(row['timeline'], payload['timeline'])
+        self.assertEqual(row['status'], 'succeeded')
+        self.assertEqual(self.database_state(), frozen)
+
+    def test_final_timeline_strict_body_and_immutable_receipt(self):
+        payload = dict(id='33333333-3333-4333-8333-000000000001', timeline=self.timeline())
+        headers = {'Authorization': 'Bearer ' + self.agent}
+        before = self.database_state()
+        for bad in ({}, {'id': payload['id']}, payload | {'path': '/private'},
+                    payload | {'timeline': None}, payload | {'timeline': self.timeline() | {'url': 'https://private.invalid'}},
+                    payload | {'timeline': self.timeline() | {'version': True}}):
+            with self.subTest(keys=list(bad)):
+                self.request('backup/timeline', 400, bad, headers=headers)
+                self.assertEqual(self.database_state(), before)
+        raw = json.dumps(payload)[:-1] + ',"id":"' + payload['id'] + '"}'
+        self.request('backup/timeline', 400, payload, headers=headers, raw=raw)
+        self.request('backup/timeline', 200, payload, headers=headers)
+        frozen = self.database_state()
+        changed = payload | {'timeline': self.timeline() | {'duration_ms': 15}}
+        self.request('backup/timeline', 400, changed, headers=headers)
+        self.assertEqual(self.database_state(), frozen)
+
+    def test_final_timeline_demo_mode_denies_even_valid_agent(self):
+        self.api.demo = True
+        before = self.database_state()
+        self.request('backup/timeline', 401,
+                     dict(id='33333333-3333-4333-8333-000000000001', timeline=self.timeline()),
+                     headers={'Authorization': 'Bearer ' + self.agent})
+        self.assertEqual(self.database_state(), before)
 
     def test_full_backup_and_monitor_permission_matrix(self):
         for account, cookie, history_status, health_status in (

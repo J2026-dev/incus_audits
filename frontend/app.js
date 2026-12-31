@@ -1337,6 +1337,70 @@ function remoteBackupReason(dashboard, n, r, identity) {
     return "此节点已有备份请求未结束，请等待后刷新。";
   return "";
 }
+const remoteBackupPhases = [
+  ["preflight", "前置检查"], ["stop", "停止实例"], ["snapshot", "创建快照"],
+  ["export", "导出归档"], ["recovery", "恢复原状态"], ["upload", "上传归档"], ["cleanup", "清理临时文件"],
+];
+const remoteBackupStageStatuses = {
+  not_attempted: ["未尝试", "gray"], skipped: ["已跳过", "gray"],
+  confirmed: ["已报告确认", ""], failed: ["已报告失败", "warn"], uncertain: ["结果不确定", "warn"],
+};
+function remoteBackupElapsed(ms) {
+  const hours = Math.floor(ms / 3600000), minutes = Math.floor(ms % 3600000 / 60000);
+  const seconds = ms % 60000 / 1000;
+  return `${hours ? hours + "小时 " : ""}${minutes ? minutes + "分 " : ""}${seconds || !hours && !minutes ? seconds + "秒" : ""}`.trim();
+}
+function validRemoteBackupTimeline(timeline, outcome) {
+  // Match the strict final-metadata contract, including outcome consistency.
+  // Validation can reject a receipt; it must never manufacture stage outcomes.
+  const exactKeys = (value, keys) => value !== null && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+  if (!["succeeded", "failed", "uncertain"].includes(outcome) ||
+      !exactKeys(timeline, ["version", "duration_ms", "stages"]) || timeline.version !== 1 ||
+      !Number.isSafeInteger(timeline.duration_ms) || timeline.duration_ms < 0 || timeline.duration_ms > 52 * 3600000 ||
+      !Array.isArray(timeline.stages) || timeline.stages.length !== remoteBackupPhases.length) return false;
+  let previous = 0;
+  for (const [i, [phase]] of remoteBackupPhases.entries()) {
+    const stage = timeline.stages[i];
+    if (!exactKeys(stage, ["phase", "status", "started_ms", "finished_ms"]) || stage.phase !== phase ||
+        typeof stage.status !== "string" || !Object.hasOwn(remoteBackupStageStatuses, stage.status)) return false;
+    if (stage.status === "not_attempted") {
+      if (stage.started_ms !== null || stage.finished_ms !== null || ["preflight", "cleanup"].includes(phase)) return false;
+    } else {
+      if (!Number.isSafeInteger(stage.started_ms) || !Number.isSafeInteger(stage.finished_ms) ||
+          previous > stage.started_ms || stage.started_ms > stage.finished_ms || stage.finished_ms > timeline.duration_ms) return false;
+      previous = stage.finished_ms;
+    }
+    if (stage.status === "skipped" && !["stop", "recovery", "cleanup"].includes(phase)) return false;
+  }
+  const statuses = Object.fromEntries(timeline.stages.map(stage => [stage.phase, stage.status]));
+  if (outcome === "succeeded" && (!["preflight", "snapshot", "export", "upload", "cleanup"].every(phase => statuses[phase] === "confirmed") ||
+      !(statuses.stop === statuses.recovery && ["skipped", "confirmed"].includes(statuses.stop)))) return false;
+  if (outcome === "failed" && (!["snapshot", "export", "upload"].every(phase => statuses[phase] === "not_attempted") ||
+      !["stop", "recovery"].every(phase => ["not_attempted", "skipped"].includes(statuses[phase])) ||
+      !["confirmed", "skipped"].includes(statuses.cleanup))) return false;
+  return true;
+}
+function remoteBackupTimeline(timeline, outcome) {
+  const valid = validRemoteBackupTimeline(timeline, outcome);
+  const missing = timeline == null;
+  return `<section class="remote-backup-timeline" aria-label="最终阶段回执">
+    <b>最终阶段回执</b><small>${valid ? `任务总耗时：${remoteBackupElapsed(timeline.duration_ms)}。这是最终回执，不是实时阶段进度。` : missing ?
+      "尚未收到阶段时间线：可能是最终元数据尚未送达、旧版 Agent 未提供或字段缺失；各阶段未知，不能由任务结果推断。" :
+      "阶段时间线格式无效或版本不受支持；各阶段未知，不能由任务结果推断。"}</small>
+    <ol class="remote-backup-stages">${remoteBackupPhases.map(([phase, title], i) => {
+      const rawStage = Array.isArray(timeline?.stages) ? timeline.stages[i] : null;
+      const stage = rawStage?.phase === phase ? rawStage : null;
+      const known = stage && typeof stage.status === "string" && Object.hasOwn(remoteBackupStageStatuses, stage.status);
+      const attempted = valid && stage.status !== "not_attempted";
+      const [label, tone] = valid ? remoteBackupStageStatuses[stage.status] : ["未知", "gray"];
+      const unknown = stage && !known && typeof stage.status === "string" ? `<small>未知状态：${esc(stage.status)}</small>` : "";
+      return `<li class="remote-backup-stage"><div class="row"><b>${title}</b>${tag(label, tone)}</div>
+        <small>开始偏移：${valid ? attempted ? "+" + remoteBackupElapsed(stage.started_ms) : "未尝试" : "未知"} · 阶段耗时：${valid ? attempted ? remoteBackupElapsed(stage.finished_ms - stage.started_ms) : "—" : "未知"}</small>${unknown}</li>`;
+    }).join("")}</ol>
+    <small>阶段状态仅为被控报告。上传确认不等于已验证可恢复；恢复原状态不等于当前仍在运行，也不是从归档还原。</small>
+  </section>`;
+}
 function remoteBackupSummary(summary, {historical = false} = {}) {
   if (!summary) return "<small>暂无远程备份请求记录。</small>";
   const [label, tone] = Object.hasOwn(remoteBackupStatuses, summary.status) ? remoteBackupStatuses[summary.status] : ["状态未知", "warn"];
@@ -1352,7 +1416,8 @@ function remoteBackupSummary(summary, {historical = false} = {}) {
       ${typeof artifact.object_name === "string" && artifact.object_name ? `<div><small>对象名称</small>${commandBox(esc(artifact.object_name), "remote-backup-object")}</div>` : ""}
       ${Number.isSafeInteger(artifact.size_bytes) && artifact.size_bytes >= 0 ? `<small>归档大小：${artifact.size_bytes.toLocaleString()} 字节</small>` : ""}
       ${typeof artifact.sha256 === "string" && /^[0-9a-f]{64}$/i.test(artifact.sha256) ? `<div><small>SHA-256</small>${commandBox(esc(artifact.sha256), "remote-backup-sha256")}</div>` : ""}
-      <small>此记录不代表归档已验证可恢复。</small></div>` : ""}</div>`;
+      <small>此记录不代表归档已验证可恢复。</small></div>` : ""}
+    ${remoteBackupTimeline(summary.timeline, summary.status)}</div>`;
 }
 function remoteBackupPanel(n, r, i) {
   if (!hasPermission("backup")) return "";

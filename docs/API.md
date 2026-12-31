@@ -243,7 +243,18 @@ PostgreSQL 使用只读、可重复读快照；不新增存储或迁移，不写
 - `POST /backup/request`：管理员会话及同源 `X-Audit: 1`。请求恰含 `{id,target,uuid,confirm,allow_stop}`；`id` 为节点 ID，`confirm` 等于完整 `project/name`，`uuid` 来自当前实例，`allow_stop` 为显式布尔。拒绝演示模式、无近期上报/未就绪节点、身份变更、封禁或允许封禁的实例及同节点冲突作业。请求 300 秒未领取即过期。
 - `POST /backup/claim`：被控 Bearer，`{ready:true}` 更新就绪并一次性领取匹配当前实例的任务，`{ready:false}` 清除就绪。不取消已领取任务。响应为 `{job:null}` 或 `{job:{id,target,uuid,allow_stop}}`；此处 `id` 为任务 UUID。超过 100 秒未报告就绪即失效。回包丢失不会再次投递同一任务。
 - `POST /backup/result`：同一被控 Bearer，`{id,status,error}`；`status:"succeeded"` 要求 `error:null` 并附 `artifact:{object_name,size_bytes,sha256}`。`failed` 仅接受 `preflight` 或 `backup_failed`，`uncertain` 仅接受 `needs_review`。仅允许已领取任务提交，重传必须与已记录结果一致。不存在的任务或其他节点任务不会披露信息；未收到有效回执的任务超时记不确定。
-- `GET /dashboard` 的节点含布尔 `remote_backup_ready` 与 `remote_backup_busy`，实例可含最新 `remote_backup:{id,status,created,finished,error,artifact}`。不提供归档下载地址或业务 WebDAV 配置；作业表和就绪表不随审计数据库恢复重放。
+- `POST /backup/timeline`：同一被控 Bearer 的可选最终阶段元数据，正文恰为 `{id,timeline}`，仅在旧协议 `/backup/result` 已成功确认后单独发送，见下节。普通网页账号不能写入此端点。
+- `GET /dashboard` 的节点含布尔 `remote_backup_ready` 与 `remote_backup_busy`，实例可含最新 `remote_backup:{id,status,created,finished,error,artifact}`，以及可选 `timeline`。不提供归档下载地址或业务 WebDAV 配置；作业表和就绪表不随审计数据库恢复重放。
+
+### 最终阶段时间线（非实时进度）
+
+`timeline` 恰含 `{version:1,duration_ms,stages}`。`duration_ms` 为整数 `0..187200000`（52 小时），取自被控单调时钟的相对耗时，不是服务器时间戳。`stages` 恰有七行，顺序固定为 `preflight,stop,snapshot,export,recovery,upload,cleanup`，分别表示前检、停机、快照、导出、恢复原运行状态、上传和临时文件清理。每行恰含 `{phase,status,started_ms,finished_ms}`；`status` 为 `not_attempted/skipped/confirmed/failed/uncertain`，不接受活动中状态或任意错误文本。
+
+`not_attempted` 的两个偏移均为 `null`，且不能用于前检/清理；其他状态必须是 `0 <= started_ms <= finished_ms <= duration_ms` 的整数，按阶段顺序不得重叠或回退。`skipped` 只允许停机、原状态恢复或清理；前检只能为确认、失败或不确定。初始已停止实例的停机和原状态恢复通常都跳过；不是操作失败。作业成功时前检、快照、导出、上传和清理须确认，停机/恢复须同为跳过或同为确认；作业失败时不能附上已执行备份阶段。阶段状态只是被控观察，不能据此断定归档可恢复或实例当前仍在运行。
+
+接收要求该任务属于当前认证节点，已经领取且已记录 `succeeded/failed/uncertain` 终态。首份元数据只在服务端终态时间后 **300 秒内**接收；写入后不可替换，同值规范化重传在任务仍保留时幂等。端点不创建、领取、重试任务，不改结果、终态时间、就绪状态或操作记录；单份规范化 JSON 限 4096 字符，无路径、名称、URL、凭据、错误原文或业务内容。
+
+Worker 先发送原有终态，仅收到严格的 `{ok:true}` JSON 对象确认后才尽力补发一次时间线；结果未确认时不补发，也不重试备份或结果。时间线确认同样要求严格的 `{ok:true}`；该补发未确认只记录固定提示，不重新运行备份或改变总体退出结果。新 Worker 对旧主控不支持端点的情况仅记录固定的元数据未确认提示；旧 Worker 不发送此字段仍可使用现有协议。元数据缺失、丢失、时间过窗或格式异常均不从总体结果补造阶段；历史/仪表板仅在字段有效时投影，否则省略。新增 `remote_backup_jobs.timeline` 可空列由启动迁移补齐；随该任务清除，继续随任务表一起排除数据库归档/恢复重放。没有新增后台线程、实时上报、阶段百分比或网页恢复入口。
 
 ### 容器备份任务历史
 
@@ -262,7 +273,7 @@ PostgreSQL 使用只读、可重复读快照；不新增存储或迁移，不写
 | `before` | 首次为 `null`，后续使用 `next_before` 正整数游标；只返回 `seq < before`。 |
 | `limit` | 整数 `1–100`，网页使用 25；按任务 `seq` 倒序，不按创建时间排序。 |
 
-返回 `{generated_at,retention_days:30,rows,next_before}`。每行恰含 `seq,id,node,node_name,target,uuid,allow_stop,status,created,claimed,finished,error,artifact`：`id` 为任务 UUID，`node_name` 为当前节点名称；`allow_stop` 是当时请求的布尔停机授权，领取和结束时间可为 `null`。没有下一页时 `next_before:null`；翻页保持筛选条件，刷新从第一页开始，每页有各自的查询时间。
+返回 `{generated_at,retention_days:30,rows,next_before}`。每行包含固定字段 `seq,id,node,node_name,target,uuid,allow_stop,status,created,claimed,finished,error,artifact`，可另含上述有效的最终 `timeline`：`id` 为任务 UUID，`node_name` 为当前节点名称；`allow_stop` 是当时请求的布尔停机授权，领取和结束时间可为 `null`。没有下一页时 `next_before:null`；翻页保持筛选条件，刷新从第一页开始，每页有各自的查询时间。
 
 `pending` 到达领取期限时只读投影为 `expired`，`finished` 为领取截止时间、`error:"not_claimed"`；`claimed` 达到领取后 52 小时仍无有效结果时投影为 `uncertain`，`finished` 为该超时边界、`error:"needs_review"`。筛选、翻页使用同一投影语义，查询不更新任务表、不触发过期维护或删除。`claimed` 不表示正在停机、快照或上传；`succeeded` 是被控确认的完成回执，仍不证明归档可恢复。其他错误仅投影 `preflight/backup_failed/needs_review/not_claimed` 或 `null`，不返回原始异常。
 

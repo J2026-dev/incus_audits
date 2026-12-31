@@ -94,6 +94,7 @@ def init(path):
         for table, column, dtype in [('nodes', 'host_epoch', 'TEXT'), ('nodes', 'pool_sampled', 'BIGINT'), ('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
                                      ('reports', 'node', 'BIGINT'), ('reports', 'evidence', 'TEXT'),
                                      ('nodes', 'coverage_since', 'BIGINT'), ('nodes', 'management_revision', 'TEXT'),
+                                     ('remote_backup_jobs', 'timeline', 'TEXT'),
                                      ('abuse_observations', 'cadence', 'BIGINT'),
                                      ('abuse_observations', 'prior_sampled', 'BIGINT')]:
             columns = db.execute(f'SELECT * FROM {table} LIMIT 0').description

@@ -22,11 +22,16 @@ const STATES = ['pending', 'claimed', 'succeeded', 'failed', 'uncertain', 'expir
 // In-memory test hook follows host_history_ui_test.cjs. It does not replace any
 // production implementation. Public settings/instance entry points run separately;
 // component tests can then proceed even if those entries fetch unrelated APIs.
-const HOOK = '\n;globalThis.__managementUiTest = Object.freeze({refresh, managementViews});\n';
+const HOOK = '\n;globalThis.__managementUiTest = Object.freeze({refresh, managementViews, remoteBackupSummary});\n';
 const sha = source => crypto.createHash('sha256').update(source).digest('hex');
 const deferred = () => {let resolve; const promise = new Promise(r => {resolve = r;}); return {promise, resolve};};
 const admin = role => ({username: role === 'full' ? 'qa-root' : 'qa-' + role,
   superuser: role === 'full', permissions: role === 'backup' ? ['backup'] : []});
+const PHASES = ['preflight','stop','snapshot','export','recovery','upload','cleanup'];
+const PHASE_LABELS = ['前置检查','停止实例','创建快照','导出归档','恢复原状态','上传归档','清理临时文件'];
+const timeline = () => ({version:1,duration_ms:7000,stages:PHASES.map((phase,i)=>
+  ({phase,status:'confirmed',started_ms:i*1000,finished_ms:(i+1)*1000}))});
+const receipt = extra => ({...jobs().find(row=>row.status==='succeeded'),...extra});
 
 function dashboard(role) {
   const instance = (name, cpu, uuid) => ({name, project:'default', uuid, status:'Stopped', ban:false,
@@ -164,7 +169,13 @@ async function harness(browser, width, role) {
   p.on('pageerror',e=>h.pageErrors.push(e.message));
   p.on('console',m=>{if(m.type()==='error')h.consoleErrors.push(m.text());});
   p.on('dialog',async d=>{h.violations.push({kind:'javascript-dialog',message:d.message()});await d.dismiss();});
-  await p.addInitScript(()=>{localStorage.pause='yes';globalThis.__xss=0;});
+  await p.addInitScript(()=>{
+    localStorage.pause='yes';globalThis.__xss=0;globalThis.__receiptTimers={timeout:0,interval:0};
+    for(const [name,key] of [['setTimeout','timeout'],['setInterval','interval']]) {
+      const original=globalThis[name];
+      globalThis[name]=function(...args){globalThis.__receiptTimers[key]++;return original.apply(this,args);};
+    }
+  });
   h.view=p.locator('#backup-history-view');h.cards=h.view.locator('.management-history-card');
   h.apiRequests=()=>h.requests.filter(r=>r.path.startsWith('/api/v1/'));
   h.lastQuery=()=>h.apiRequests().filter(r=>r.path==='/api/v1/backup/history').at(-1)?.query;
@@ -191,12 +202,15 @@ async function geometry(h, label) {
   const value=await h.page.evaluate(()=>{
     const root=document.documentElement;
     return {viewport:innerWidth,client:root.clientWidth,scroll:root.scrollWidth,
-      panels:[...document.querySelectorAll('dialog[open],#workspace,main,.management-filters,.management-history-card,.management-health-card')]
+      panels:[...document.querySelectorAll('dialog[open],#workspace,main,.management-filters,.management-history-card,.management-health-card,.remote-backup-summary,.remote-backup-timeline,.remote-backup-stage')]
         .filter(e=>e.getClientRects().length).map(e=>{const r=e.getBoundingClientRect();
-          return {selector:e.className||e.id||e.tagName,left:r.left,right:r.right};})};
+          return {selector:e.className||e.id||e.tagName,left:r.left,right:r.right,client:e.clientWidth,scroll:e.scrollWidth};})};
   });
   assert.ok(value.scroll<=value.client+1,label+': '+JSON.stringify(value));
-  for(const p of value.panels)assert.ok(p.left>=-1&&p.right<=value.viewport+1,label+': '+JSON.stringify(p));
+  for(const p of value.panels) {
+    assert.ok(p.left>=-1&&p.right<=value.viewport+1,label+': '+JSON.stringify(p));
+    if(p.selector.startsWith('remote-backup'))assert.ok(p.scroll<=p.client+1,label+': '+JSON.stringify(p));
+  }
   return value;
 }
 async function backdrop(h) {
@@ -216,6 +230,23 @@ async function preferences(h, {sort='cpu',direction='asc',columns=['identity','r
   await form.locator('[type=submit]').click();await expect(p.locator('dialog')).not.toBeVisible();
 }
 
+async function openReceipt(h, row) {
+  h.rows=[row];await h.load();await h.openHistory();
+  const baseline={requests:h.requests.length,apiRequests:h.apiRequests().length,timers:await h.page.evaluate(()=>globalThis.__receiptTimers)};
+  await h.cards.first().locator('[data-action=backupHistoryDetail]').click();
+  await expect(h.page.locator('.remote-backup-stage')).toHaveCount(7);
+  await receiptReadonly(h,baseline);return baseline;
+}
+async function receiptReadonly(h, baseline) {
+  const p=h.page;
+  await p.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+  assert.equal(h.requests.length,baseline.requests,'Receipt rendering must not add any request');
+  assert.deepEqual(await p.evaluate(()=>globalThis.__receiptTimers),baseline.timers,'Receipt rendering must not add timers');
+  await expect(p.locator('dialog')).toHaveAttribute('data-backdrop-dismiss','');
+  await expect(p.locator('dialog form,dialog input,dialog select,dialog [data-action=remoteBackup],dialog [data-action=refreshRemoteBackup],dialog [role=progressbar],dialog progress')).toHaveCount(0);
+  await expect(p.locator('.remote-backup-timeline button,.remote-backup-timeline a')).toHaveCount(0);
+}
+
 async function main() {
   const args=process.argv.slice(2);let channel='chrome';
   if(args.length){assert.equal(args.length,2);assert.equal(args[0],'--channel');channel=args[1];}
@@ -225,7 +256,7 @@ async function main() {
   assert.ok(relative.startsWith('.local'+path.sep+'management-ui')&&!path.isAbsolute(relative));
   const sourceHashes=Object.fromEntries([...SOURCES].map(name=>[name,sha(fs.readFileSync(path.join(ROOT,'frontend',name)))]));
   const report={started:new Date().toISOString(),fixtureOnly:true,sourceHashes,channel,cases:[],
-    testHook:'Exports refresh/managementViews only; production functions remain unchanged',
+    testHook:'Exports refresh/managementViews/remoteBackupSummary; production functions remain unchanged',
     allowlist:['GET dashboard','POST system/health {}','POST backup/history (fixed seven keys)',
       'GET integrations (full account, empty synthetic config)', 'POST network (fixed read-only instance query)']};
   const browser=await chromium.launch({headless:true,...(channel==='chrome'?{channel}:{}),args:[
@@ -245,7 +276,11 @@ async function main() {
     result.requests=h.apiRequests();result.violations=h.violations;result.routeErrors=h.routeErrors;
     result.pageErrors=h.pageErrors;result.consoleErrors=h.consoleErrors;
     const shot=path.join(OUTPUT,name+'.png');
-    try{await h.page.screenshot({path:shot,fullPage:true});result.screenshot=path.relative(ROOT,shot).split(path.sep).join('/');}
+    try{
+      const finalReceipt=name.includes('timeline');
+      if(finalReceipt)await h.page.locator('.remote-backup-timeline').scrollIntoViewIfNeeded();
+      await h.page.screenshot({path:shot,fullPage:!finalReceipt});result.screenshot=path.relative(ROOT,shot).split(path.sep).join('/');
+    }
     catch(e){result.status='failed';result.error=[result.error,'Screenshot: '+e.message].filter(Boolean).join('\n');}
     report.cases.push(result);await h.close();console.log(result.status.toUpperCase(),name);
     if(result.error)console.error(result.error);
@@ -381,6 +416,151 @@ async function main() {
       result.geometry.push(await geometry(h,'artifact'));await h.closeModal();
       h.dash.administrator=admin('full');await h.refreshDashboard();await h.openHealth();
       result.geometry.push(await geometry(h,'health'));await backdrop(h);
+    },{width});
+    await test('11-timeline-final-success-readonly-no-new-requests',async(h,result)=>{
+      const baseline=await openReceipt(h,receipt({timeline:timeline()})),p=h.page;
+      await expect(p.locator('.remote-backup-summary > .annotation-heading')).toContainText('报告成功');
+      assert.deepEqual(await p.locator('.remote-backup-stage b').allTextContents(),PHASE_LABELS);
+      await expect(p.locator('.remote-backup-stage .badge')).toHaveText(Array(7).fill('已报告确认'));
+      await expect(p.locator('.remote-backup-stage').nth(5)).toContainText('开始偏移：+5秒 · 阶段耗时：1秒');
+      await expect(p.locator('.remote-backup-timeline')).toContainText('任务总耗时：7秒');
+      await expect(p.locator('.remote-backup-timeline')).toContainText('不是实时阶段进度');
+      await expect(p.locator('.remote-backup-timeline')).toContainText('上传确认不等于已验证可恢复');
+      await expect(p.locator('.remote-backup-timeline')).toContainText('恢复原状态不等于当前仍在运行');
+      await expect(p.locator('dialog')).toContainText('网页恢复尚未开放');
+      await expect(p.locator('dialog')).not.toContainText('完整阶段进度尚未提供');
+      await receiptReadonly(h,baseline);
+      result.assertions.push('All seven reported confirmations; overall result and recovery caveats retained; no new requests or timers');
+    });
+    await test('12-timeline-partial-failure-skipped-not-attempted',async(h,result)=>{
+      const value=timeline(),states=['confirmed','skipped','confirmed','failed','uncertain','not_attempted','skipped'];
+      value.stages.forEach((stage,i)=>Object.assign(stage,{status:states[i]},states[i]==='not_attempted'?{started_ms:null,finished_ms:null}:{}));
+      const baseline=await openReceipt(h,receipt({status:'uncertain',error:'needs_review',timeline:value}));
+      const p=h.page;await expect(p.locator('.remote-backup-summary > .annotation-heading')).toContainText('结果不确定');
+      await expect(p.locator('.remote-backup-stage .badge')).toHaveText(['已报告确认','已跳过','已报告确认','已报告失败','结果不确定','未尝试','已跳过']);
+      await expect(p.locator('.remote-backup-stage').nth(5)).toContainText('开始偏移：未尝试 · 阶段耗时：—');
+      await expect(p.locator('.control-error')).toContainText('备份可能已部分执行');
+      await expect(p.locator('.remote-backup-artifact')).toHaveCount(0);
+      const failed={version:1,duration_ms:0,stages:PHASES.map(phase=>({phase,
+        status:phase==='preflight'?'failed':phase==='cleanup'?'skipped':'not_attempted',
+        started_ms:['preflight','cleanup'].includes(phase)?0:null,finished_ms:['preflight','cleanup'].includes(phase)?0:null}))};
+      await p.evaluate(row=>{document.querySelector('.remote-backup-summary').outerHTML=
+        globalThis.__managementUiTest.remoteBackupSummary(row,{historical:true});},receipt({status:'failed',timeline:failed}));
+      await expect(p.locator('.remote-backup-summary > .annotation-heading')).toContainText('报告失败');
+      await expect(p.locator('.remote-backup-stage .badge')).toHaveText(['已报告失败','未尝试','未尝试','未尝试','未尝试','未尝试','已跳过']);
+      await receiptReadonly(h,baseline);
+      result.assertions.push('Uncertain partial failure and early overall failure remain visible; skipped cleanup and not-attempted upload are not inferred');
+    });
+    await test('13-timeline-absent-old-agent-and-malformed',async(h,result)=>{
+      const baseline=await openReceipt(h,receipt({})),p=h.page;
+      const absent=[{}, {timeline:null}, ...STATES.map(status=>({status})), {status:'future-status'}];
+      for(const extra of absent) {
+        await p.evaluate(row=>{document.querySelector('.remote-backup-summary').outerHTML=
+          globalThis.__managementUiTest.remoteBackupSummary(row,{historical:true});},receipt(extra));
+        await expect(p.locator('.remote-backup-stage .badge')).toHaveText(Array(7).fill('未知'));
+        for(const text of ['尚未收到','尚未送达','旧版 Agent 未提供','字段缺失','不能由任务结果推断'])
+          await expect(p.locator('.remote-backup-timeline')).toContainText(text);
+      }
+      const malformed=[false,[],{},'old-format', {...timeline(),version:2}, {...timeline(),version:true},
+        {...timeline(),extra:XSS}, {...timeline(),stages:null},
+        ...[-1,187200001,1.5,'7000',null,true,false].map(duration_ms=>({...timeline(),duration_ms})),
+        {...timeline(),stages:timeline().stages.slice(1)}, {...timeline(),stages:[...timeline().stages,timeline().stages[0]]},
+        {...timeline(),stages:timeline().stages.toReversed()}, {...timeline(),stages:timeline().stages.map(()=>null)}];
+      for(const value of malformed) {
+        await p.evaluate(row=>{document.querySelector('.remote-backup-summary').outerHTML=
+          globalThis.__managementUiTest.remoteBackupSummary(row,{historical:true});},receipt({timeline:value}));
+        await expect(p.locator('.remote-backup-stage .badge')).toHaveText(Array(7).fill('未知'));
+        await expect(p.locator('.remote-backup-summary > .annotation-heading')).toContainText('报告成功');
+        await expect(p.locator('.remote-backup-timeline')).toContainText('格式无效或版本不受支持');
+      }
+      for(const status of ['pending','claimed','expired','future-status','failed']) {
+        await p.evaluate(row=>{document.querySelector('.remote-backup-summary').outerHTML=
+          globalThis.__managementUiTest.remoteBackupSummary(row,{historical:true});},receipt({status,timeline:timeline()}));
+        await expect(p.locator('.remote-backup-stage .badge')).toHaveText(Array(7).fill('未知'));
+      }
+      await receiptReadonly(h,baseline);result.assertions.push(`${absent.length} absent/legacy, ${malformed.length} malformed and five inconsistent outcome fixtures; no inference or requests`);
+    });
+    await test('14-timeline-invalid-stage-and-xss-safe-text',async(h,result)=>{
+      const baseline=await openReceipt(h,receipt({timeline:timeline()})),p=h.page;
+      const invalid=[{status:XSS+'" class="confirmed'}, {status:'__proto__'}, {status:{}}, {status:true},
+        {status:'not_attempted'}, {status:'confirmed',started_ms:null,finished_ms:null},
+        {started_ms:-1}, {started_ms:0.5}, {started_ms:'0'}, {started_ms:false}, {finished_ms:true}, {finished_ms:null}, {finished_ms:7001},
+        {started_ms:1001,finished_ms:1000}, {status:'not_attempted',started_ms:null},
+        {extra:XSS}, {phase:true}, {index:1,started_ms:500}, {index:1,started_ms:0,finished_ms:0},
+        ...[0,6].map(index=>({index,status:'not_attempted',started_ms:null,finished_ms:null})),
+        ...[0,2,3,5].map(index=>({index,status:'skipped'}))];
+      for(const change of invalid) {
+        const value=timeline(),{index=0,...fields}=change;Object.assign(value.stages[index],fields);
+        await p.evaluate(row=>{document.querySelector('.remote-backup-summary').outerHTML=
+          globalThis.__managementUiTest.remoteBackupSummary(row,{historical:true});},receipt({timeline:value}));
+        await expect(p.locator('.remote-backup-stage .badge')).toHaveText(Array(7).fill('未知'));
+        await expect(p.locator('.remote-backup-stage').nth(index)).toContainText('开始偏移：未知 · 阶段耗时：未知');
+        await expect(p.locator('.remote-backup-timeline img,.remote-backup-timeline script,.remote-backup-timeline .confirmed')).toHaveCount(0);
+        if(typeof fields.status==='string' && !['not_attempted','skipped','confirmed'].includes(fields.status))
+          await expect(p.locator('.remote-backup-stage').nth(index)).toContainText(fields.status);
+      }
+      await receiptReadonly(h,baseline);result.assertions.push(`${invalid.length} invalid stage fixtures; raw statuses escaped and never used as class names`);
+      const across=timeline();Object.assign(across.stages[1],{status:'not_attempted',started_ms:null,finished_ms:null});
+      across.stages[2].started_ms=500;
+      await p.evaluate(row=>{document.querySelector('.remote-backup-summary').outerHTML=
+        globalThis.__managementUiTest.remoteBackupSummary(row,{historical:true});},receipt({status:'uncertain',timeline:across}));
+      await expect(p.locator('.remote-backup-stage .badge')).toHaveText(Array(7).fill('未知'));
+      const zero={version:1,duration_ms:0,stages:PHASES.map(phase=>
+        ({phase,status:phase==='preflight'?'confirmed':'not_attempted',started_ms:phase==='preflight'?0:null,finished_ms:phase==='preflight'?0:null}))};
+      for(const phase of ['stop','recovery','cleanup'])Object.assign(zero.stages[PHASES.indexOf(phase)],
+        {status:'skipped',started_ms:0,finished_ms:0});
+      await p.evaluate(row=>{document.querySelector('.remote-backup-summary').outerHTML=
+        globalThis.__managementUiTest.remoteBackupSummary(row,{historical:true});},receipt({status:'uncertain',timeline:zero}));
+      await expect(p.locator('.remote-backup-stage .badge')).toHaveText(['已报告确认','已跳过','未尝试','未尝试','已跳过','未尝试','已跳过']);
+      await expect(p.locator('.remote-backup-timeline')).toContainText('任务总耗时：0秒');
+      await receiptReadonly(h,baseline);
+      result.assertions.push('Zero duration, null not-attempted times and all three permitted skipped phases accepted');
+      const stopped=timeline();for(const index of [1,4])stopped.stages[index].status='skipped';
+      await p.evaluate(row=>{document.querySelector('.remote-backup-summary').outerHTML=
+        globalThis.__managementUiTest.remoteBackupSummary(row,{historical:true});},receipt({timeline:stopped}));
+      await expect(p.locator('.remote-backup-stage .badge')).toHaveText(['已报告确认','已跳过','已报告确认','已报告确认','已跳过','已报告确认','已报告确认']);
+      stopped.stages[4].status='confirmed';
+      await p.evaluate(row=>{document.querySelector('.remote-backup-summary').outerHTML=
+        globalThis.__managementUiTest.remoteBackupSummary(row,{historical:true});},receipt({timeline:stopped}));
+      await expect(p.locator('.remote-backup-stage .badge')).toHaveText(Array(7).fill('未知'));
+      await receiptReadonly(h,baseline);
+      result.assertions.push('Successful stopped-instance skip pair accepted; mismatched stop/recovery pair rejected');
+    });
+    for(const width of [1440,320])await test('15-timeline-52h-layout-'+width,async(h,result)=>{
+      const value=timeline();value.duration_ms=187200000;
+      Object.assign(value.stages[5],{started_ms:86400000,finished_ms:187199999});
+      Object.assign(value.stages[6],{started_ms:187199999,finished_ms:187200000});
+      const baseline=await openReceipt(h,receipt({timeline:value})),p=h.page;
+      await expect(p.locator('.remote-backup-timeline')).toContainText('任务总耗时：52小时');
+      await expect(p.locator('.remote-backup-stage').last()).toContainText('开始偏移：+51小时 59分 59.999秒 · 阶段耗时：0.001秒');
+      result.geometry=[await geometry(h,'52h receipt')];
+      const long=structuredClone(value);long.stages[0].status='future-state-'+XSS.repeat(20);
+      await p.evaluate(row=>{document.querySelector('.remote-backup-summary').outerHTML=
+        globalThis.__managementUiTest.remoteBackupSummary(row,{historical:true});},receipt({timeline:long}));
+      await expect(p.locator('.remote-backup-stage .badge').first()).toHaveText('未知');
+      await expect(p.locator('.remote-backup-timeline img')).toHaveCount(0);
+      result.geometry.push(await geometry(h,'long unknown safe text'));
+      const overlap=structuredClone(value);overlap.stages[1].started_ms=500;
+      const extra=structuredClone(value);extra.stages[2].extra=true;
+      const wrongOrder=structuredClone(value);[wrongOrder.stages[1],wrongOrder.stages[2]]=[wrongOrder.stages[2],wrongOrder.stages[1]];
+      for(const invalid of [overlap,extra,wrongOrder,{...value,duration_ms:true},{...value,extra:true}]) {
+        await p.evaluate(row=>{document.querySelector('.remote-backup-summary').outerHTML=
+          globalThis.__managementUiTest.remoteBackupSummary(row,{historical:true});},receipt({timeline:invalid}));
+        await expect(p.locator('.remote-backup-stage .badge')).toHaveText(Array(7).fill('未知'));
+        result.geometry.push(await geometry(h,'strict invalid receipt'));
+      }
+      await receiptReadonly(h,baseline);
+      // Also exercise the existing live-instance summary path using the same metadata.
+      await h.closeModal();h.dash.nodes[0].instances[0].remote_backup=receipt({timeline:value});
+      await h.refreshDashboard();await h.nav('nodes');await p.locator('#instances button[data-action=detail]').first().click();
+      await expect(p.locator('.remote-backup .remote-backup-stage')).toHaveCount(7);
+      result.geometry.push(await geometry(h,'instance receipt'));
+      await h.closeModal();await h.nav('agents');await h.openHistory();
+      await h.cards.first().locator('[data-action=backupHistoryDetail]').click();
+      await p.evaluate(()=>document.documentElement.dataset.theme='dark');
+      result.geometry.push(await geometry(h,'dark 52h receipt'));
+      assert.equal(baseline.apiRequests,2,'Only dashboard and explicit history read are needed');
+      result.assertions.push('52h inclusive boundary, millisecond precision, historical and instance summaries, dark theme, no overflow');
     },{width});
   }finally{
     await browser.close();report.finished=new Date().toISOString();

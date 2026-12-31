@@ -10,6 +10,55 @@ PHASES = {
     'recovery': ('not_needed', 'confirmed', 'manual_required'),
 }
 
+# Final, observational metadata only. These relative monotonic offsets are not
+# wall-clock timestamps, live progress, execution permissions or retry advice.
+TIMELINE_PHASES = ('preflight', 'stop', 'snapshot', 'export', 'recovery', 'upload', 'cleanup')
+TIMELINE_STATUSES = frozenset(('not_attempted', 'skipped', 'confirmed', 'failed', 'uncertain'))
+TIMELINE_MAX_MS = 52 * 3600 * 1000
+
+
+def validate_backup_timeline(raw, *, outcome=None):
+    """Return detached final stage metadata, or reject without echoing input.
+
+    A missing timeline is represented by omission, never fabricated from the
+    overall outcome. No arbitrary error, name, path, URL or byte counter fits
+    this schema. Durations describe the worker's observations, not recovery
+    validation or the instance's present state.
+    """
+    def require(condition):
+        if not condition:
+            raise ValueError('Invalid backup timeline')
+
+    require(outcome in (None, 'succeeded', 'failed', 'uncertain'))
+    require(type(raw) is dict and raw.keys() == {'version', 'duration_ms', 'stages'})
+    require(type(raw['version']) is int and raw['version'] == 1)
+    duration = raw['duration_ms']
+    require(type(duration) is int and 0 <= duration <= TIMELINE_MAX_MS)
+    require(type(raw['stages']) is list and len(raw['stages']) == len(TIMELINE_PHASES))
+    stages, previous = [], 0
+    for expected, row in zip(TIMELINE_PHASES, raw['stages']):
+        require(type(row) is dict and row.keys() == {'phase', 'status', 'started_ms', 'finished_ms'})
+        phase, status = row['phase'], row['status']
+        require(type(phase) is str and phase == expected and type(status) is str and status in TIMELINE_STATUSES)
+        start, finish = row['started_ms'], row['finished_ms']
+        if status == 'not_attempted':
+            require(start is None and finish is None and phase not in ('preflight', 'cleanup'))
+        else:
+            require(type(start) is int and type(finish) is int and previous <= start <= finish <= duration)
+            previous = finish
+        require(status != 'skipped' or phase in ('stop', 'recovery', 'cleanup'))
+        require(phase != 'preflight' or status in ('confirmed', 'failed', 'uncertain'))
+        stages.append(dict(phase=phase, status=status, started_ms=start, finished_ms=finish))
+    states = {row['phase']: row['status'] for row in stages}
+    if outcome == 'succeeded':
+        require(all(states[phase] == 'confirmed' for phase in ('preflight', 'snapshot', 'export', 'upload', 'cleanup')))
+        require((states['stop'], states['recovery']) in (('skipped', 'skipped'), ('confirmed', 'confirmed')))
+    if outcome == 'failed':
+        require(all(states[phase] == 'not_attempted' for phase in ('snapshot', 'export', 'upload')))
+        require(all(states[phase] in ('not_attempted', 'skipped') for phase in ('stop', 'recovery')))
+        require(states['cleanup'] in ('confirmed', 'skipped'))
+    return dict(version=1, duration_ms=duration, stages=stages)
+
 
 def validate_receipt_state(data):
     """Internal state rules shared with the legacy local receipt format."""

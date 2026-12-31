@@ -111,7 +111,7 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
       if (action === "backupHistoryOnly") await openHistory({node:row.node, target:row.target, uuid:row.uuid});
       else showDetail("备份任务回执", `${row.node_name} · ${row.target}`,
         `${button("返回任务历史", "backupHistoryBack")}<p>实例 UUID：${esc(row.uuid)}</p><p>领取时间：${safeTime(row.claimed)}</p>${renderBackupSummary(row)}
-        <p class="note">已领取不代表正在停机或上传；当前仅展示最终回执，完整阶段进度尚未提供。归档信息由被控报告，并非远端对象或可恢复性的独立验证。网页恢复尚未开放。</p>`, {readOnly:true});
+        <p class="note">已领取不代表正在停机或上传；阶段时间线是可选的最终回执元数据，可能晚于任务终态送达，不是实时进度。归档信息与阶段确认由被控报告，并非远端对象或可恢复性的独立验证。网页恢复尚未开放。</p>`, {readOnly:true});
     } else if (action === "instanceBackupHistory") return false; // The owning page resolves the live instance identity.
     else return false;
     return true;

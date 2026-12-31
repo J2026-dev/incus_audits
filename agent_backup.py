@@ -116,6 +116,79 @@ class BackupResult:
     http_status: int = 0
     recovery: str = 'not_needed'
     manual_reconcile: bool = False
+    timeline: dict | None = None
+
+
+class _BackupTimeline:
+    """Best-effort, fixed metadata only; never participates in lifecycle decisions."""
+
+    PHASES = ('preflight', 'stop', 'snapshot', 'export', 'recovery', 'upload', 'cleanup')
+    MAX_MS = 52 * 60 * 60 * 1000
+
+    def __init__(self):
+        self.valid = True
+        self.origin = time.monotonic_ns()
+        if type(self.origin) is not int:
+            raise ValueError()
+        self.previous = self.origin
+        self.active = None
+        self.last = -1
+        self.rows = [dict(phase=phase, status='not_attempted', started_ms=None, finished_ms=None)
+                     for phase in self.PHASES]
+
+    def _offset(self):
+        now = time.monotonic_ns()
+        if (type(now) is not int or now < self.previous or
+                not 0 <= now - self.origin <= self.MAX_MS * 1_000_000):
+            raise ValueError()
+        self.previous = now
+        return (now - self.origin) // 1_000_000
+
+    def mark(self, phase, status):
+        index = self.PHASES.index(phase)
+        row = self.rows[index]
+        if status == 'skipped' and row['status'] != 'not_attempted':
+            return
+        now = self._offset()
+        if row['status'] == 'not_attempted':
+            if index <= self.last:
+                raise ValueError()
+            self._close(now)
+            row.update(status=status, started_ms=now, finished_ms=now)
+            self.last = index
+        else:
+            if self.active != index:
+                raise ValueError()
+            row.update(status=status, finished_ms=now)
+        self.active = index if status == 'uncertain' else None
+
+    def _close(self, now):
+        if self.active is not None:
+            self.rows[self.active]['finished_ms'] = now
+            self.active = None
+
+    def fail_preflight(self):
+        if self.active == 0:
+            self.mark('preflight', 'failed')
+
+    def finish(self):
+        duration = self._offset()
+        self._close(duration)
+        return dict(version=1, duration_ms=duration, stages=[dict(row) for row in self.rows])
+
+
+def _timeline_call(timeline, method, *args):
+    # Even clock/recorder failures during recovery or context exit must not
+    # interrupt a safety finally, change permissions, or replay any operation.
+    try:
+        if timeline is not None and timeline.valid:
+            return getattr(timeline, method)(*args)
+    except BaseException:
+        try:
+            timeline.valid = False
+        except BaseException:
+            pass
+    return None
 
 
 class BackupError(Exception):
@@ -553,7 +626,8 @@ def _check(incus, target, result, status, stamp):
         raise BackupError('lifecycle_changed')
 
 
-def _work(config, target, result, directory, dav, *, allow_stop=True, incus_socket=None):
+def _work(config, target, result, directory, dav, *, allow_stop=True, incus_socket=None,
+          timeline=None):
     incus = IncusCLI(config, directory, incus_socket=incus_socket)
     incus.preflight()
     _space(directory, config.max_bytes + config.reserve_bytes)
@@ -564,6 +638,9 @@ def _work(config, target, result, directory, dav, *, allow_stop=True, incus_sock
         raise BackupError('running_stop_not_authorized')
     if len(incus.snapshots(target)) >= config.max_snapshots:
         raise BackupError('snapshot_limit')
+    _timeline_call(timeline, 'mark', 'preflight', 'confirmed')
+    if result.initial_status == 'Stopped':
+        _timeline_call(timeline, 'mark', 'stop', 'skipped')
     # Independent unguessable identifiers; no tenant names in the DAV object.
     snapshot = 'ia-backup-' + secrets.token_hex(16)
     object_name = 'ia-backup-' + secrets.token_hex(32) + '.tar.gz'
@@ -586,6 +663,7 @@ def _work(config, target, result, directory, dav, *, allow_stop=True, incus_sock
         try:
             if result.initial_status == 'Running':
                 check('Running')
+                _timeline_call(timeline, 'mark', 'stop', 'uncertain')
                 result.stop = 'uncertain'
                 result.recovery = 'manual_required'
                 result.observed_status = ''
@@ -595,6 +673,7 @@ def _work(config, target, result, directory, dav, *, allow_stop=True, incus_sock
                 check('Stopped')
                 result.stop = 'confirmed'
                 stopped_by_us = True
+                _timeline_call(timeline, 'mark', 'stop', 'confirmed')
             _space(directory, config.max_bytes + config.reserve_bytes)
             snapshots = incus.snapshots(target)
             if len(snapshots) >= config.max_snapshots:
@@ -604,6 +683,7 @@ def _work(config, target, result, directory, dav, *, allow_stop=True, incus_sock
                 raise BackupError('snapshot_collision')
             check('Stopped')
             result.snapshot_name = snapshot
+            _timeline_call(timeline, 'mark', 'snapshot', 'uncertain')
             result.snapshot = 'uncertain'
             pending = True
             incus.snapshot(target, snapshot)
@@ -613,6 +693,7 @@ def _work(config, target, result, directory, dav, *, allow_stop=True, incus_sock
                 recovery_blocked = True
                 raise BackupError('snapshot_unconfirmed')
             result.snapshot = 'confirmed'
+            _timeline_call(timeline, 'mark', 'snapshot', 'confirmed')
             _space(directory, config.max_bytes + config.reserve_bytes)
             check('Stopped')
             digest = hashlib.sha256()
@@ -634,6 +715,7 @@ def _work(config, target, result, directory, dav, *, allow_stop=True, incus_sock
                 size += len(data)
                 digest.update(data)
 
+            _timeline_call(timeline, 'mark', 'export', 'uncertain')
             result.export = 'uncertain'
             pending = True
             incus.export(target, consume)
@@ -643,8 +725,10 @@ def _work(config, target, result, directory, dav, *, allow_stop=True, incus_sock
             check('Stopped')
             if size <= 2 or prefix != b'\x1f\x8b':
                 result.export = 'failed'
+                _timeline_call(timeline, 'mark', 'export', 'failed')
                 raise BackupError('invalid_export')
             result.export = 'confirmed'
+            _timeline_call(timeline, 'mark', 'export', 'confirmed')
             result.size_bytes = size
             result.sha256 = digest.hexdigest()
             valid_archive = True
@@ -657,10 +741,12 @@ def _work(config, target, result, directory, dav, *, allow_stop=True, incus_sock
                 try:
                     check('Stopped')
                     result.observed_status = ''
+                    _timeline_call(timeline, 'mark', 'recovery', 'uncertain')
                     incus.start(target)
                     if _observe(incus, target, result)['status'] != 'Running':
                         raise BackupError('restart_unconfirmed')
                     result.recovery = 'confirmed'
+                    _timeline_call(timeline, 'mark', 'recovery', 'confirmed')
                 except BackupError as exc:
                     result.recovery_error = str(exc)
                     result.error = result.error or 'recovery_failed'
@@ -670,6 +756,8 @@ def _work(config, target, result, directory, dav, *, allow_stop=True, incus_sock
             elif result.recovery == 'manual_required':
                 result.recovery_error = ('lifecycle_revalidation_failed' if recovery_blocked else
                                          'stop_or_operation_unconfirmed')
+            if result.initial_status == 'Stopped':
+                _timeline_call(timeline, 'mark', 'recovery', 'skipped')
             # Best-effort read after a failed operation, NEVER grants permission
             # to start an instance on its own. No subsequent mutations.
             if result.recovery == 'manual_required' or pending:
@@ -681,7 +769,10 @@ def _work(config, target, result, directory, dav, *, allow_stop=True, incus_sock
             result.object_name = object_name
             archive.seek(0)
             try:
+                _timeline_call(timeline, 'mark', 'upload', 'uncertain')
                 dav.put(config, result, archive)
+                if result.upload == 'confirmed':
+                    _timeline_call(timeline, 'mark', 'upload', 'confirmed')
             except BackupError as exc:
                 result.error = result.error or str(exc)
     result.ok = (result.export == result.upload == 'confirmed' and
@@ -698,6 +789,12 @@ def run_backup(config: BackupConfig, target: BackupTarget, *, allow_stop: bool =
     return a result or guarantee restart; inspect the host before doing anything.
     """
     result = BackupResult()
+    timeline = None
+    try:
+        timeline = _BackupTimeline()
+    except BaseException:
+        pass
+    _timeline_call(timeline, 'mark', 'preflight', 'uncertain')
     entered = False
     finished = False
     try:
@@ -709,22 +806,46 @@ def run_backup(config: BackupConfig, target: BackupTarget, *, allow_stop: bool =
         with _stage(config.staging_dir) as directory:
             entered = True
             try:
-                _work(config, target, result, directory, dav, allow_stop=allow_stop, incus_socket=incus_socket)
+                _work(config, target, result, directory, dav, allow_stop=allow_stop,
+                      incus_socket=incus_socket, timeline=timeline)
             except BackupError as exc:
                 result.error = result.error or str(exc)
+                _timeline_call(timeline, 'fail_preflight')
             except (OSError, ValueError, TypeError, RuntimeError):
                 result.error = result.error or 'local_backup_failed'
+                _timeline_call(timeline, 'fail_preflight')
+            except KeyboardInterrupt:
+                result.error = result.error or 'backup_interrupted'
             finally:
                 finished = True
+                if result.initial_status == 'Stopped':
+                    _timeline_call(timeline, 'mark', 'stop', 'skipped')
+                    _timeline_call(timeline, 'mark', 'recovery', 'skipped')
+                _timeline_call(timeline, 'mark', 'cleanup', 'uncertain')
+        _timeline_call(timeline, 'mark', 'cleanup', 'confirmed')
     except BackupError as exc:
-        result.error = result.error or str(exc)
+        if entered and finished:
+            result.cleanup_error = 'staging_cleanup_failed'
+        else:
+            result.error = result.error or str(exc)
+        _timeline_call(timeline, 'fail_preflight')
     except (OSError, ValueError, TypeError, RuntimeError):
         if entered and finished:
             result.cleanup_error = 'staging_cleanup_failed'
         else:
             result.error = result.error or 'local_backup_failed'
+        _timeline_call(timeline, 'fail_preflight')
+    except KeyboardInterrupt:
+        result.error = result.error or 'backup_interrupted'
+        if entered and finished:
+            # Context exit may itself have been interrupted. A confirmed exit
+            # is recorded only on the normal path after the with statement.
+            result.cleanup_error = 'staging_cleanup_failed'
+    if not entered:
+        _timeline_call(timeline, 'mark', 'cleanup', 'skipped')
     result.manual_reconcile = (result.recovery == 'manual_required' or bool(result.cleanup_error) or
                                'uncertain' in (result.stop, result.snapshot, result.export, result.upload))
     if result.error or result.cleanup_error or result.manual_reconcile:
         result.ok = False
+    result.timeline = _timeline_call(timeline, 'finish')
     return result

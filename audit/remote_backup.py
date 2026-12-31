@@ -4,6 +4,7 @@ import re
 from uuid import uuid4
 
 from . import control, store as s
+from backup_status import validate_backup_timeline
 
 READY_SECONDS = 100
 START_SECONDS = 300
@@ -15,7 +16,7 @@ SCHEMA = '''
 CREATE TABLE IF NOT EXISTS remote_backup_workers(node INTEGER PRIMARY KEY, seen INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS remote_backup_jobs(seq INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE,node INTEGER NOT NULL,target TEXT NOT NULL,
  uuid TEXT NOT NULL,allow_stop INTEGER NOT NULL,status TEXT NOT NULL,created INTEGER NOT NULL,
- expires INTEGER NOT NULL,claimed INTEGER,finished INTEGER,error TEXT,artifact TEXT);
+ expires INTEGER NOT NULL,claimed INTEGER,finished INTEGER,error TEXT,artifact TEXT,timeline TEXT);
 CREATE INDEX IF NOT EXISTS remote_backup_jobs_node ON remote_backup_jobs(node,status);
 CREATE INDEX IF NOT EXISTS remote_backup_jobs_target ON remote_backup_jobs(node,target,uuid,seq);
 CREATE INDEX IF NOT EXISTS remote_backup_jobs_finished ON remote_backup_jobs(finished);
@@ -81,8 +82,15 @@ def _summary(row, ts):
             _artifact(artifact)
         except (ValueError, TypeError):
             artifact = None
-    return dict(id=row['id'], status=status, created=row['created'], finished=finished, error=error,
-                artifact=artifact)
+    summary = dict(id=row['id'], status=status, created=row['created'], finished=finished, error=error,
+                   artifact=artifact)
+    raw = row['timeline']
+    if type(raw) is str and len(raw) <= 4096 and status in ERRORS:
+        try:
+            summary['timeline'] = validate_backup_timeline(json.loads(raw), outcome=status)
+        except (ValueError, TypeError, RecursionError):
+            pass  # Corrupt/legacy metadata must not leak or invent a receipt.
+    return summary
 
 
 def listing(db, data):
@@ -126,7 +134,7 @@ def listing(db, data):
         conditions.append('j.seq<?')
         args.append(before)
     records = db.execute('SELECT j.seq,j.id,j.node,n.name AS node_name,j.target,j.uuid,j.allow_stop,'
-                         'j.status,j.created,j.expires,j.claimed,j.finished,j.error,j.artifact '
+                         'j.status,j.created,j.expires,j.claimed,j.finished,j.error,j.artifact,j.timeline '
                          'FROM remote_backup_jobs j JOIN nodes n ON n.id=j.node WHERE ' +
                          ' AND '.join(conditions) + ' ORDER BY j.seq DESC LIMIT ?', (*args, limit + 1)).fetchall()
     rows = [dict(seq=row['seq'], node=row['node'], node_name=row['node_name'], target=row['target'],
@@ -223,6 +231,33 @@ def result(db, token, data):
                    (status, ts, error, artifact, job))
     else:
         s.require((row['status'], row['error'], row['artifact']) == (status, error, artifact))
+    return {'ok': True}
+
+
+def record_timeline(db, token, data):
+    """Attach one bounded final observation after a separately confirmed result.
+
+    This endpoint never creates/claims/retries a job or changes its outcome.
+    Keeping it separate preserves the legacy claim/result protocol when either
+    side is upgraded first. The first accepted timeline is immutable; exact
+    repetitions are idempotent while its job remains retained.
+    """
+    s.require(set(data) == {'id', 'timeline'})
+    ident = control.identity(data['id'])
+    s.require(ident)
+    node = _authenticated_node(db, token)
+    row = db.execute('SELECT * FROM remote_backup_jobs WHERE node=? AND id=?', (node['id'], ident)).fetchone()
+    if not row:
+        raise s.Denied
+    s.require(row['claimed'] is not None and row['finished'] is not None and row['status'] in ERRORS)
+    value = validate_backup_timeline(data['timeline'], outcome=row['status'])
+    encoded = json.dumps(value, sort_keys=True, separators=(',', ':'))
+    s.require(len(encoded) <= 4096)
+    if row['timeline'] is None:
+        s.require(0 <= s.now() - row['finished'] <= 300, '阶段回执接收窗口已结束')
+        db.execute('UPDATE remote_backup_jobs SET timeline=? WHERE node=? AND id=?', (encoded, node['id'], ident))
+    else:
+        s.require(row['timeline'] == encoded, '阶段回执已保存，不能替换')
     return {'ok': True}
 
 

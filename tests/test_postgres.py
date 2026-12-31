@@ -24,6 +24,7 @@ from audit.database import dump_postgres
 from audit.services import evidence, telegram_command
 from test_pool_history import pool, storage as pool_storage
 from test_backup_projection import public_receipt
+from backup_status import TIMELINE_PHASES
 
 
 EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations',
@@ -184,6 +185,7 @@ class PostgreSQL(unittest.TestCase):
             db.execute('ALTER TABLE reports DROP COLUMN evidence')
             db.execute('ALTER TABLE outbox DROP COLUMN kind')
             db.execute('ALTER TABLE events DROP COLUMN end_reason')
+            db.execute('ALTER TABLE remote_backup_jobs DROP COLUMN timeline')
         s.init(None)
         with s.connect(None, True) as db:
             self.assertEqual(db.execute('SELECT current_database()').fetchone()[0], 'ia_test')
@@ -624,6 +626,42 @@ class PostgreSQL(unittest.TestCase):
             self.assertIsNone(second['next_before'])
             self.assertEqual(db.execute("SELECT count(*) FROM remote_backup_jobs WHERE status='pending'").fetchone()[0], 7)
             self.assertEqual(db.execute('SELECT count(*) FROM remote_backup_jobs WHERE finished IS NOT NULL').fetchone()[0], 0)
+
+    def test_final_backup_timeline_concurrent_attachment_and_readonly_history(self):
+        self.seed_control()
+        job = str(uuid4())
+        timeline = dict(version=1, duration_ms=14, stages=[dict(
+            phase=phase, status='skipped' if phase in ('stop', 'recovery') else 'confirmed',
+            started_ms=index * 2, finished_ms=index * 2 + 1)
+            for index, phase in enumerate(TIMELINE_PHASES)])
+        with s.connect(None, True) as db:
+            db.execute('INSERT INTO remote_backup_jobs('
+                       'id,node,target,uuid,allow_stop,status,created,expires,claimed,finished) '
+                       "VALUES(?,?,?,?,?,'succeeded',?,?,?,?)",
+                       (job, 1, 'p/ct', self.instance['uuid'], 0, self.ts - 20,
+                        self.ts + 300, self.ts - 10, self.ts))
+        gate = Barrier(2)
+
+        def attach(_):
+            gate.wait(timeout=5)
+            with s.connect(None, True) as db:
+                return remote_backup.record_timeline(db, self.token, dict(id=job, timeline=timeline))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(list(pool.map(attach, range(2))), [{'ok': True}, {'ok': True}])
+        s.init(None)  # Idempotent upgrades preserve immutable retained observations.
+        query = dict(node=1, target='p/ct', uuid=self.instance['uuid'], status='', hours=24, before=None, limit=25)
+        with s.connect(None) as db:
+            db.execute('SET TRANSACTION READ ONLY')
+            rows = remote_backup.listing(db, query)['rows']
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['timeline'], timeline)
+            self.assertEqual(rows[0]['status'], 'succeeded')
+            before = db.execute('SELECT timeline FROM remote_backup_jobs WHERE id=?', (job,)).fetchone()[0]
+        with s.connect(None, True) as db:
+            with self.assertRaises(ValueError):
+                remote_backup.record_timeline(db, self.token, dict(id=job, timeline=timeline | {'duration_ms': 15}))
+            self.assertEqual(db.execute('SELECT timeline FROM remote_backup_jobs WHERE id=?', (job,)).fetchone()[0], before)
 
     def test_read_only_system_health_postgres_capacity(self):
         self.seed_control()
