@@ -96,7 +96,7 @@ Worker 还会检查项目网络列表及目标项目在授权池中的卷列表�
 Incus 7.8.0 实机上，单名额项目在导入后的项目复查中被拒绝。官方 `lxc/incus` v7.8.0 的
 [`cmd/incusd/instances_post.go`](https://github.com/lxc/incus/blob/v7.8.0/cmd/incusd/instances_post.go) 中，
 `createFromBackup` 在导入后以及逐个检查快照时再次调用 `project.AllowInstanceCreation`，按创建实例检查额度。
-这解释了单名额被拒的现象，**不表示二次计额配置已经通过验收**。
+严格单额度仍是默认值。另建项目并单独授权的二次计额配置已在独立 Incus 7.8 的 `dir` 池通过两次隔离导入，范围见[测试证据](#测试证据与尚未验收内容)。
 
 **项目实际可能容纳两个实例。** 第二个名额并非 Incus 保留的虚拟名额。禁止用于共享项目；不能排除其他管理员、定时任务或自动化写入时，不得选用。Worker 仍只允许一份恢复副本，不会在严格模式失败后自动切换、改项目或重试。已有不确定结果须先按下文审核，不能靠另建项目绕过 fuse。
 
@@ -183,14 +183,18 @@ sudo iaudit remote-restore-review
 
 ## 测试证据与尚未验收内容
 
-本轮有 Windows 合成测试和本机 Linux 隔离网络命名空间测试，包括真实 fork 下载硬截止、root 文件权限、
+**早期本地测试**包括 Windows 合成测试和本机 Linux 隔离网络命名空间测试，覆盖真实 fork 下载硬截止、root 文件权限、
 block YAML/快照元数据、归档链接与特殊文件边界、协议防重放、fuse 与审核失效路径。
 传输专项仅使用真实回环 HTTPS 替身及临时证书，验证 TLS 失败前不发认证、摘要/长度错误、禁止重定向及真实 DNS 阻塞后的硬截止/回收；不访问真实 VPS、外部 WebDAV 或 Incus daemon。
 
 block YAML fixture 按 v7.8.0 的真实 API/YAML 字段与 `WithV2Defaults` 默认布局构造，**不是从实际运行的
-Incus 7.8 容器导出的 fixture**；固定版本仓库中未找到可直接复用的官方归档 fixture，本机也未安装 Incus。
-7.8.0 单名额复查被拒是单独的实机观察。二次计额项目仍须在独立测试环境完成真实导入、快照 UUID、根卷配额和项目隔离验收，见 [Linux 隔离验收](LINUX_ACCEPTANCE.md)。
-不要将本轮测试写成“完整恢复已通过真实验收”。
+Incus 7.8 容器导出的 fixture**；固定版本仓库中未找到可直接复用的官方归档 fixture，当时本机也未安装 Incus。
+
+**独立实机验收（`79caacc`）**使用真实导出的合成 BusyBox 容器归档。与上文 20 GiB 的授权示例不同，实测下载上限为 1 GiB，单份 `max_unpacked_bytes` 为 2 GiB，RECHECK 项目总盘 4 GiB，另留 2 GiB 空闲，恢复池预检至少需要 6 GiB。为导入复查设置了两个名额，实测隔离项目中仅有一个停止且禁止启动的新 UUID 副本。
+
+归档 Worker 回读后，正式恢复 Worker 从回环 HTTPS 测试端独立下载、校验、重建元数据并导入。验收工具复查副本与唯一快照的 UUID、无网卡和 2 GiB 根盘配置，离线比对标记文件，确认源容器恢复阶段 PID 未变后才清理。详见[实测记录](VALIDATION.md#未发布incus-78-隔离恢复-worker-实机验收)和[复验命令](LINUX_ACCEPTANCE.md#指定专用-socket-并运行)。
+
+核对的是项目额度、可用空间和根盘配置，**未写满磁盘验证配额强制执行**。未覆盖 `btrfs`、`zfs`、浏览器点击、外部业务 WebDAV、连续周期或生产部署；未启动副本验证业务一致性、切换或回滚。
 
 ## 官方来源
 
