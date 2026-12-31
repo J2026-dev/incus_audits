@@ -48,7 +48,7 @@ async function harness(browser, width) {
       assert.deepEqual(Object.keys(data).sort(),['action','fields','service']);
       assert.equal(data.service,'ai');
       assert.ok(['models','test','save'].includes(data.action));
-      assert.ok(Object.keys(data.fields).every(key=>['AI_BASE_URL','AI_API_KEY','AI_ENABLED','AI_MODEL','AI_SYSTEM_PROMPT'].includes(key)));
+      assert.ok(Object.keys(data.fields).every(key=>['AI_BASE_URL','AI_API_KEY','AI_ENABLED','AI_MODEL','AI_SYSTEM_PROMPT','AI_TIMEOUT_SECONDS'].includes(key)));
       assert.ok([true,false].includes(data.fields.AI_ENABLED));
       assert.ok(['','synthetic-key'].includes(data.fields.AI_API_KEY));
       assert.ok(['https://provider.invalid/v1','https://other.invalid/v1'].includes(data.fields.AI_BASE_URL));
@@ -56,9 +56,12 @@ async function harness(browser, width) {
       if(data.action==='models') {
         assert.ok(!Object.hasOwn(data.fields,'AI_MODEL'));
         assert.ok(!Object.hasOwn(data.fields,'AI_SYSTEM_PROMPT'));
+        assert.ok(!Object.hasOwn(data.fields,'AI_TIMEOUT_SECONDS'));
         if(h.gate) await h.gate.promise;
         return await route.fulfill({status:h.modelStatus,json:h.modelStatus===200?h.modelReply:{error:'合成模型列表读取失败'}});
       }
+      const seconds=data.fields.AI_TIMEOUT_SECONDS;
+      assert.ok(Number.isInteger(seconds)&&seconds>=15&&seconds<=100);
       if(data.action==='test') return await route.fulfill({json:{message:'合成连接测试通过'}});
       h.saved={...h.saved,...data.fields,has_secret:true}; delete h.saved.AI_API_KEY;
       return await route.fulfill({json:{enabled:h.saved.AI_ENABLED}});
@@ -166,6 +169,26 @@ async function main() {
       assert.equal(h.calls.at(-1).fields.AI_MODEL,'qa-delta');
       assert.equal(h.calls.at(-1).fields.AI_API_KEY,'');
       await h.page.reload();await expect(h.model).toHaveValue('qa-delta');await expect(h.picker).toBeHidden();
+    });
+    await test('03b-chat-timeout-validation-and-roundtrip',async h=>{
+      const timeout=h.form.locator('[name=AI_TIMEOUT_SECONDS]');
+      const check=h.form.locator('button[value=test]'),save=h.form.locator('button[value=save]');
+      await expect(timeout).toHaveValue('90');
+      for(const value of ['','14','15.5','101']) {
+        await timeout.fill(value);await check.click();
+        await expect(h.form.locator('.error')).toBeVisible();
+        await expect(h.form.locator('.error')).toContainText('15–100');
+        await save.click();
+      }
+      await h.fetch();await expect(h.picker).toBeVisible();h.noSave();
+      await timeout.fill('15');await check.click();
+      await expect(h.form.locator('[role=status]')).toContainText('合成连接测试通过');
+      assert.equal(h.calls.at(-1).fields.AI_TIMEOUT_SECONDS,15);
+      assert.ok(!Object.hasOwn(h.saved,'AI_TIMEOUT_SECONDS'));
+      await timeout.fill('100');await save.click();
+      await expect(h.form.locator('[role=status]')).toContainText('配置已保存');
+      assert.equal(h.calls.at(-1).fields.AI_TIMEOUT_SECONDS,100);
+      await h.page.reload();await expect(timeout).toHaveValue('100');
     });
     await test('04-empty-and-failure-clear-stale',async h=>{
       await h.fetch();h.modelReply={models:[]};await h.fetch();await expect(h.picker).toBeHidden();

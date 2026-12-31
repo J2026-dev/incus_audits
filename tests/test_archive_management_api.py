@@ -8,6 +8,7 @@ import test_management_api as fixture
 
 
 ARCHIVES = 'backup/archives'
+PREVIEW = 'backup/archive/preview'
 REQUEST = 'backup/archive/request'
 CLAIM = 'backup/archive/claim'
 RESULT = 'backup/archive/result'
@@ -164,6 +165,49 @@ class ArchiveHTTP(unittest.TestCase):
         self.assertEqual(checked['object_name'], ARTIFACT['object_name'])
         self.assertEqual(checked['verification'], dict(observed=node['latest']['finished'], result='verified'))
         self.assertEqual(self.business_state(), before)
+
+    def test_preview_is_read_only_and_uses_only_the_current_nodes_saved_directory(self):
+        query = dict(node=self.node, node_revision=self.revision, keep_days=7, keep_last=2)
+        self.request(PREVIEW, 401, query)
+        self.request(PREVIEW, 403, query, self.monitor)
+        self.request(PREVIEW, 409, query | {'node_revision': 'older'}, self.backup)
+        for fields in ({'node': None}, {'keep_days': True}, {'keep_last': 0}, {'keep_days': 3651},
+                       {'keep_last': 101}, {'objects': []}, {'scope': SCOPE}, {'action': 'delete'}):
+            self.request(PREVIEW, 400, query | fields, self.backup)
+        row = self.request(PREVIEW, 200, query, self.backup)[0]
+        self.assertEqual(row['catalog_issue'], 'catalog_missing')
+        self.worker(RESULT, self.list_job(3))
+        self.worker(RESULT, self.verify_job())
+        before = self.database_state()
+        row = self.request(PREVIEW, 200, query, self.backup)[0]
+        self.assertIsNone(row['catalog_issue'])
+        self.assertEqual(row['node_revision'], self.revision)
+        self.assertEqual(row['summary']['total'], dict(count=3, size_bytes=3702))
+        self.assertEqual(row['summary']['keep']['count'], 1)
+        self.assertEqual(row['summary']['review']['count'], 2)
+        self.assertEqual(row['summary']['candidate']['count'], 0)
+        self.assertEqual(self.database_state(), before)
+        for private in (SCOPE, ARTIFACT['sha256'], self.agent, 'receipt_digest', 'owner_revision'):
+            self.assertNotIn(private, json.dumps(row))
+
+    def test_preview_does_not_hide_failed_listing_or_unconfirmed_read_behind_other_jobs(self):
+        query = dict(node=self.node, node_revision=self.revision, keep_days=1, keep_last=1)
+        self.worker(RESULT, self.list_job(1))
+        self.worker(RESULT, self.verify_job())
+        with s.connect(self.path, True) as db:
+            db.execute('UPDATE remote_archive_jobs SET created=created-31')
+        next_read = self.verify_job()
+        row = self.request(PREVIEW, 200, query, self.backup)[0]
+        self.assertEqual(row['items'][0]['decision'], 'review')
+        self.worker(RESULT, next_read)
+        failed_list = self.list_job(1)
+        self.worker(RESULT, dict(id=failed_list['id'], scope=SCOPE, result='failed'))
+        with s.connect(self.path, True) as db:
+            db.execute('UPDATE remote_archive_jobs SET created=created-31')
+        self.worker(RESULT, self.verify_job())
+        row = self.request(PREVIEW, 200, query, self.backup)[0]
+        self.assertEqual(row['catalog_issue'], 'catalog_unconfirmed')
+        self.assertEqual(row['items'][0]['decision'], 'review')
 
     def test_browser_permissions_revision_confirmations_and_demo(self):
         self.assertFalse(self.detail()['ready'])

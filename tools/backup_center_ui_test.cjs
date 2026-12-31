@@ -27,6 +27,24 @@ function task(status) {
     created:now-10, finished:status === 'succeeded' ? now : null, source_job:uuid(1)};
 }
 
+function preview(body) {
+  const missing = body.node === 2;
+  const item = {target:'default/source', uuid:uuid(1001), size_bytes:1024, modified:now-10};
+  const items = missing ? [] : [
+    {...item, object_name:name(1), decision:'keep', reason:'keep_last'},
+    {...item, object_name:name(2), modified:now-11, decision:'keep', reason:'keep_last'},
+    {...item, object_name:name(3), modified:now-3660*86400, decision:'candidate', reason:'outside_policy'},
+    {...item, object_name:name(4), target:null, uuid:null, modified:null, size_bytes:null, decision:'review', reason:'unmatched'},
+  ];
+  const empty = {count:0,size_bytes:0};
+  return {...body, ts:now+2, snapshot_ts:now+1, observed:missing ? null : now-2,
+    catalog_issue:missing ? 'catalog_missing' : null, cutoff:now+2-body.keep_days*86400,
+    summary:missing ? {candidate:empty, keep:empty, review:empty, total:empty} : {
+      candidate:{count:1,size_bytes:1024}, keep:{count:2,size_bytes:2048},
+      review:{count:1,size_bytes:null}, total:{count:4,size_bytes:null}},
+    items, notes:['只读预览 '+xss, '不代表实际可释放空间。']};
+}
+
 // Minimal DOM surface used by the injected view. Detached controls remain callable
 // so races can replay old buttons and submissions after a render, close or dispose.
 function dom() {
@@ -45,6 +63,17 @@ function dom() {
       }
       for (const [,action,id,attrs] of html.matchAll(/<button [^>]*data-action="([^"]+)" data-id="([^"]*)"([^>]*)>/g))
         controls.push({dataset:{action,id}, isConnected:true, disabled:attrs.includes('disabled')});
+      const previewForm = html.match(/<form id="archive-preview-form"[^>]*>([\s\S]*?)<\/form>/);
+      if (previewForm) {
+        const elements = {};
+        for (const [,key,value] of previewForm[1].matchAll(/<input [^>]*name="([^"]+)"[^>]*value="([^"]*)"/g))
+          elements[key] = {value};
+        const f = {elements, isConnected:true, querySelector:s => s === 'button' ? find('archivePreview') : null};
+        controls.push(f); selectors['#archive-preview-form'] = f;
+        selectors['#archive-preview-result'] = {replaceChildren() {
+          html = html.replace(/(<div id="archive-preview-result">)[\s\S]*?(<\/div>\s*<\/section>)/,'$1$2');
+        }};
+      }
     },
     querySelector:selector => selectors[selector],
     replaceChildren() { this.innerHTML = ''; },
@@ -79,6 +108,12 @@ function harness(createBackupViews) {
   const calls = [], histories = [], restored = [];
   const h = {...ui, state, calls, histories, restored, active:true,
     read:node => snapshot(node), write:() => ({id:uuid(999),status:'pending'}),
+    preview, previews:() => calls.filter(c => c.route === 'backup/archive/preview'),
+    policy(days,last) {
+      const f = this.select('preview-form');
+      f.elements.keep_days.value = String(days); f.elements.keep_last.value = String(last);
+      f.oninput();
+    },
     writes:() => calls.filter(c => c.route === 'backup/archive/request'),
     html:() => ui.main.innerHTML, select:which => ui.main.querySelector('#archive-'+which),
     change(which, value) {
@@ -100,6 +135,7 @@ function harness(createBackupViews) {
     api:async(route,body) => {
       calls.push({route,body});
       if (route === 'backup/archives') return h.read(body.node);
+      if (route === 'backup/archive/preview') return h.preview(body);
       assert.equal(route,'backup/archive/request');
       return h.write(body);
     }});
@@ -375,9 +411,144 @@ async function malformed(h) {
   assert.equal(h.writes().length,2);
 }
 
+async function retention(h) {
+  await h.mount();
+  assert.ok(!h.find('archivePreview') && !h.select('preview-form'));
+  await h.change('node',1);
+  const f = h.select('preview-form');
+  assert.equal(f.elements.keep_days.value,'7'); assert.equal(f.elements.keep_last.value,'2');
+  let prevented = false, stopped = false;
+  f.onsubmit({preventDefault(){prevented = true;},stopPropagation(){stopped = true;}});
+  assert.ok(prevented && stopped);
+  assert.match(h.html(),/所选节点 #1 .*不受实例筛选影响/);
+  assert.match(h.html(),/不发送 DAV 请求，不会删除/);
+  const key = 'default/source@'+uuid(1001);
+  await h.change('instance',key);
+  await h.mount();
+  assert.equal(h.calls.length,2);
+  await h.click('archivePreview',1);
+  assert.deepEqual(h.calls.slice(2),[{route:'backup/archive/preview',body:{node:1,node_revision:'m1',keep_days:7,keep_last:2}}]);
+  assert.equal(h.select('instance').value,key);
+  assert.match(h.html(),/候选<\/small><strong>1 个<\/strong><small>1024 B/);
+  assert.match(h.html(),/保留<\/small><strong>2 个<\/strong><small>2048 B/);
+  assert.match(h.html(),/待核对<\/small><strong>1 个<\/strong><small>未知/);
+  assert.match(h.html(),/可见对象 4 个 · 合计 未知/);
+  for (const text of ['已超出保留天数','属于最近保留','未匹配到有效的成功回执',name(4),'不代表实际可释放空间',
+    '只读预览 '+escapeHTML(xss),'预览时间 T'+(now+2),'主控快照 T'+(now+1),'保留时间起点 T'+(now+2-7*86400)])
+    assert.ok(h.html().includes(text),text);
+  assert.ok(!h.html().includes(xss));
+  await h.change('instance','');
+  assert.ok(h.html().includes(name(4)));
+  h.policy(30,4);
+  assert.ok(!h.html().includes(name(4)));
+  h.state.nodes[0].online = false; await h.mount();
+  assert.equal(h.previews().length,1);
+  assert.equal(h.select('preview-form').elements.keep_days.value,'30');
+  await h.click('archivePreview');
+  assert.deepEqual(h.previews()[1].body,{node:1,node_revision:'m1',keep_days:30,keep_last:4});
+  await h.click('archiveRefresh');
+  assert.ok(!h.html().includes(name(4)));
+  await h.change('node',2);
+  assert.equal(h.previews().length,2);
+  await h.click('archivePreview',2);
+  assert.deepEqual(h.previews()[2].body,{node:2,node_revision:'m2',keep_days:7,keep_last:2});
+  assert.match(h.html(),/尚无目录快照，不代表远端为空。 本次不作保留建议/);
+  assert.match(h.html(),/本次预览没有可见对象/);
+  assert.equal(h.writes().length,0); assert.ok(!h.form());
+}
+
+async function retentionValidation(h) {
+  await h.enter();
+  for (const [days,last] of [['',2],[0,2],[3651,2],['1.5',2],['1e2',2],[7,0],[7,101],[7,'-1'],[7,'2.5']]) {
+    h.policy(days,last); await h.click('archivePreview');
+    assert.match(h.html(),/请输入整数/);
+  }
+  assert.equal(h.calls.length,2);
+  for (const [days,last] of [[1,1],[3650,100]]) {
+    h.policy(days,last); await h.click('archivePreview');
+    assert.deepEqual(h.calls.at(-1).body,{node:1,node_revision:'m1',keep_days:days,keep_last:last});
+  }
+  h.preview = body => {
+    const data = preview(body);
+    data.catalog_issue = 'catalog_stale';
+    data.observed = now-86401;
+    for (const item of data.items) Object.assign(item,{decision:'review',reason:'catalog_stale'});
+    data.summary.review = data.summary.total;
+    data.summary.keep = data.summary.candidate = {count:0,size_bytes:0};
+    return data;
+  };
+  await h.click('archivePreview');
+  assert.match(h.html(),/目录观测已超过 24 小时。 本次不作保留建议/);
+  assert.match(h.html(),/待核对<\/small><strong>4 个/);
+  assert.ok(!h.html().includes('已超出保留天数'));
+  for (const bad of [{node:2},{node_revision:'other'},{keep_days:7},{keep_last:2},{summary:null},
+    {items:null},{notes:[{}]},{snapshot_ts:now+5},{catalog_issue:'catalog_stale'},{cutoff:1}]) {
+    h.preview = body => ({...preview(body),...bad}); await h.click('archivePreview');
+    assert.match(h.html(),/保留预览不完整/);
+    assert.ok(!h.html().includes(name(4)));
+  }
+  h.preview = body => {
+    const data = preview(body);
+    data.items[0].reason = 'outside_policy';
+    return data;
+  };
+  await h.click('archivePreview'); assert.match(h.html(),/保留预览不完整/);
+  h.preview = body => {
+    const data = preview(body);
+    data.summary.total.count++;
+    return data;
+  };
+  await h.click('archivePreview'); assert.match(h.html(),/保留预览不完整/);
+  h.preview = () => { throw Error('预览失败'+xss); };
+  await h.click('archivePreview');
+  assert.ok(h.html().includes('预览失败'+escapeHTML(xss)) && !h.html().includes(xss));
+  assert.ok(!h.find('archivePreview').disabled && !h.find('archiveVerify').disabled);
+  assert.equal(h.writes().length,0);
+}
+
+async function retentionRaces(h) {
+  await h.enter();
+  const start = () => {
+    const gate = defer();
+    h.preview = async body => {
+      if (await gate.promise) throw Error('过期错误');
+      return {...preview(body),notes:['过期结果']};
+    };
+    const done = h.click('archivePreview');
+    assert.ok(h.find('archivePreview').disabled);
+    return async fail => {
+      const before = h.html();
+      gate.resolve(fail); await done;
+      assert.equal(h.html(),before,'obsolete preview must not redraw the page');
+    };
+  };
+  const oldButton = h.find('archivePreview'), oldForm = h.select('preview-form');
+  const first = start();
+  await h.view.handleAction('archivePreview',oldButton);
+  assert.equal(h.previews().length,1);
+  h.policy(8,3);
+  const second = start();
+  await first(true);
+  await h.change('node',2); await h.change('node',1);
+  oldForm.elements.keep_days.value = '99'; oldForm.oninput();
+  h.preview = preview; await h.click('archivePreview');
+  assert.equal(h.previews().at(-1).body.keep_days,7);
+  await second(false);
+  const refreshed = start(); await h.click('archiveRefresh'); await refreshed(false);
+  const writing = start(); await h.click('archiveList'); await h.form().send('读取归档目录'); await writing(true);
+  const disposed = start(); h.view.dispose(); await h.enter(); await disposed(false);
+  const inactive = start(); h.active = false; await inactive(true);
+  h.active = true; await h.click('archiveRefresh');
+  const revised = start();
+  h.state.nodes[0].management_revision = 'new'; await revised(false);
+  h.state.nodes[0].management_revision = 'm1'; await h.click('archiveRefresh');
+  const unauthorized = start(); h.state.administrator.permissions = []; await h.mount(); await unauthorized(true);
+  assert.equal(h.html(),'');
+}
+
 (async () => {
   const {createBackupViews} = await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
-  for (const test of [navigation,matching,confirmation,interlocks,stale,generation,recheck,malformed]) {
+  for (const test of [navigation,matching,confirmation,interlocks,stale,generation,recheck,malformed,retention,retentionValidation,retentionRaces]) {
     const h = harness(createBackupViews);
     await test(h); h.view.dispose();
     console.log('PASS',test.name);

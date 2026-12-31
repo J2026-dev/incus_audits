@@ -20,8 +20,8 @@
 | POST `/pair` | `{"name":"node-01"}` → `{"code":"..."}`，10 分钟，一次性；重发作废同名未用配对码 |
 | POST `/rebind` | `{"id":1,"confirm":"node-01"}` → 10 分钟内有效的单次 `code`。兑换时旧令牌失效、当前快照清空，保留 ID 与历史 |
 | POST `/pair/cancel` | `{"name":"node-01","expires":1700000600}` 取消对应的待用配对码 |
-| GET `/integrations` | 分组返回 `ai,tg,dav` 非密钥字段和 `has_secret` 布尔值，仅管理员；AI 另含 `AI_ENABLED`（布尔）及 `AI_SYSTEM_PROMPT`（字符串） |
-| POST `/integrations` | `{"service":"ai","action":"save","fields":{"AI_ENABLED":true,"AI_BASE_URL":"https://example.com/v1","AI_MODEL":"example","AI_API_KEY":"...","AI_SYSTEM_PROMPT":""}}`；`tg` 用 `TG_USER_ID,TG_TOKEN,TG_TONE`，`dav` 用 `DAV_URL,DAV_USER,DAV_PASSWORD`。除 `AI_ENABLED` 为布尔值外其余配置字段为字符串。支持 `save,test,disable`，AI 额外支持 `models`，WebDAV 额外支持 `verify`，详见下文。 |
+| GET `/integrations` | 分组返回 `ai,tg,dav` 非密钥字段和 `has_secret` 布尔值，仅管理员；AI 另含 `AI_ENABLED`（布尔）、`AI_SYSTEM_PROMPT`（字符串）和 `AI_TIMEOUT_SECONDS`（整数） |
+| POST `/integrations` | `{"service":"ai","action":"save","fields":{"AI_ENABLED":true,"AI_BASE_URL":"https://example.com/v1","AI_MODEL":"example","AI_API_KEY":"...","AI_SYSTEM_PROMPT":""}}`；`tg` 用 `TG_USER_ID,TG_TOKEN,TG_TONE`，`dav` 用 `DAV_URL,DAV_USER,DAV_PASSWORD`。除 `AI_ENABLED` 为布尔值及可选 `AI_TIMEOUT_SECONDS` 为整数外，其余配置字段为字符串。支持 `save,test,disable`，AI 额外支持 `models`，WebDAV 额外支持 `verify`，详见下文。 |
 | POST `/node` | `{"id":1,"interval":15}` 修改采集周期（5–300），`{"id":1,"name":"new-name"}` 重命名，或 `{"id":1,"confirm":"node-01"}` 撤销 |
 | POST `/node/order` | `{"order":[2,1],"revision":"<node_order_revision>"}`：原子替换全局节点顺序。需要节点管理权限并提交每个现存节点 ID 恰好一次（最多 2000）；列表、顺序、绑定或写入版本已变化时返回 409，不触碰单节点的处置版本。 |
 | POST `/telegram/schedule` | 全权账号设置 `{"tg_digest_daily":480,"tg_digest_weekly":-1}`，UTC 分钟 0–1439；`-1` 为关闭。周报每周一，错过 15 分钟窗口或静音时不补发。返回保存的两个配置值。 |
@@ -49,7 +49,7 @@
 | `alerts` | `/ack` |
 | `audit` | `/audit`、`/inspection`、`/inspection/status`、`/audit/evidence` |
 | `control` | `/control`、`/abuse/policy` |
-| `backup` | `/backup`、`/backup/request`、`/backup/history` |
+| `backup` | `/backup`、`/backup/request`、`/backup/history`、`/backup/archives`、`/backup/archive/request`、`/backup/archive/preview`（只读） |
 | `data` | `/data/inventory`、`/data/preview`、`/data/clean`、`/data/retention`、`/data/policy`、`/data/downsample` 及其预览和保存接口，以及兼容 `/storage`、`/purge`；日志模式和全局策略写入另需全权 |
 | `settings` | `/settings`（含兼容的全局 `raw_hours`、`trend_days`、`event_days`、告警及数据库备份调度，不接受 `logs_days`、`operations_days`、`cleanup_minute`） |
 | 仅全权账号 | GET/POST `/administrators`、GET/POST `/integrations`、POST `/system/health`、POST `/telegram/schedule`、POST `/telegram/notifications` |
@@ -111,6 +111,9 @@
 
 ## AI 配置（v0.5.0）
 
+- `GET /integrations` 的 `ai.AI_TIMEOUT_SECONDS` 与 `save`、`test` 的可选同名字段为 15–100 的 JSON 整数（秒）。旧配置默认 90，省略沿用当前值，草稿测试不保存。仅适用于测试、主动审计与自动复核的 Chat Completions 连接/读写等待，不是请求总时限。读取模型列表、TG、WebDAV 不受影响。
+- 连接测试和无进程证据的指标分析在模型请求失败时返回 502（主控网络等待超时为 504），包含 `error` 与 `ai_error:{code,http_status,timeout_seconds,elapsed_ms}`。上游 HTTP 401/403 不会作为主控会话错误透传。进程审计已保存取证时仍返回 200，可从报告正文及 `/audit/evidence` 的 `evidence.ai_status=failed`、可选 `evidence.ai_error` 查看原因。模型未完成时操作记录为 `failed`；自动复核同样保存模型失败诊断，不影响原处置状态。
+- `code` 为 `timeout/dns/tls/disconnected/network/http/invalid_json/too_large/invalid_format/provider_error/empty/refused/truncated/unknown` 之一。`http_status` 仅在上游返回非成功 HTTP 状态时提供数字，否则为 null。耗时由主控单调时钟测量，不含被控采集时间；不保存异常原文、服务商错误正文或凭据，不自动重试。旧报告不补造原因。
 - 管理页读取成功后自动展开「选择已读取模型」完整候选，独立搜索不受当前模型名称过滤；选择仅回填 `AI_MODEL`，不自动保存或测试。搜索与选择控件不进入请求字段，也不新增接口；保留手动输入，空结果、读取失败或凭据变化会清除旧候选。
 - `save` 持久化配置并返回 `{"enabled":true}`（实际为当前可用配置状态）；省略 `AI_ENABLED` 时保存默认开启，开启须具备 HTTPS 地址、模型 ID、API Key。关闭可保存未配置完整的草稿。仅保存开关时保留已有非密钥字段；空密钥仅在规范化后的 Base URL 相同（包括路径）时复用，模型变化不必重填。更换地址且开启或测试时须重新提供密钥。无开关的旧完整配置视为启用。
 - `disable` 传 `{"service":"ai","action":"disable","confirm":"ai"}`，设置开关为 false 而保留 AI 地址、模型、密钥、提示词；TG/DAV 则清除对应配置。TG/DAV 密钥留空仅用于未更改其他配置字段的服务。
@@ -415,6 +418,46 @@ Worker 与备份、授权维护共用 `/etc/incus-audits/backup-maintenance.lock
 - `backup/archive/result` 仅被控 Bearer：上限 65536 字节，恰 `{id,scope,result}`；目录 `listed` 另含 `catalog:{quota_used,quota_available,truncated,objects:[{object_name,size_bytes,modified}]}`，至多 256 项；目录失败 `failed`。回读结果为 `verified|missing|mismatch|failed`。目录/回读的接收窗口分别为领取后 180 秒/25 小时，已接收的同值回执幂等 `{ok:true}`，不能替换。到期不是缺失证明。旧授权的回执不覆盖新目录。
 
 网页恢复请求同时核对当前授权范围仍保留的负面观测：目录长度冲突或最近回读未通过的来源需要先处理。未授权核验或没有观测时仍由独立恢复 Worker 严格检查内容。
+
+### 只读保留预览
+
+`POST /api/v1/backup/archive/preview`：需要 `backup` 权限、有效的 `ia` 会话 Cookie、同源请求、`Content-Type: application/json` 和 `X-Audit: 1`。这是网页查询，不是 Agent Bearer 接口。演示模式也可查询，不要求节点在线或 Worker 就绪。主控在同一读事务内复核权限和节点版本，使用当前授权范围的单节点详情快照计算，不接收浏览器提供的目录或筛选结果。
+
+请求恰含以下四项。先用 `POST /api/v1/backup/archives` 和 `{"node":1}` 取得该节点的 `node_revision`，示例中的版本须换成实际值：
+
+```json
+{"node":1,"node_revision":"m1","keep_days":7,"keep_last":2}
+```
+
+- `node`：单个节点 ID，整数 1–9007199254740991，不能用 `null` 预览全部节点。`node_revision`：该节点当前管理版本，不是目录时间戳，也不锁定之前读取的目录。
+- `keep_days`：整数 1–3650；`keep_last`：整数 1–100，按实例独立计算。7 天和 2 份是网页初值，不是接口缺省值。整数不接受布尔值、字符串或浮点数。
+- 缺字段、多字段（包括 `objects`、`scope`、`action`、`confirm`）、数值类型或范围错误返回 `400`。认证或同源校验失败 `401`，权限不足 `403`。已提交版本但节点不存在、当前版本不可用或不匹配返回 `409`；重新读取单节点详情并核对，不能直接套用旧结果。
+
+**200 响应**为单个对象，不是任务回执。没有目录也可返回 `200`，先检查 `catalog_issue`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `node,node_revision,keep_days,keep_last` | 回显本次核对的节点、版本和试算参数。 |
+| `ts,snapshot_ts,observed,cutoff` | Unix 秒，依次为主控评估时间、所用详情快照时间（当前实现与 `ts` 相同）、最近成功目录观测时间（可为 `null`）、保留起点 `ts - keep_days × 86400`。不是按日历日取整。 |
+| `catalog_issue` | `null` 表示目录通过整体检查；否则使用下列目录原因码，所有可见项均为 `review`，逐项 `reason` 与该码相同。 |
+| `summary` | `total`、`keep`、`review`、`candidate` 各为 `{count,size_bytes}`。只统计返回项的目录字节数；空组合计为 0，组内任一大小未知或总和超过 `2^53-1` 时该组合计为 `null`，不返回部分和。不是配额或可释放空间。 |
+| `items` | 最多 256 项，保持目录顺序，不按分类或时间重排。每项 `{object_name,modified,size_bytes,target,uuid,decision,reason}`。无效对象名、无法安全表示的数值可为 `null`；`modified` 为 DAV 修改时间。未唯一匹配时 `target,uuid` 均为 `null`。不返回完整回执、SHA-256、令牌或授权范围标识。 |
+| `notes` | 说明统计范围、时间口径和限制的字符串数组。程序应按 `decision` 和 `reason` 判断，不解析提示文字。 |
+
+**目录保护。** `catalog_missing` 表示无可见目录（`items:[]`），不同于完整空目录（`catalog_issue:null`、`items:[]`）。`catalog_truncated` 表示截断，`catalog_invalid` 表示目录标志或观测时间异常（如 `observed` 晚于 `snapshot_ts`），`catalog_stale` 表示 `ts - observed > 86400`（恰好 24 小时不因此失效）。`catalog_unconfirmed` 表示当前范围最新 `list` 任务缺失、结果不是 `listed` 或结束时间与 `observed` 不符。即使概览最新任务是成功的 `verify`，也不能掩盖未确认的目录刷新。
+
+**逐项判断。** 成功备份回执按同一节点和精确对象名唯一匹配，目录、回执和回读记录的可见窗口为近 30 天，长保留参数不延长历史。目录通过整体检查后，按下表判断：
+
+| `decision` | `reason` 与条件 |
+| --- | --- |
+| `review` | `unmatched` 无唯一有效匹配回执；`ambiguous` 主控详情中对象名或匹配的回执 ID 重复。`modified_invalid` 修改时间缺失、非正或晚于目录观测；`size_unknown` 目录长度未知；`size_mismatch` 与回执长度冲突。这些项不参与最近份数排序。 |
+| `review` | `verification_missing` 无可用回读；`verification_failed` 未得到 `verified`；`verification_invalid` 校验时间无效、晚于快照或超过 30 天；`modified_after_verification` 修改时间晚于校验。当前范围内同一来源最新一次回读未确认或结束时间晚于快照时，按缺少回读处理，不回退到旧成功记录。 |
+| `keep` | 依次取首个适用原因：`keep_last` 最近指定份数内；`keep_verified` 组内修改时间最新的有效已验证副本；`within_days` 修改时间大于或等于 `cutoff`。 |
+| `candidate` | `outside_policy`：自身有效且通过校验，严格早于 `cutoff` 和最近份数边界，另有修改时间更晚的有效已验证副本。 |
+
+分组键为 `(node, target, uuid)`，`target` 是区分大小写的完整 `项目/实例名`，UUID 规范化后比较。组内按 `modified` 降序计算最近份数，**不是**按备份或校验完成时间。元数据匹配但回读不合格的项占最近份数位置，仍为 `review`，不能替代最新已验证副本。最近份数边界及最新已验证时间同秒的合格副本全部保留。
+
+客户端应核对四个回显字段、`snapshot_ts ≤ ts`、`cutoff`、分类与原因的对应关系及按明细重算的汇总；不显示不完整、与请求不符或已失效的响应。预览不发 DAV 请求、不入队、不写策略、结果或操作记录，不返回删除凭证，也不触发清理、恢复或通知。它与审计数据的 `/data/preview`、`/data/clean` 和 `/data/policy` 无关。网页操作和失效处理见 [归档运维说明](ARCHIVE_VERIFY.md#只读保留预览)。
 
 ## 网页隔离恢复
 

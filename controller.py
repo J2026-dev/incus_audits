@@ -16,7 +16,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from audit import remote_backup, remote_restore, remote_archive, backup_schedules, backup_batch, risk_audit
+from audit import ai_response, remote_backup, remote_restore, remote_archive, backup_schedules, backup_batch, risk_audit
 from audit import data_cleanup, data_inventory, data_retention, downsample
 from audit import store as s
 from audit.services import (Services, configure_telegram_digest, configure_telegram_notifications,
@@ -48,7 +48,7 @@ WEB_PERMISSIONS = {
     'ack': 'alerts', 'settings': 'settings', 'control': 'control', 'abuse/policy': 'control',
     'inspection': 'audit', 'inspection/status': 'audit', 'audit/evidence': 'audit', 'audit': 'audit',
     'backup': 'backup', 'backup/request': 'backup', 'backup/history': 'backup',
-    'backup/archives': 'backup', 'backup/archive/request': 'backup',
+    'backup/archives': 'backup', 'backup/archive/request': 'backup', 'backup/archive/preview': 'backup',
     'restore/request': 'backup', 'restore/options': 'backup', 'restore/history': 'backup',
     'backup/schedules': 'backup', 'backup/schedule': 'backup', 'backup/schedules/batch': 'backup',
     'system/health': 'superuser', 'storage': 'data', 'purge': 'data',
@@ -484,6 +484,17 @@ class Handler(BaseHTTPRequestHandler):
                           data_retention.listing(db, data) if route == 'data/retention' else
                           data_cleanup.preview(db, data))
             return self.send(result)
+        if route == 'backup/archive/preview':
+            from audit import archive_retention
+            s.require(data.keys() == {'node', 'node_revision', 'keep_days', 'keep_last'})
+            node = s.number(data['node'], 1, 2**53 - 1)
+            with s.connect(app.path) as db:
+                self.session(db, permission)
+                current = db.execute('SELECT management_revision FROM nodes WHERE id=?', (node,)).fetchone()
+                if not current or not current[0] or current[0] != data['node_revision']:
+                    raise StaleNode
+                result = archive_retention.from_controller(db, node, data['keep_days'], data['keep_last'])
+            return self.send(result)
         if path in ('/api/v1/backup/history', '/api/v1/backup/archives'):
             with s.connect(app.path) as db:
                 self.session(db, permission)
@@ -527,9 +538,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(dict(history, **app.geo.lookup(addresses)))
         if path == '/api/v1/audit':
             s.require(not app.demo, '演示模式不执行 AI 审计')
-            app.services.analyze(data)
+            analysis = app.services.analyze(data)
             self.operation['target'] = s.text(data['target'], 257)
-            self.finish_external_operation('applied')
+            self.finish_external_operation('failed' if analysis == 'failed' else 'applied')
         elif path == '/api/v1/backup':
             result['name'] = app.services.backup()
             self.finish_external_operation('applied')
@@ -672,6 +683,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send({'error': '当前管理员没有执行此操作的权限'}, 403)
         except s.Denied:
             self.send({'error': '认证失败或登录过期，请稍后重试'}, 401)
+        except ai_response.Failure as exc:
+            self.finish_external_operation('failed')
+            self.send({'error': str(exc), 'ai_error': exc.details}, 504 if exc.details['code'] == 'timeout' else 502)
         except (KeyError, TypeError, ValueError, CookieError, IndexError, RecursionError) as exc:
             self.finish_external_operation('rejected')
             msg = str(exc) if type(exc) is ValueError and str(exc)[:1] and not str(exc).isascii() else '请求参数或服务响应无效'

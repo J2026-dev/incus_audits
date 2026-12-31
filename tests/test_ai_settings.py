@@ -94,12 +94,47 @@ class AISettings(unittest.TestCase):
             self.assertIn('message', checked)
             outbound.assert_called_once_with('https://provider.invalid/v1/chat/completions',
                 {'model': 'model-b', 'messages': [{'role': 'user', 'content': 'Reply only OK.'}]},
-                {'Authorization': 'Bearer secret-provider-a'})
+                {'Authorization': 'Bearer secret-provider-a'}, ai_timeout=90)
         with patch('audit.services.request', return_value={'data': [{'id': 'new-model'}]}) as outbound:
             self.config('models', AI_BASE_URL='https://new.invalid/api', AI_API_KEY='new-key')
             self.assertEqual(outbound.call_args.args[2]['Authorization'], 'Bearer new-key')
         self.assertFalse(self.service.enabled['ai'])
         self.assertEqual(self.file.read_bytes(), old)
+
+    def test_timeout_fallback_and_strict_draft_validation(self):
+        self.assertEqual(integrations.ai_timeout({}), 90)
+        self.assertEqual(integrations.public(self.credentials)['ai']['AI_TIMEOUT_SECONDS'], 90)
+        with patch('audit.services.request') as outbound:
+            for invalid in (None, True, False, 14, 101, 30.0, 30.5, '60', '', [], {}):
+                with self.subTest(value=invalid):
+                    values = dict(self.credentials, AI_TIMEOUT_SECONDS=invalid)
+                    self.assertEqual(integrations.ai_timeout(values), 90)
+                    self.assertEqual(integrations.public(values)['ai']['AI_TIMEOUT_SECONDS'], 90)
+                    self.assertNotIn('AI_TIMEOUT_SECONDS', integrations.proposed({}, 'ai', values, 'models'))
+                    for action in ('save', 'test'):
+                        with self.subTest(action=action), self.assertRaises(ValueError):
+                            self.config(action, **values, AI_ENABLED=False)
+            outbound.assert_not_called()
+        self.assertFalse(self.file.exists())
+
+    def test_timeout_persistence_legacy_omission_and_unsaved_test(self):
+        self.config('save', **self.credentials, AI_TIMEOUT_SECONDS=15)
+        self.config('save', AI_ENABLED=False)
+        self.service = Services(self.db, self.env)
+        self.assertEqual(integrations.ai_timeout(self.service.env), 15)
+        self.assertEqual(integrations.public(self.service.env)['ai']['AI_TIMEOUT_SECONDS'], 15)
+        old = self.file.read_bytes()
+        fields = dict(AI_BASE_URL=self.credentials['AI_BASE_URL'], AI_MODEL='model-b')
+        with patch('audit.services.request', return_value={'choices': [{'message': {'content': 'OK'}}]}) as outbound:
+            self.config('test', **fields, AI_TIMEOUT_SECONDS=100)
+            self.assertEqual(outbound.call_args.kwargs['ai_timeout'], 100)
+            self.config('test', **fields)
+            self.assertEqual(outbound.call_args.kwargs['ai_timeout'], 15)
+        self.assertEqual(self.file.read_bytes(), old)
+        self.config('save', AI_ENABLED=True, AI_TIMEOUT_SECONDS=100)
+        saved = json.loads(self.file.read_text(encoding='utf8'))['AI_TIMEOUT_SECONDS']
+        self.assertIs(type(saved), int)
+        self.assertEqual(saved, 100)
 
     def test_validation_and_provider_errors_are_sanitized(self):
         for base in ('http://provider.invalid/v1', 'https://user:pass@provider.invalid/v1',
@@ -122,10 +157,11 @@ class AISettings(unittest.TestCase):
 
     def test_custom_prompt_adds_to_safety_prompt(self):
         custom = '请按表格列出风险\n保留局限说明'
-        self.config('save', **self.credentials, AI_SYSTEM_PROMPT=custom)
+        self.config('save', **self.credentials, AI_SYSTEM_PROMPT=custom, AI_TIMEOUT_SECONDS=67)
         with patch('audit.services.evidence', return_value=('private-name', {'current': {'cpu': 9}})), \
                 patch('audit.services.request', return_value={'choices': [{'message': {'content': 'OK'}}]}) as outbound:
             self.service.analyze({'id': 1, 'target': 'p/private-container', 'level': 'snapshot'})
+            self.assertEqual(outbound.call_args.kwargs['ai_timeout'], 67)
             body = outbound.call_args.args[1]
             self.assertTrue(body['messages'][0]['content'].startswith(AI_SAFETY_PROMPT))
             self.assertIn(custom, body['messages'][0]['content'])

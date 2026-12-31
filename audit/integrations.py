@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 FIELDS = {'ai': ('AI_BASE_URL', 'AI_MODEL', 'AI_API_KEY'),
           'tg': ('TG_USER_ID', 'TG_TOKEN'),
           'dav': ('DAV_URL', 'DAV_USER', 'DAV_PASSWORD')}
-AI_OPTIONS = ('AI_ENABLED', 'AI_SYSTEM_PROMPT')
+AI_OPTIONS = ('AI_ENABLED', 'AI_SYSTEM_PROMPT', 'AI_TIMEOUT_SECONDS')
 TG_OPTIONS = ('TG_TONE',)
 PROMPT_LIMIT = 2000
 KEYS = frozenset(key for group in FIELDS.values() for key in group) | frozenset(AI_OPTIONS + TG_OPTIONS)
@@ -89,6 +89,16 @@ def ai_enabled(values):
     return all(values.get(key) for key in FIELDS['ai'])
 
 
+def _valid_ai_timeout(value):
+    return type(value) is int and 15 <= value <= 100
+
+
+def ai_timeout(values):
+    """Chat network I/O timeout in seconds; tolerate missing or invalid saved settings."""
+    value = values.get('AI_TIMEOUT_SECONDS')
+    return value if _valid_ai_timeout(value) else 90
+
+
 def ai_ready(values):
     return ai_enabled(values) and all(values.get(key) for key in FIELDS['ai'])
 
@@ -113,7 +123,8 @@ def public(values):
 
     result = {group: {k: visible(k) for k in keys[:-1]} | {'has_secret': bool(values.get(keys[-1]))}
               for group, keys in FIELDS.items()}
-    result['ai'].update(AI_ENABLED=ai_enabled(values), AI_SYSTEM_PROMPT=visible('AI_SYSTEM_PROMPT'))
+    result['ai'].update(AI_ENABLED=ai_enabled(values), AI_SYSTEM_PROMPT=visible('AI_SYSTEM_PROMPT'),
+                        AI_TIMEOUT_SECONDS=ai_timeout(values))
     result['tg']['TG_TONE'] = 'plain' if values.get('TG_TONE') == 'plain' else 'cat'
     return result
 
@@ -191,6 +202,11 @@ def ai_proposed(current, fields, action):
     if required and action != 'models' and not result['AI_MODEL']:
         raise ValueError('请填写模型名称')
     result['AI_API_KEY'] = key
+    if action in ('save', 'test'):
+        timeout = fields.get('AI_TIMEOUT_SECONDS', ai_timeout(current))
+        if not _valid_ai_timeout(timeout):
+            raise ValueError('AI 网络读写超时须为 15–100 秒的整数')
+        result['AI_TIMEOUT_SECONDS'] = timeout
     if action == 'save':
         prompt = fields.get('AI_SYSTEM_PROMPT', current.get('AI_SYSTEM_PROMPT', ''))
         if (not isinstance(prompt, str) or len(prompt) > PROMPT_LIMIT or

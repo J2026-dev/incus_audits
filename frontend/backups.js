@@ -9,6 +9,49 @@ const revision = n => n.management_revision ?? n.revision;
 const running = job => ["pending", "claimed"].includes(job?.status);
 const instanceKey = receipt => receipt ? `${receipt.target}@${receipt.uuid}` : "unmatched";
 
+const decisions = {candidate:"候选", keep:"保留", review:"待核对"};
+const catalogIssues = {
+  catalog_missing:"尚无目录快照，不代表远端为空。", catalog_truncated:"目录已截断，无法判断全部副本。",
+  catalog_invalid:"目录信息或观测时间无效。", catalog_stale:"目录观测已超过 24 小时。",
+  catalog_unconfirmed:"最近一次读取目录未确认成功。",
+};
+const reasons = {
+  candidate:{outside_policy:"已超出保留天数和最近份数，另有更新的已校验副本。"},
+  keep:{keep_last:"属于最近保留的副本（含同秒副本）。", keep_verified:"最新通过回读校验的副本（含同秒副本）。",
+    within_days:"仍在保留天数内。"},
+  review:{...catalogIssues, unmatched:"未匹配到有效的成功回执。", ambiguous:"对象名或回执重复，无法唯一匹配。",
+    modified_invalid:"目录修改时间缺失或无效。", size_unknown:"目录中的对象大小未知。", size_mismatch:"目录与回执长度不同。",
+    verification_missing:"缺少回读校验记录。", verification_failed:"回读校验未通过。",
+    verification_invalid:"回读校验时间无效或已过期。", modified_after_verification:"目录修改时间晚于回读校验时间。"},
+};
+
+// The controller evaluates a fresh snapshot, not the instance-filtered directory on screen.
+function readPreview(data, request) {
+  const invalid = Error("保留预览不完整或与当前请求不符，请刷新主控快照后重试。");
+  const nullableNumber = v => v === null || integer(v);
+  if (!data || Object.keys(request).some(key => data[key] !== request[key]) ||
+      !integer(data.ts) || !integer(data.snapshot_ts) || data.snapshot_ts > data.ts || !nullableNumber(data.observed) ||
+      data.cutoff !== data.ts - request.keep_days * 86400 ||
+      !(data.catalog_issue === null || typeof data.catalog_issue === "string" && Object.hasOwn(catalogIssues, data.catalog_issue)) ||
+      !Array.isArray(data.notes) || !data.notes.every(note => typeof note === "string") ||
+      !Array.isArray(data.items) || data.items.length > 256) throw invalid;
+  for (const item of data.items) {
+    if (typeof item?.decision !== "string" || !Object.hasOwn(decisions, item.decision) ||
+        typeof item.reason !== "string" || !Object.hasOwn(reasons[item.decision], item.reason) ||
+        (data.catalog_issue && item.reason !== data.catalog_issue) ||
+        !(item.object_name === null || typeof item.object_name === "string") ||
+        !(item.target === null && item.uuid === null || typeof item.target === "string" && uuid(item.uuid)) ||
+        !nullableNumber(item.modified) || !nullableNumber(item.size_bytes)) throw invalid;
+  }
+  for (const key of [...Object.keys(decisions), "total"]) {
+    const group = key === "total" ? data.items : data.items.filter(item => item.decision === key);
+    const sum = group.reduce((n, item) => n + (item.size_bytes ?? NaN), 0);
+    const stat = data.summary?.[key];
+    if (stat?.count !== group.length || stat.size_bytes !== (integer(sum) ? sum : null)) throw invalid;
+  }
+  return data;
+}
+
 // Same receipt identity and artifact format as the management restore dialog. Never
 // infer a target from an object name or substitute a currently running namesake.
 function matchedReceipt(node, object) {
@@ -115,7 +158,11 @@ export function createBackupViews({api, hasPermission, getState, isActive, escap
     closeConfirmation(p);
     const ticket = {};
     p.loading = ticket;
-    if (node !== p.node) p.instance = "";
+    if (node !== p.node) {
+      p.instance = "";
+      p.policy = {days:"7", last:"2"};
+    }
+    p.preview = null;
     p.node = node;
     p.rows.clear();
     p.error = "";
@@ -200,6 +247,86 @@ export function createBackupViews({api, hasPermission, getState, isActive, escap
         `<p class="empty">${entries.length ? "当前筛选没有匹配对象。" : catalog.truncated ? "本次截断结果未列出对象。" : "本次目录快照为空。"}</p>`}</div></section>`;
   }
 
+  function previewResult(preview) {
+    if (!preview) return "";
+    if (preview.pending) return '<small role="status">正在根据主控快照计算保留预览…</small>';
+    if (preview.error) return `<p class="error" role="alert">${esc(preview.error)}</p>`;
+    const {ts, snapshot_ts, observed, cutoff, keep_days, keep_last, catalog_issue, summary, items, notes} = preview.data;
+    return `<div class="management-restore-summary">
+      <b>预览规则：每个实例保留最近 ${keep_last} 份、${keep_days} 天内的副本，以及最新通过回读校验的副本。</b>
+      <small>预览时间 ${time(ts)} · 主控快照 ${time(snapshot_ts)} · 目录观测 ${time(observed)}</small>
+      <small>保留时间起点 ${time(cutoff)} · 可见对象 ${summary.total.count} 个 · 合计 ${size(summary.total.size_bytes)}</small>
+      ${catalog_issue ? `<p class="note">${catalogIssues[catalog_issue]} 本次不作保留建议。</p>` : ""}
+    </div>
+    <div class="data-metrics" role="status">${Object.entries(decisions).map(([key,label]) =>
+      `<div><small>${label}</small><strong>${summary[key].count} 个</strong><small>${size(summary[key].size_bytes)}</small></div>`).join("")}</div>
+    <div class="management-restore-summary">${notes.map(note => `<small>${esc(note)}</small>`).join("")}</div>
+    ${items.length ? `<details${items.length <= 5 ? " open" : ""}><summary>逐项原因（${items.length} 个对象）</summary>
+      <div class="management-history-list">${items.map(item => `<article class="management-history-card archive-object">
+        <div class="row management-actions">${badge(decisions[item.decision], item.decision === "keep" ? "" : item.decision === "review" ? "warn" : "gray")}
+          <b>${reasons[item.decision][item.reason]}</b></div>
+        <small>${item.target ? `${esc(item.target)} · 实例 UUID ${esc(item.uuid)}` : "未匹配实例"}</small>
+        <small>对象 ${esc(item.object_name || "未知")} · ${size(item.size_bytes)} · 修改于 ${time(item.modified)}</small>
+      </article>`).join("")}</div></details>` : '<p class="empty">本次预览没有可见对象。</p>'}`;
+  }
+  function previewPanel(p, row) {
+    const disabled = p.writing ? " disabled" : "";
+    return `<section class="card archive-directory">
+      <div class="row management-actions"><h2>保留预览</h2>${badge("只读", "gray")}</div>
+      <p>预览覆盖所选节点 #${row.node} 快照中可见的全部对象，不受实例筛选影响。仅查询主控，不发送 DAV 请求，不会删除任何对象。</p>
+      <form id="archive-preview-form" class="data-form">
+        <div class="data-fields">
+          <label>保留天数（1–3650 天）<input type="number" name="keep_days" min="1" max="3650" step="1" required value="${esc(p.policy.days)}"${disabled}></label>
+          <label>每个实例最近保留份数（1–100 份）<input type="number" name="keep_last" min="1" max="100" step="1" required value="${esc(p.policy.last)}"${disabled}></label>
+        </div>
+        ${button("生成保留预览", "archivePreview", row.node, p.writing || p.preview?.pending, "primary")}
+      </form>
+      <div id="archive-preview-result">${previewResult(p.preview)}</div>
+    </section>`;
+  }
+  function bindPreview(p, row) {
+    const form = p.main.querySelector("#archive-preview-form");
+    form.onsubmit = event => {
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    form.oninput = () => {
+      if (!active(p) || !p.main.contains(form) || p.writing || p.rows.get(p.node) !== row) return;
+      p.policy = {days:form.elements.keep_days.value, last:form.elements.keep_last.value};
+      if (p.preview) {
+        p.preview = null;
+        p.main.querySelector("#archive-preview-result").replaceChildren();
+        form.querySelector("button").disabled = false;
+      }
+    };
+  }
+  async function requestPreview(p, row) {
+    if (p.loading || p.preview?.pending || !integer(p.node) || !p.node || p.node !== row.node) return;
+    const {keep_days, keep_last} = p.main.querySelector("#archive-preview-form").elements;
+    const days = keep_days.value, last = keep_last.value;
+    p.policy = {days, last};
+    const valid = (value, max) => /^[1-9][0-9]*$/.test(value) && Number(value) <= max;
+    if (!valid(days,3650) || !valid(last,100)) {
+      p.preview = {error:"请输入整数：保留天数为 1–3650，最近保留份数为 1–100。"};
+      render(p);
+      return;
+    }
+    const request = {node:p.node, node_revision:row.node_revision, keep_days:Number(days), keep_last:Number(last)};
+    const ticket = {pending:true};
+    p.preview = ticket;
+    render(p);
+    const current = () => active(p) && p.preview === ticket && p.node === request.node && p.rows.get(p.node) === row;
+    try {
+      const data = await api("backup/archive/preview", request);
+      if (!current()) return;
+      p.preview = {data:readPreview(data, request)};
+    } catch (error) {
+      if (!current()) return;
+      p.preview = {error:error?.message || "生成保留预览失败，请稍后重试。"};
+    }
+    render(p);
+  }
+
   function render(p) {
     if (!active(p)) return;
     p.display = displayKey();
@@ -221,7 +348,8 @@ export function createBackupViews({api, hasPermission, getState, isActive, escap
       <div class="management-restore-summary"><small>请在被控宿主机配置，网页不能修改授权。</small>
         <small>备份配置 <code>sudo iaudit container-backup-config</code> · 远程备份 <code>sudo iaudit remote-backup-enable</code></small>
         <small>独立恢复 <code>sudo iaudit remote-restore-enable</code> · 独立归档 <code>sudo iaudit remote-archive-enable</code></small></div>
-    </section>${row?.catalog ? directory(p,n,row) : ""}`;
+    </section>${row ? previewPanel(p,row) : ""}${row?.catalog ? directory(p,n,row) : ""}`;
+    if (row) bindPreview(p,row);
     const selector = p.main.querySelector("#archive-node"), filter = p.main.querySelector("#archive-instance");
     selector.onchange = () => {
       if (!selector.isConnected || !active(p)) return;
@@ -261,6 +389,7 @@ export function createBackupViews({api, hasPermission, getState, isActive, escap
         alert.hidden = false;
         return;
       }
+      p.preview = null;
       p.writing = true;
       closeConfirmation(p);
       render(p);
@@ -281,7 +410,7 @@ export function createBackupViews({api, hasPermission, getState, isActive, escap
   }
 
   async function handleAction(action, b) {
-    if (!["archiveRefresh", "archiveNode", "archiveList", "archiveHistory", "archiveVerify", "archiveRestore"].includes(action)) return false;
+    if (!["archiveRefresh", "archiveNode", "archivePreview", "archiveList", "archiveHistory", "archiveVerify", "archiveRestore"].includes(action)) return false;
     const p = page;
     if (!active(p) || !p.main.contains(b) || b.disabled || b.dataset.action !== action || p.writing) return true;
     const id = b.dataset.id;
@@ -292,6 +421,10 @@ export function createBackupViews({api, hasPermission, getState, isActive, escap
     } else {
       const n = nodes().find(n => n.id === p.node), row = p.rows.get(p.node);
       if (!row || !n || revision(n) !== row.node_revision) return true;
+      if (action === "archivePreview") {
+        if (id === String(n.id)) await requestPreview(p,row);
+        return true;
+      }
       if (action === "archiveList") {
         if (id === String(n.id) && !blocked(p,n,row)) confirmRequest(p,n,row);
         return true;

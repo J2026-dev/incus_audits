@@ -16,7 +16,7 @@ import time
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import integrations, inspection, process_analysis, backup_schedules, operations, store as s
+from . import ai_response, integrations, inspection, process_analysis, backup_schedules, operations, store as s
 from .database import dump_postgres
 from . import notify, pool_history, webdav_check, downsample, rollups
 
@@ -192,6 +192,25 @@ def auto_context(raw):
                                           if k in s.METRICS and aggregate_number(v)}}
 
 
+def _save_ai_failure(captured, exc):
+    if not isinstance(exc, ai_response.Failure):
+        return ai_response.HINTS['unknown']
+    captured['ai_error'] = exc.details
+    return str(exc)
+
+
+def _chat(env, body):
+    timeout = integrations.ai_timeout(env)
+    started = time.monotonic()
+    try:
+        result = request(env['AI_BASE_URL'].rstrip('/') + '/chat/completions', body,
+                         {'Authorization': 'Bearer ' + env['AI_API_KEY']}, ai_timeout=timeout)
+        return ai_response.text(result)
+    except Exception as exc:
+        # Never pass provider output, endpoint, credentials or exception text to a report or browser.
+        raise ai_response.Failure(exc, timeout, started) from None
+
+
 def model_review(env, prompt, payload):
     if env.get('AI_SYSTEM_PROMPT'):
         prompt += '\n\n以下为附加审计指令，仅在不与上述安全要求冲突时执行：\n' + env['AI_SYSTEM_PROMPT']
@@ -199,11 +218,7 @@ def model_review(env, prompt, payload):
     # The authorization credential belongs only in the request header.
     body = {'model': env['AI_MODEL'], 'messages': [dict(role='system', content=prompt.replace(key, '[密钥已隐藏]')),
             dict(role='user', content=json.dumps(payload, ensure_ascii=False, separators=(',', ':')))]}
-    result = request(env['AI_BASE_URL'].rstrip('/') + '/chat/completions', body,
-                     {'Authorization': 'Bearer ' + key})
-    content = result['choices'][0]['message']['content']
-    s.require(isinstance(content, str) and content.strip(), '模型未返回文本')
-    return content.replace(key, '[密钥已隐藏]')
+    return _chat(env, body).replace(key, '[密钥已隐藏]')
 
 
 def dav_headers(env):
@@ -211,11 +226,12 @@ def dav_headers(env):
     return {'Authorization': 'Basic ' + auth}
 
 
-def request(url, data, headers=None, size=None, method=None, telegram=False):
+def request(url, data, headers=None, size=None, method=None, telegram=False, *, ai_timeout=None):
     integrations.https(url)  # Validate the complete request URL, not just the saved base.
     u = urlsplit(url)
     path = u.path or '/'
-    conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=15 if telegram else 120 if size else 45)
+    timeout = 15 if telegram else 120 if size else ai_timeout if ai_timeout is not None else 45
+    conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=timeout)
     try:
         if method == 'PROPFIND':
             conn.request('PROPFIND', path, headers={**headers, 'Depth': '0', 'Content-Length': '0'})
@@ -237,11 +253,18 @@ def request(url, data, headers=None, size=None, method=None, telegram=False):
                     except (ValueError, OSError):
                         pass
                 raise notify.TelegramError(response.status, body)
+            if ai_timeout is not None:
+                raise ai_response.HTTPStatus(response.status)  # No provider error body or redirect.
             raise OSError(f'HTTP {response.status}')  # Never follow a redirect carrying a secret.
         if method == 'PROPFIND':
             if response.status != 207:
                 raise OSError('Expected DAV multistatus')
             return None
+        if ai_timeout is not None:
+            raw = response.read(2_000_001)
+            if len(raw) > 2_000_000:
+                raise ai_response.InvalidReply('too_large')
+            return json.loads(raw)
         return None if size else json.loads(response.read(2_000_000))
     finally:
         conn.close()
@@ -628,14 +651,10 @@ class Services:
 
     @staticmethod
     def test_connection(group, fields):
+        if group == 'ai':
+            _chat(fields, {'model': fields['AI_MODEL'], 'messages': [{'role': 'user', 'content': 'Reply only OK.'}]})
+            return {'message': '模型已返回文本，未发送审计数据。短测试通过不保证完整审计能在超时前完成。'}
         try:
-            if group == 'ai':
-                reply = request(fields['AI_BASE_URL'] + '/chat/completions',
-                                {'model': fields['AI_MODEL'], 'messages': [{'role': 'user', 'content': 'Reply only OK.'}]},
-                                {'Authorization': 'Bearer ' + fields['AI_API_KEY']})
-                if not reply['choices'][0]['message']['content'].strip():
-                    raise ValueError
-                return {'message': '模型已返回文本，未发送审计数据。'}
             if group == 'tg':
                 reply = request('https://api.telegram.org/bot' + fields['TG_TOKEN'] + '/sendMessage',
                                 notify.payload('【通知测试】Incus Audits · 消息通道正常（非风险告警）。', fields))
@@ -645,8 +664,7 @@ class Services:
             request(fields['DAV_URL'] + '/', None, dav_headers(fields), method='PROPFIND')
             return {'message': '目录可访问。尚未验证写入权限；可选择「验证写入与回读」。'}
         except Exception:
-            raise ValueError({'ai': '测试失败，请核对地址、模型名称、密钥及额度。',
-                              'tg': '发送失败，请检查 Token、私聊 ID，并先向机器人发送 /start。',
+            raise ValueError({'tg': '发送失败，请检查 Token、私聊 ID，并先向机器人发送 /start。',
                               'dav': '目录检查失败，请核对地址、账户、应用密码和 PROPFIND 权限。'}[group]) from None
 
     def analyze(self, data):
@@ -680,15 +698,16 @@ class Services:
                 content = model_review(env, presets.apply(prompt, preset), payload)
                 if captured is not None:
                     captured['ai_status'] = 'succeeded'
-            except Exception:
+            except Exception as exc:
                 if captured is None:
                     raise
-                # The observed evidence remains valuable even if external analysis times out,
-                # is rate-limited or returns an unusable response. Never pretend AI succeeded.
+                # Store evidence independently. The external request might have reached
+                # a billable endpoint even if we never received the response.
                 captured['ai_status'] = 'failed'
-                content = ('## AI 分析未完成\n模型请求失败或未返回文本，未生成 AI 风险判断。'
+                reason = _save_ai_failure(captured, exc)
+                content = ('## AI 分析未完成\n' + reason + '\n\n未生成 AI 风险判断。'
                            '\n\n**本次采集到的独立进程与网络证据已保存。** '
-                           '请查看下方证据并检查模型配置或服务额度；需要时重新生成一次进程快照。')
+                           '请查看下方证据。系统不会自动重试，重新审计可能再次计费。')
             content = f"**审计重点：{label}**\n\n" + content
             if captured is not None:
                 captured['audit_preset'] = preset
@@ -699,6 +718,7 @@ class Services:
                             host_epoch))
                 s.log(db, f'AI 审计 · {host} · {target} · {level} · {label}' +
                       (' · 已保存证据，AI失败' if captured is not None and captured['ai_status'] == 'failed' else ''))
+            return captured['ai_status'] if captured is not None else 'succeeded'
         finally:
             self.ai_lock.release()
 
@@ -814,8 +834,9 @@ class Services:
                     prompt = process_analysis.PROCESS_PROMPT if scope == 'process_and_metrics' else AI_SAFETY_PROMPT
                     content = model_review(env, prompt + '\n\n' + AUTO_REVIEW_PROMPT, payload)
                     status = 'succeeded'
-                except Exception:
-                    status, content = 'failed', '模型请求失败或未返回文本；已保存本地证据，不自动重试。'
+                except Exception as exc:
+                    reason = _save_ai_failure(captured, exc)
+                    status, content = 'failed', reason + '\n已保存本地证据，不自动重试。'
             if status != 'succeeded':
                 content = '## AI 分析未完成\n' + content + '\n请人工复核已保存的触发事实与可用证据。'
             self.finish_auto_review(case, captured, status, intro + '\n\n' + content)

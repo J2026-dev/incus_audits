@@ -276,6 +276,28 @@ class ProcessService(unittest.TestCase):
             self.assertIn('AI 分析未完成',row['body']); self.assertNotIn('secret-url',row['body'])
             self.assertEqual(json.loads(row['evidence'])['ai_status'],'failed')
 
+    def test_slow_model_preserves_snapshot_and_reports_actual_wait_without_retry(self):
+        snap = snapshot([process(comm='sshd')])
+        self.service.env['AI_TIMEOUT_SECONDS'] = 67
+        with patch('audit.services.inspection.for_analysis', return_value=snap), \
+                patch('audit.services.request', side_effect=TimeoutError('private-provider-error')) as outbound:
+            self.assertEqual(self.service.analyze(self.data), 'failed')
+            outbound.assert_called_once()
+            self.assertEqual(outbound.call_args.kwargs['ai_timeout'], 67)
+        self.assertFalse(self.service.ai_lock.locked())
+        with s.connect(self.path) as db:
+            row, = list(db.execute('SELECT body,evidence FROM reports'))
+            saved = json.loads(row['evidence'])
+            self.assertNotIn('private-provider-error', row['body'] + row['evidence'])
+            self.assertIn('超时', row['body'])
+            self.assertIn('67 秒', row['body'])
+            self.assertEqual(saved['processes'], snap['processes'])
+            self.assertEqual(saved['ai_status'], 'failed')
+            self.assertEqual(saved['ai_error']['code'], 'timeout')
+            self.assertEqual(saved['ai_error']['timeout_seconds'], 67)
+            self.assertIsNone(saved['ai_error']['http_status'])
+            self.assertGreaterEqual(saved['ai_error']['elapsed_ms'], 0)
+
     def test_no_process_job_no_model_call(self):
         with patch('audit.services.request') as request:
             with self.assertRaises(ValueError):

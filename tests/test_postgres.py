@@ -1071,7 +1071,7 @@ class PostgreSQL(unittest.TestCase):
             self.assertEqual(db.execute('SELECT status FROM remote_backup_jobs WHERE id=?',(job['id'],)).fetchone()[0], 'failed')
 
     def test_archive_claim_and_delivery_are_scoped_atomic_and_not_replayed(self):
-        from audit import remote_archive as archive
+        from audit import remote_archive as archive, archive_retention
         self.seed_control()
         grant = dict(ready=True, scope='d' * 64)
         with s.connect(None, True) as db:
@@ -1108,6 +1108,9 @@ class PostgreSQL(unittest.TestCase):
             self.assertEqual(archive.listing(db, {'node': 1})['nodes'][0]['catalog'],
                              answer['catalog'] | {'observed': self.ts})
             self.assertEqual(len(archive.listing(db, {'node': None})['nodes']), 2)
+            plan = archive_retention.from_controller(db, 1, 7, 2)
+            self.assertIsNone(plan['catalog_issue'])
+            self.assertEqual(plan['summary']['total'], dict(count=0, size_bytes=0))
             self.assertEqual(operations.listing(db, self.ts)['operations'][0]['status'], 'succeeded')
             s.maintain(db)
         with s.connect(None) as db:

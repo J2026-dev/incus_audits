@@ -76,7 +76,8 @@ class AbuseAI(unittest.TestCase):
                        metrics={'tcp': 920, 'new_tcp': 900, 'src': {'192.0.2.1': 5}, 'secret': 'private-api-key'})
         ident = self.case(raw=raw, context=context)
 
-        def receive(url, body, headers):
+        def receive(url, body, headers, *, ai_timeout):
+            self.assertEqual(ai_timeout, 90)
             self.assertTrue(self.svc.ai_lock.locked())
             # Both read and write must remain available while waiting on the model.
             with s.connect(self.path, True) as db:
@@ -133,6 +134,8 @@ class AbuseAI(unittest.TestCase):
         self.assertEqual(report['evidence']['ai_status'], 'failed')
         self.assertIn('processes', report['evidence'])
         self.assertNotIn('private-api-key', report['body'])
+        self.assertEqual(report['evidence']['ai_error']['code'], 'network')
+        self.assertNotIn('private-api-key', json.dumps(report['evidence']))
 
         ident = self.case(raw=evidence())
         unconfigured = Services(self.path, {})
@@ -170,7 +173,7 @@ class AbuseAI(unittest.TestCase):
         for purge in (False, True):
             ident = self.case(raw=evidence())
 
-            def revoke(*args):
+            def revoke(*args, **kwargs):
                 with s.connect(self.path, True) as db:
                     if purge:
                         db.execute('DELETE FROM abuse_cases WHERE id=?', (ident,))

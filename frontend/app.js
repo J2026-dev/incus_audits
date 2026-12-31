@@ -122,7 +122,7 @@ const actionPermissions = {
   containerControl: "control", abusePolicy: "control",
   backup: "backup", remoteBackup: "backup", refreshRemoteBackup: "backup", restoreGuide: "backup",
   archiveNode: "backup", archiveRefresh: "backup", archiveList: "backup", archiveVerify: "backup",
-  archiveHistory: "backup", archiveRestore: "backup",
+  archiveHistory: "backup", archiveRestore: "backup", archivePreview: "backup",
   backupHistory: "backup", instanceBackupHistory: "backup", systemHealth: SUPERUSER,
   restoreOpen: "backup", restoreHistory: "backup", restoreHistoryRefresh: "backup",
   restoreHistoryRetry: "backup", restoreHistoryNext: "backup",
@@ -135,7 +135,7 @@ const actionPermissions = {
 };
 const formPermissions = {
   pair: "nodes", rebind: "nodes", rename: "nodes", interval: "nodes", revoke: "nodes",
-  "archive-confirm": "backup", "backup-batch-form": "backup",
+  "archive-confirm": "backup", "archive-preview-form": "backup", "backup-batch-form": "backup",
   "maintenance-form": "nodes", "instance-meta-form": "nodes", "node-order-form": "nodes", review: "audit",
   "container-control-form": "control", "abuse-policy-form": "control", "remote-backup-form": "backup",
   policies: "settings", config: "settings", purge: "data",
@@ -2628,7 +2628,11 @@ async function loadAIIntegration() {
     if (panel.isConnected) panel.innerHTML = `<p class="error" role="alert">${esc(err.message)}</p>${btn("重新加载 AI 配置", "loadAI")}`;
   }
 }
+function validAITimeout(seconds) {
+  return Number.isInteger(seconds) && seconds >= 15 && seconds <= 100;
+}
 function paintAIIntegration(panel, saved) {
+  const timeout = validAITimeout(saved.AI_TIMEOUT_SECONDS) ? saved.AI_TIMEOUT_SECONDS : 90;
   const base = saved.AI_BASE_URL || "", enabled = saved.AI_ENABLED ?? state.services.ai;
   const ready = enabled && base && saved.AI_MODEL && saved.has_secret;
   const savedStatus = ready ? "已启用" : enabled ? "配置不完整" : "未启用";
@@ -2643,6 +2647,7 @@ function paintAIIntegration(panel, saved) {
       <label><span>OpenAI 兼容 Base URL</span><input type="url" name="AI_BASE_URL" value="${esc(base)}" placeholder="https://api.example.com/v1" maxlength="2048" spellcheck="false" autocomplete="off"><small>仅允许 HTTPS 公网地址；自动追加 /chat/completions 或 /models。</small></label>
       <label><span>模型名称</span><input name="AI_MODEL" value="${esc(saved.AI_MODEL)}" placeholder="手动输入或从下方已读取列表选择" maxlength="2048" spellcheck="false" autocomplete="off"><small>可手动输入；读取后在下方完整列表中选择，不受当前名称过滤。</small></label>
       <label><span class="ai-key-title">API Key <span id="ai-key-badge" class="badge" ${saved.has_secret ? "" : "hidden"}>已配置</span></span><input type="password" name="AI_API_KEY" placeholder="${saved.has_secret ? "留空则保持现有 Key" : "输入服务商 API Key"}" maxlength="2048" spellcheck="false" autocomplete="new-password"><small id="ai-credential-hint"></small></label>
+      <label><span>AI 等待超时（秒）</span><input type="number" name="AI_TIMEOUT_SECONDS" value="${timeout}" min="15" max="100" step="1" required><small>15–100 秒，默认 90 秒。仅用于连接测试、手动和自动审计的网络读写超时，不是总耗时上限，不影响读取模型列表。</small></label>
     </div>
     <details id="ai-model-picker" class="ai-model-picker" hidden><summary>选择已读取模型（<span id="ai-model-count">0</span>）</summary>
       <label>搜索已读取模型<input id="ai-model-search" type="search" placeholder="留空显示全部模型" maxlength="2048" autocomplete="off"></label>
@@ -2699,9 +2704,22 @@ async function updateAIIntegration(f, button, fields) {
   if (state.demo || f.busy) return;
   const action = button.value || "save", old = button.innerHTML;
   fields.AI_ENABLED = f.elements.AI_ENABLED.checked;
-  if (action === "models") delete fields.AI_MODEL;
-  if (action !== "save") delete fields.AI_SYSTEM_PROMPT;
   const inputs = [...f.elements].filter(el => !el.disabled), status = f.querySelector('[role="status"]'), error = f.querySelector(".error");
+  if (action === "models") {
+    delete fields.AI_MODEL;
+    delete fields.AI_TIMEOUT_SECONDS;
+  } else {
+    const timeout = f.elements.AI_TIMEOUT_SECONDS;
+    if (!validAITimeout(timeout.valueAsNumber)) {
+      status.hidden = true;
+      error.textContent = "AI 网络读写超时须为 15–100 秒的整数。";
+      error.hidden = false;
+      timeout.focus();
+      return;
+    }
+    fields.AI_TIMEOUT_SECONDS = timeout.valueAsNumber;
+  }
+  if (action !== "save") delete fields.AI_SYSTEM_PROMPT;
   f.busy = true;
   if (action === "models") f.modelPicker.clear();
   inputs.forEach(el => el.disabled = true);
