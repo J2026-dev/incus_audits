@@ -20,8 +20,8 @@
 | POST `/pair` | `{"name":"node-01"}` → `{"code":"..."}`，10 分钟，一次性；重发作废同名未用配对码 |
 | POST `/rebind` | `{"id":1,"confirm":"node-01"}` → 10 分钟内有效的单次 `code`。兑换时旧令牌失效、当前快照清空，保留 ID 与历史 |
 | POST `/pair/cancel` | `{"name":"node-01","expires":1700000600}` 取消对应的待用配对码 |
-| GET `/integrations` | 分组返回 `ai,tg,dav` 非密钥字段和 `has_secret` 布尔值，仅管理员；AI 另含 `AI_ENABLED`（布尔）、`AI_SYSTEM_PROMPT`（字符串）和 `AI_TIMEOUT_SECONDS`（整数） |
-| POST `/integrations` | `{"service":"ai","action":"save","fields":{"AI_ENABLED":true,"AI_BASE_URL":"https://example.com/v1","AI_MODEL":"example","AI_API_KEY":"...","AI_SYSTEM_PROMPT":""}}`；`tg` 用 `TG_USER_ID,TG_TOKEN,TG_TONE`，`dav` 用 `DAV_URL,DAV_USER,DAV_PASSWORD`。除 `AI_ENABLED` 为布尔值及可选 `AI_TIMEOUT_SECONDS` 为整数外，其余配置字段为字符串。支持 `save,test,disable`，AI 额外支持 `models`，WebDAV 额外支持 `verify`，详见下文。 |
+| GET `/integrations` | 分组返回 `ai,tg,dav` 非密钥字段和 `has_secret` 布尔值，仅管理员；AI 另含 `AI_ENABLED`、`AI_STREAM`（布尔）、`AI_SYSTEM_PROMPT`（字符串）和 `AI_TIMEOUT_SECONDS`（整数） |
+| POST `/integrations` | `{"service":"ai","action":"save","fields":{"AI_ENABLED":true,"AI_BASE_URL":"https://example.com/v1","AI_MODEL":"example","AI_API_KEY":"...","AI_SYSTEM_PROMPT":""}}`；`tg` 用 `TG_USER_ID,TG_TOKEN,TG_TONE`，`dav` 用 `DAV_URL,DAV_USER,DAV_PASSWORD`。除 `AI_ENABLED`、可选 `AI_STREAM` 为布尔值及可选 `AI_TIMEOUT_SECONDS` 为整数外，其余配置字段为字符串。支持 `save,test,disable`，AI 额外支持 `models`，WebDAV 额外支持 `verify`，详见下文。 |
 | POST `/node` | `{"id":1,"interval":15}` 修改采集周期（5–300），`{"id":1,"name":"new-name"}` 重命名，或 `{"id":1,"confirm":"node-01"}` 撤销 |
 | POST `/node/order` | `{"order":[2,1],"revision":"<node_order_revision>"}`：原子替换全局节点顺序。需要节点管理权限并提交每个现存节点 ID 恰好一次（最多 2000）；列表、顺序、绑定或写入版本已变化时返回 409，不触碰单节点的处置版本。 |
 | POST `/telegram/schedule` | 全权账号设置 `{"tg_digest_daily":480,"tg_digest_weekly":-1}`，UTC 分钟 0–1439；`-1` 为关闭。周报每周一，错过 15 分钟窗口或静音时不补发。返回保存的两个配置值。 |
@@ -30,7 +30,8 @@
 | POST `/control` | `{"id":1,"target":"default/ct-01","uuid":"12345678-1234-4123-8123-123456789abc","action":"ban","confirm":"default/ct-01"}` → `{id,action,status,error,expires}`；`action` 仅 `ban` / `unban`，异步任务，详见下文。 |
 | POST `/abuse/policy` | 管理员保存独立节点自动滥用策略：`{"id":1,"policy":{...},"confirm":"node-01"}` → `{policy}`，启用必须输入完整节点名称。见下文。 |
 | POST `/abuse/coverage` | 管理员在实例详情按需读取连续采样覆盖：`{"id":1,"target":"default/ct-01","uuid":"12345678-1234-4123-8123-123456789abc"}`。见下文。 |
-| POST `/audit` | 指标快照/趋势 `{"id":1,"target":"default/ct-01","level":"snapshot"}`（`snapshot`、`hour` 或 `day`）；进程快照须传 `level:"process",inspection:"任务 UUID"`；可选 `preset` 为固定预设 ID，默认 `comprehensive`。同步返回，刷新 reports。 |
+| POST `/audit` | 指标快照/趋势 `{"id":1,"target":"default/ct-01","level":"snapshot"}`（`snapshot`、`hour` 或 `day`）；进程快照须传 `level:"process",inspection:"任务 UUID"`；可选 `preset` 为固定预设 ID，默认 `comprehensive`。可选 `background:true`，见下节。 |
+| POST `/audit/status` | `{"id":"后台任务编号"}`，只读查询，不触发重试；编号与 Agent 取证任务、报告 ID、上游请求号不同。 |
 | POST `/inspection` | 管理员创建按需进程取证任务：`{"id":1,"target":"default/ct-01","uuid":"实例 UUID"}` → `{id,status,expires,error}`。 |
 | POST `/inspection/status` | `{"id":"取证任务 UUID"}` → 任务摘要；状态 `pending/sent/succeeded/failed/expired`。 |
 | POST `/audit/evidence` | `{"id":1}`（报告 ID） → `{"evidence":{...}}`，指标报告的 evidence 为 null。 |
@@ -47,7 +48,7 @@
 |---|---|
 | `nodes` | `/pair`、`/rebind`、`/pair/cancel`、`/node`、`/node/order`、`/maintenance`、`/instance-meta` |
 | `alerts` | `/ack` |
-| `audit` | `/audit`、`/inspection`、`/inspection/status`、`/audit/evidence` |
+| `audit` | `/audit`、`/audit/status`、`/inspection`、`/inspection/status`、`/audit/evidence` |
 | `control` | `/control`、`/abuse/policy` |
 | `backup` | `/backup`、`/backup/request`、`/backup/history`、`/backup/archives`、`/backup/archive/request`、`/backup/archive/preview`（只读） |
 | `data` | `/data/inventory`、`/data/preview`、`/data/clean`、`/data/retention`、`/data/policy`、`/data/downsample` 及其预览和保存接口，以及兼容 `/storage`、`/purge`；日志模式和全局策略写入另需全权 |
@@ -109,15 +110,24 @@
 
 普通停机/重启后当天到点可补执行，不跨日补跑；按范围持久化的已完成 UTC 日也防止时钟回退时再次执行旧日每日任务。1.0 审计归档保留全局/节点策略和历史，排除日执行标记及临时完整盘点。旧归档没有 `public.node_retention` 的 `TABLE DATA` 条目时，恢复清除目的端遗留覆盖，避免节点串用。恢复数据库不是普通重启。数据表、保护和操作流程见 [数据管理](DATA_MANAGEMENT.md)。
 
+## 后台审计与中转核对
+
+- 主控在 `/dashboard` 声明 `audit_background:true`。浏览器仅在此时向原 `/audit` 请求增加 `background:true`。目标、风险事件身份、权限、取证授权和证据有效性仍在同一次提交中检查，通过后返回 HTTP 202 及 `{id,status:"running",stage,elapsed_ms,request_id,...}`。不排队；手动和自动复核共享单一模型审计锁，忙时拒绝新提交。
+- 浏览器约每 2 秒 `POST /audit/status`，仅本次提交的账号及相同账号版本、且仍有 `audit` 权限时可查。`id` 为随机 32 位小写十六进制任务号。运行时返回最新阶段；终态为 `{id,status,ai_status,report_id,ai_trace}`，其中 `status`、`ai_status` 为 `succeeded` 或 `failed`。进程证据已存、模型失败仍有 `report_id`。指标请求失败时无报告，返回 `error,ai_error`；主控无法确认落库时仅标任务失败，不伪造报告编号或模型状态。
+- 状态保存在单进程内存中，完成后至多保留 30 分钟，最多 64 个任务。关窗不会取消已提交请求；重启可能中断任务并丢失进度，不自动重放。状态丢失、查询断线或提交未收到回执时，先查最近报告和中转记录，不能把查不到任务当成免费重试许可。`background` 省略或为 `false` 仍同步返回；已落库时 HTTP 200 包含 `status,ai_status,report_id,ai_trace`。旧版空响应仍兼容。
+- `ai_trace` 仅包含本机随机 `request_id`（另发 `X-Client-Request-Id`，不同于任务号）、`stream`、`started_at`（Unix 秒）、`stage`、`elapsed_ms` 和可选 `sent_ms,headers_ms,response_status,prompt_tokens,completion_tokens`。两个阶段时间均为距请求开始的毫秒数，非每段时长。仅在收到有效用量时显示，不计算费用，不记录原始响应头或模型推理内容。进程与自动复核将追踪摘要存入 `evidence.ai_trace`；纯指标报告的 evidence 仍为 null。
+- `preparing` 准备请求；`connect` 建立连接（含解析与 TLS）；`send` 正在写入；`headers` 本机发送完成、等待响应头；`body` 已收到响应头，正在处理响应状态或读取正文；`decode` 解析校验；`complete` 取得可用正文。任何阶段都不代表已计费。中转不一定保存或转发客户端请求号，历史无记录时不推断是否送达。
+
 ## AI 配置（v0.5.0）
 
-- `GET /integrations` 的 `ai.AI_TIMEOUT_SECONDS` 与 `save`、`test` 的可选同名字段为 15–100 的 JSON 整数（秒）。旧配置默认 90，省略沿用当前值，草稿测试不保存。仅适用于测试、主动审计与自动复核的 Chat Completions 连接/读写等待，不是请求总时限。读取模型列表、TG、WebDAV 不受影响。
-- 连接测试和无进程证据的指标分析在模型请求失败时返回 502（主控网络等待超时为 504），包含 `error` 与 `ai_error:{code,http_status,timeout_seconds,elapsed_ms}`。上游 HTTP 401/403 不会作为主控会话错误透传。进程审计已保存取证时仍返回 200，可从报告正文及 `/audit/evidence` 的 `evidence.ai_status=failed`、可选 `evidence.ai_error` 查看原因。模型未完成时操作记录为 `failed`；自动复核同样保存模型失败诊断，不影响原处置状态。
-- `code` 为 `timeout/dns/tls/disconnected/network/http/invalid_json/too_large/invalid_format/provider_error/empty/refused/truncated/unknown` 之一。`http_status` 仅在上游返回非成功 HTTP 状态时提供数字，否则为 null。耗时由主控单调时钟测量，不含被控采集时间；不保存异常原文、服务商错误正文或凭据，不自动重试。旧报告不补造原因。
+- `GET /integrations` 的 `ai.AI_TIMEOUT_SECONDS` 与 `save`、`test` 的可选同名字段为 15–300 的 JSON 整数（秒）。旧配置默认 90，省略沿用当前值，草稿测试不保存。仅适用于测试、主动审计与自动复核的 Chat Completions 连接/读写等待，不是请求总时限。读取模型列表、TG、WebDAV 不受影响。
+- `AI_STREAM` 默认 `false`。`save`、`test` 只接受 JSON 布尔值，省略保留已有模式，`models` 不发送此项。开启后发 `stream:true`，只接受 `text/event-stream`，累积单个 choice 的 `delta.content`，忽略推理。要求 `finish_reason=stop` 及完整 `[DONE]`，不返回半份报告、不自动回退。限制流总量 16,000,000 字节、正文 2,000,000 字节及 100,000 个数据事件，在分块读取与解析时检查 600 秒预算（不能抢占已阻塞的网络 I/O）。普通模式仍读取单个 JSON，最多 2,000,000 字节。保存的报告正文上限 16,000 字符，超出时明确标注本地裁剪。
+- 同步连接测试和无进程证据的同步指标分析在模型请求失败时返回 502（主控网络等待超时为 504），包含 `error`、`ai_trace` 与 `ai_error:{code,http_status,timeout_seconds,elapsed_ms}`。上游 HTTP 401/403 不会作为主控会话错误透传。同步进程审计已保存取证时仍返回 200，可从报告正文及 `/audit/evidence` 的 `evidence.ai_status=failed`、可选 `evidence.ai_error` 查看原因。模型未完成时操作记录为 `failed`；自动复核同样保存模型失败诊断，不影响原处置状态。
+- `code` 为 `timeout/dns/tls/disconnected/network/http/invalid_json/stream_format/too_large/invalid_format/provider_error/empty/refused/truncated/unknown` 之一。`http_status` 仅在上游返回非成功 HTTP 状态时提供数字，否则为 null。耗时由主控单调时钟测量，不含被控采集时间；不保存异常原文、服务商错误正文或凭据，不自动重试。旧报告不补造原因。
 - 管理页读取成功后自动展开「选择已读取模型」完整候选，独立搜索不受当前模型名称过滤；选择仅回填 `AI_MODEL`，不自动保存或测试。搜索与选择控件不进入请求字段，也不新增接口；保留手动输入，空结果、读取失败或凭据变化会清除旧候选。
 - `save` 持久化配置并返回 `{"enabled":true}`（实际为当前可用配置状态）；省略 `AI_ENABLED` 时保存默认开启，开启须具备 HTTPS 地址、模型 ID、API Key。关闭可保存未配置完整的草稿。仅保存开关时保留已有非密钥字段；空密钥仅在规范化后的 Base URL 相同（包括路径）时复用，模型变化不必重填。更换地址且开启或测试时须重新提供密钥。无开关的旧完整配置视为启用。
 - `disable` 传 `{"service":"ai","action":"disable","confirm":"ai"}`，设置开关为 false 而保留 AI 地址、模型、密钥、提示词；TG/DAV 则清除对应配置。TG/DAV 密钥留空仅用于未更改其他配置字段的服务。
-- `models` 示例：`{"service":"ai","action":"models","fields":{"AI_BASE_URL":"https://example.com/v1","AI_API_KEY":"..."}}`。服务端使用 Bearer 密钥向 `<Base URL>/models` 发 GET，返回 `{"models":["example"]}`（有效 ID 去重排序、最多 1000 个，无 provider 原始响应）；不要求模型字段。`test` 要求模型 ID、地址、密钥，POST `<Base URL>/chat/completions` 发送固定测试提示并返回 `{message}`。二者均不修改已保存配置，不发送审计指标，也不受已保存 AI 开关限制；仅 HTTPS，无带账户、查询参数或锚点的地址，不跟随重定向。演示模式拒绝配置和外网调用。
+- `models` 示例：`{"service":"ai","action":"models","fields":{"AI_BASE_URL":"https://example.com/v1","AI_API_KEY":"..."}}`。服务端使用 Bearer 密钥向 `<Base URL>/models` 发 GET，返回 `{"models":["example"]}`（有效 ID 去重排序、最多 1000 个，无 provider 原始响应）；不要求模型字段。`test` 要求模型 ID、地址、密钥，POST `<Base URL>/chat/completions` 发送固定测试提示并返回 `{message,ai_trace}`。二者均不修改已保存配置，不发送审计指标，也不受已保存 AI 开关限制；仅 HTTPS，无带账户、查询参数或锚点的地址，不跟随重定向。演示模式拒绝配置和外网调用。
 - `AI_SYSTEM_PROMPT` 可空，最多 2000 字符，可含换行/制表符；保存时去首尾空白。正常 `/audit` 中追加在内置安全系统提示之后，不能替换内置要求；不影响模型列表与测试。管理员不得填写敏感数据。`/audit` 仅在启用且配置齐全时针对在线节点的运行容器执行，指标快照/趋势发送匿名数值与分桶统计；进程快照另发送本次脱敏进程字段、端口及网络统计（见下文）。不发送节点/实例名称、UUID、原始 IP、业务文件或原始命令行；报告无自动执行权限。
 
 ## 进程与网络取证（v0.6.0）

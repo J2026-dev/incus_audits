@@ -351,13 +351,13 @@ function render() {
   if (page === "nodes" && hostHistoryOpen && !hostHistoryRequest) loadHostHistory();
   if (poolHistorySelection && !poolHistoryRequest) loadPoolHistory();
 }
-function go(key) {
+function go(key, {refreshOnPause = true} = {}) {
   if (!Object.hasOwn(pages, key)) return;
   if (!canVisit(key)) throw permissionDenied();
   page = key;
   location.hash = key;
   render();
-  if (localStorage.pause === "yes") refresh();
+  if (refreshOnPause && localStorage.pause === "yes") refresh();
   window.scrollTo(0, 0);
 }
 window.onhashchange = () => {
@@ -2270,7 +2270,7 @@ function review(i, riskBinding = null) {
     <label>分析范围<select name="level">${options(levels, "process")}</select></label>
     <label>审计重点 / 提示词<select name="preset">${options(Object.fromEntries(presets.map(p => [p.id,p.label])), "comprehensive")}</select></label>
     <div class="audit-focus"><b id="preset-title"></b><small id="preset-description"></small><details><summary>查看本次预设提示词</summary><p id="preset-prompt"></p></details></div>
-    <div id="review-capability" class="note" role="status"></div><p id="review-privacy"></p><small>报告及规则信号仅作参考，不等于违规，不自动处置。可能产生 API 费用。</small>
+    <div id="review-capability" class="note" role="status"></div><p id="review-privacy"></p><small>报告及规则信号仅作参考，不等于违规，不自动处置。可能产生 API 费用。${state.audit_background === true ? "后台审计提交后，关闭窗口只会停止查询，主控仍可能继续执行。" : ""}</small>
     <div class="inspection-progress" role="status" aria-live="polite" hidden></div>
     ${state.services.ai ? '<button class="primary" type="submit">采集并生成报告</button>' : '<div class="note">请先由全权管理员在「系统设置 → OpenAI 兼容审计」启用并配置模型。</div>'}</form>`);
   const f = $("#review");
@@ -2297,20 +2297,78 @@ function review(i, riskBinding = null) {
   update();
 }
 const inspectionLabels = { pending: "待下发", sent: "已下发 · 正在采集", succeeded: "采集成功", failed: "采集失败", expired: "采集已过期" };
+const aiStages = {
+  preparing: "正在准备请求", connect: "正在连接模型服务", send: "正在发送请求",
+  headers: "本机已发出请求，正在等待响应头（不代表已计费）",
+  body: "已收到响应头，正在读取正文", decode: "正在解析响应", complete: "响应处理完成",
+};
+const aiStage = stage => typeof stage === "string" && Object.hasOwn(aiStages, stage) ? aiStages[stage] : "";
+const validAuditId = id => typeof id === "string" && /^[0-9a-f]{32}$/.test(id);
+const aiInteger = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
+const validAIMillis = value => aiInteger(value, 0, 86_400_000);
+const auditPendingHint = "主控仍可能继续执行，本次请求可能计费。请到「AI 审计 → 最近报告」确认，避免重复提交。";
+
+async function pollAudit(result, active, paint) {
+  const id = result.id;
+  if (!validAuditId(id)) throw Error("主控未返回有效的审计任务 ID。");
+  let request = "";
+  while (result.status === "running") {
+    if (result.id !== id) throw Error("审计任务 ID 不匹配。");
+    if (validAuditId(result.request_id)) request = result.request_id;
+    const elapsed = validAIMillis(result.elapsed_ms) ? "已用时 " + (result.elapsed_ms / 1000).toFixed(1) + " 秒" : "";
+    paint(aiStage(result.stage) || "后台审计进行中", [elapsed, request && "请求号：" + request,
+      "关闭窗口将停止查询。" + auditPendingHint].filter(Boolean).join(" · "), "waiting");
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    if (!active()) return;
+    result = await api("audit/status", {id});
+    if (!active()) return;
+    if (!result || (Object.hasOwn(result, "id") && result.id !== id)) throw Error("审计任务状态无法核对。");
+  }
+  return result;
+}
+async function openAuditResult(result, {exact, failed, username, priorReports, t, level}) {
+  go("audit", {refreshOnPause: false});
+  modal.close();
+  await refresh();
+  if (page !== "audit" || !state || state.administrator?.username !== username || modal.open || !hasPermission("audit")) return;
+  const reportId = exact ? result.report_id : state.reports.find(r => !priorReports.has(r.id) &&
+    r.target === t.target && r.level === level && (r.node == null || r.node === t.id))?.id;
+  const detail = [...document.querySelectorAll(".audit-report")].find(el => el.dataset.reportId === String(reportId));
+  if (detail) {
+    // Metric reports do not persist process evidence. Use only this exact receipt, never the body, as proof of status.
+    if (exact && !detail.querySelector(".report-evidence")) {
+      const ai = detail.querySelector(".report-ai");
+      ai.querySelector(".report-section-title").innerHTML = reportAIHeading(result);
+      ai.insertAdjacentHTML("beforeend", aiDiagnostics(result));
+    }
+    detail.open = true;
+    detail.scrollIntoView({ block: "start" });
+  }
+  const message = failed ? "证据已保存，未生成 AI 结论。" : "报告请求已结束。";
+  toast(message + (detail ? "请核查报告及证据。" : "请在最近报告中确认" + (exact ? " #" + reportId : "") + "。"));
+}
+
 async function submitReview(f) {
-  if (f.busy || !state.services.ai) return;
+  if (f.busy || f.auditStopped || !state.services.ai) return;
   const t = f.auditTargets[+f.elements.index.value], level = f.elements.level.value;
   if (!t || !Object.hasOwn(levels, level)) return;
   const b = f.querySelector('button[type="submit"]'), old = b.textContent, inputs = [...f.elements];
   const progress = f.querySelector(".inspection-progress"), error = $("#modal .error");
-  const active = () => modal.open && f.isConnected && !!state;
+  const username = state.administrator?.username;
+  const active = () => modal.open && f.isConnected && state?.administrator?.username === username && hasPermission("audit");
   const paint = (label, detail = "", kind = "") => {
     if (!active()) return;
     progress.hidden = false;
     progress.dataset.kind = kind;
     progress.innerHTML = `<b>${esc(label)}</b>${detail ? `<small>${esc(detail)}</small>` : ""}`;
   };
-  let job, analyzing = false;
+  let job, analyzing = false, polling = false, auditDashboard = state;
+  const stopWaiting = message => {
+    f.auditPending = false;
+    f.auditStopped = true;
+    b.textContent = "已停止等待";
+    paint(message, auditPendingHint, "failure");
+  };
   const priorReports = new Set(state.reports.map(r => r.id));
   f.busy = true;
   inputs.forEach(x => x.disabled = true);
@@ -2341,6 +2399,7 @@ async function submitReview(f) {
       if (t.reason || !dashboardReady) throw Error(t.reason || "主控状态未更新");
       paint("正在核对实例身份与取证授权", "关闭窗口将停止浏览器等待流程，不会撤销已下发的采集请求。", "waiting");
       const fresh = riskFresh || await api("dashboard");
+      auditDashboard = fresh;
       if (!active()) return;
       const n = fresh.nodes.find(x => x.id === t.id), r = n?.instances.find(x => target(x) === t.target && x.uuid === t.uuid);
       if (!n || !r) throw Error("实例身份已变化，请关闭后重新选择目标。");
@@ -2369,29 +2428,63 @@ async function submitReview(f) {
       payload.inspection = jobId;
     }
     if (!active()) return;
-    if (riskBinding && level === "process" && !await checkRisk()) return;
-    analyzing = true;
-    paint(level === "process" ? "进程采集成功 · 正在生成 AI 报告" : "正在生成指标审计报告", "请等待模型响应。关闭窗口不会取消已提交的报告生成。", "waiting");
-    if (riskBinding) await postNodeAction(f, "audit", payload, riskBinding.node_revision);
-    else await api("audit", payload);
-    if (!active()) return;
-    go("audit");
-    modal.close();
-    await refresh();
-    if (page === "audit" && state && !modal.open) {
-      const next = state.reports.find(r => !priorReports.has(r.id) && r.target === t.target && r.level === level && (r.node == null || r.node === t.id));
-      const detail = next && [...document.querySelectorAll(".audit-report")].find(el => el.dataset.reportId === String(next.id));
-      if (detail) { detail.open = true; detail.scrollIntoView({ block: "start" }); }
+    if (riskBinding) {
+      auditDashboard = level === "process" ? await checkRisk() : riskFresh;
+      if (!auditDashboard || !active()) return;
     }
-    toast("报告请求已结束，请查看最近报告及取证状态。");
+    const background = auditDashboard.audit_background === true;
+    if (background) payload.background = true;
+    analyzing = true;
+    f.auditPending = background;
+    f.onAuditOffline = () => {
+      if (active() && f.auditPending) stopWaiting("连接中断，已停止查询，不会自动重发。");
+    };
+    paint(level === "process" ? "进程采集成功 · 正在生成 AI 报告" : "正在生成指标审计报告",
+      background ? "关闭窗口将停止查询。" + auditPendingHint : "请等待模型响应。关闭窗口不会取消已提交的报告生成。", "waiting");
+    let result = riskBinding ? await postNodeAction(f, "audit", payload, riskBinding.node_revision) : await api("audit", payload);
+    if (!active() || f.auditStopped) return;
+    polling = result?.status === "running";
+    if (polling) {
+      f.auditPending = true;
+      result = await pollAudit(result, () => active() && !f.auditStopped, paint);
+      if (!active() || f.auditStopped) return;
+    }
+    const terminal = ["succeeded", "failed"].includes(result?.status);
+    if (!result || typeof result !== "object" || Array.isArray(result) ||
+        ((background || polling || Object.hasOwn(result, "status")) && !terminal)) {
+      return stopWaiting("无法确认审计状态，已停止查询。");
+    }
+    f.auditPending = false;
+    const failed = result.status === "failed" || result.ai_status === "failed";
+    const exact = Number.isSafeInteger(result.report_id) && result.report_id > 0;
+    // Only the original synchronous response lacked both status and a report ID.
+    const legacy = !background && !polling && Object.keys(result).every(key => key === "ok" && result.ok === true);
+    if (!exact && failed) {
+      const reason = typeof result.error === "string" ? result.error.slice(0, 512) : "";
+      paint(result.ai_status === "failed" ? "AI 分析失败，未生成报告" : "未确认报告是否保存",
+        [reason, "本次请求可能计费，不会自动重试。请先核对最近报告。"].filter(Boolean).join(" "), "failure");
+      progress.insertAdjacentHTML("beforeend", aiDiagnostics(result));
+      return;
+    }
+    if (!exact && !legacy) return stopWaiting("未返回有效报告编号，无法定位本次报告。");
+    await openAuditResult(result, {exact, failed, username, priorReports, t, level});
   } catch (err) {
-    if (!active()) return;
+    if (!active() || f.auditStopped) return;
+    // A rejected initial submission still needs its original identity/permission error.
+    const rejected = !polling && [400, 403, 409, 422, 429].includes(err.status);
+    if (f.auditPending && !f.inert && !rejected) {
+      stopWaiting(err.status === 403 ? "权限不足，已停止查询。" : "无法确认审计结果，已停止查询，不会自动重发。");
+      return;
+    }
+    f.auditPending = false;
     paint(analyzing ? "报告生成请求失败" : "采集流程未完成", analyzing ? "若主控已保存证据或失败报告，可关闭后前往 AI 审计查看。" : "未提交 AI 审计；没有自动改用指标快照。", "failure");
     failure(err);
   } finally {
     f.busy = false;
-    inputs.forEach(x => x.disabled = false);
-    b.textContent = old;
+    if (!f.auditStopped) {
+      inputs.forEach(x => x.disabled = false);
+      b.textContent = old;
+    }
   }
 }
 // Small, deliberately non-HTML Markdown renderer. All user/model fragments go through esc;
@@ -2459,16 +2552,62 @@ const evidenceCodes = {
 const explainEvidenceCodes = value => Array.isArray(value) ? value.map(code => Object.hasOwn(evidenceCodes, code) ? `${evidenceCodes[code]} (${code})` : code) : value;
 const evidenceMetrics = values => `<div class="evidence-metrics">${Object.entries(values).map(([label, value]) => `<div><small>${esc(label)}</small><b>${ev(value)}</b></div>`).join("")}</div>`;
 const evidenceDetail = values => `<dl class="evidence-detail">${Object.entries(values).map(([label,value]) => `<dt>${esc(label)}</dt><dd>${ev(value)}</dd>`).join("")}</dl>`;
+function reportAIHeading(e) {
+  const saved = e?.review_scope === "metrics_only" ? "指标已保存" : "证据已保存";
+  switch (e?.ai_status) {
+    case "succeeded": return '<h3>AI 审计报告</h3>' + tag("AI 分析成功 · 仅供参考");
+    case "failed": return '<h3>AI 分析失败</h3>' + tag(saved + " · 未生成结论", "warn");
+    case "unavailable": return '<h3>AI 不可用</h3>' + tag(saved + " · 未完成复核", "warn");
+    default: return '<h3>审计记录</h3>' + tag("AI 状态未知", "gray");
+  }
+}
+const aiErrorCodes = new Set([
+  "http", "timeout", "dns", "tls", "disconnected", "network", "invalid_json", "too_large", "invalid_format",
+  "provider_error", "empty", "refused", "truncated", "stream_format", "unknown",
+]);
+function aiDiagnostics(e) {
+  // Never render arbitrary provider fields, error text, or unvalidated identifiers.
+  const error = e.ai_error || {}, trace = e.ai_trace || {}, fields = {};
+  if (validAuditId(trace.request_id)) fields["请求号"] = trace.request_id;
+  if (aiInteger(trace.started_at, 1, 4_102_444_800)) fields["开始时间（本地）"] = date(trace.started_at);
+  const stage = aiStage(trace.stage);
+  if (stage) fields["最后记录阶段"] = stage + " (" + trace.stage + ")";
+  if (typeof trace.stream === "boolean") fields["流式接收"] = trace.stream;
+  if (validAIMillis(trace.sent_ms)) fields["开始至发出请求"] = trace.sent_ms + " ms";
+  if (validAIMillis(trace.headers_ms)) fields["开始至收到响应头"] = trace.headers_ms + " ms";
+  if (validAIMillis(trace.elapsed_ms)) fields["请求耗时"] = trace.elapsed_ms + " ms";
+  if (aiInteger(trace.response_status, 100, 599)) fields["响应状态"] = "HTTP " + trace.response_status;
+  if (aiInteger(trace.prompt_tokens, 0, 1_000_000_000)) fields["输入 Token"] = trace.prompt_tokens;
+  if (aiInteger(trace.completion_tokens, 0, 1_000_000_000)) fields["输出 Token"] = trace.completion_tokens;
+  if (aiErrorCodes.has(error.code)) fields["错误代码"] = error.code;
+  if (aiInteger(error.http_status, 300, 599)) fields["错误状态"] = "HTTP " + error.http_status;
+  if (validAIMillis(error.elapsed_ms)) fields["报错耗时"] = error.elapsed_ms + " ms";
+  if (validAITimeout(error.timeout_seconds)) fields["读写超时"] = error.timeout_seconds + " 秒";
+  if (!Object.keys(fields).length) return "";
+  return '<section class="ai-diagnostics"><h3>模型请求摘要</h3>' + evidenceDetail(fields) +
+    '<small>仅列出已记录的字段。主控记录不能确认是否计费，请以服务商账单为准。</small></section>';
+}
 function paintEvidence(panel, e) {
+  const report = panel.closest(".audit-report");
   if (!e || typeof e !== "object" || Array.isArray(e)) {
+    if (report) {
+      report.querySelector(".report-evidence .report-section-title").innerHTML = '<h3>关联证据</h3>' + tag("证据缺失", "gray");
+      report.querySelector("summary > .badge").textContent = "证据缺失";
+    }
     panel.innerHTML = '<p class="note">此报告没有已保存的进程取证数据（缺失或旧版）；不能据此判断无风险。</p>';
     return;
   }
   const context = e.abuse_context;
   const autoContext = context && typeof context === "object" ? `<section class="abuse-evidence-context"><div class="evidence-intro"><b>自动处置触发时的本地记录</b><small>规则命中不等于攻击已证实。以下不是模型生成的内容。</small></div><div class="abuse-reasons">${Array.isArray(context.reasons) ? context.reasons.map(abuseReason).join("") : ""}</div>${context.metrics && typeof context.metrics === "object" ? `<b>封禁前采样指标（原始值）</b>${evidenceMetrics(context.metrics)}` : ""}</section>` : "";
-  const aiNotice = e.ai_status === "failed" ? '<p class="note evidence-ai-failure">AI 分析失败 · 本地取证已保存，以下证据仍可独立核查。</p>' : e.ai_status === "unavailable" ? '<p class="note evidence-ai-failure">AI 不可用 · 未完成模型复核，已保存的本地记录仍可核查。</p>' : "";
+  const heading = reportAIHeading(e);
+  if (report) report.querySelector(".report-ai .report-section-title").innerHTML = heading;
+  const summary = (report ? "" : '<div class="report-section-title">' + heading + '</div>') + aiDiagnostics(e);
   if (e.review_scope === "metrics_only") {
-    panel.innerHTML = `${aiNotice.replace("本地取证已保存", "本地指标已保存")}${autoContext}<p class="note">仅指标复核：没有经验证的进程证据，不可据此确认具体进程或攻击。${e.inspection_error ? ` 取证错误：${esc(e.inspection_error)}` : ""}</p>`;
+    if (report) {
+      report.querySelector(".report-evidence .report-section-title").innerHTML = '<h3>已保存指标</h3>' + tag("仅指标复核", "gray");
+      report.querySelector("summary > .badge").textContent = "仅指标复核";
+    }
+    panel.innerHTML = `${summary}${autoContext}<p class="note">仅指标复核：没有经验证的进程证据，不可据此确认具体进程或攻击。${e.inspection_error ? ` 取证错误：${esc(e.inspection_error)}` : ""}</p>`;
     return;
   }
   const processes = Array.isArray(e.processes) ? e.processes.filter(p => p && typeof p === "object") : [];
@@ -2478,7 +2617,7 @@ function paintEvidence(panel, e) {
     const p = processes.find(p => s.pid != null && p.pid === s.pid);
     return `<article class="evidence-signal"><div class="row">${tag(Object.hasOwn(severity, s.severity) ? severity[s.severity] : "未知级别", s.severity === "high" ? "signal-high" : s.severity === "medium" ? "warn" : "gray")}<b>${ev(s.summary)}</b></div><small>规则：${ev(s.code)} · PID：${ev(s.pid)}${p ? " · " + ev(p.comm || p.exe) : ""}</small>${Array.isArray(s.observed) && s.observed.length ? `<ul>${s.observed.map(x => `<li>${ev(x)}</li>`).join("")}</ul>` : '<small>无具体观测值</small>'}</article>`;
   }).join("");
-  panel.innerHTML = `${aiNotice}${autoContext}<div class="evidence-intro"><b>已保存取证 · Agent 实测与主控规则</b><small>以下数据来自报告关联的证据 API，不是模型生成。规则信号是待核实风险线索，不等于违规，也不代表完整取证。</small></div>
+  panel.innerHTML = `${summary}${autoContext}<div class="evidence-intro"><b>已保存取证 · Agent 实测与主控规则</b><small>以下数据来自报告关联的证据 API，不是模型生成。规则信号是待核实风险线索，不等于违规，也不代表完整取证。</small></div>
     ${evidenceMetrics({ "采集时间": e.sampled ? date(e.sampled) : null, "耗时 (ms)": e.duration_ms, "进程总数": e.process_count, "已扫描": e.scanned, "已保存进程": Array.isArray(e.processes) ? processes.length : null, "证据版本": e.version })}
     <div class="evidence-limits"><b>覆盖范围与局限</b>${evidenceDetail({ "是否截断": e.truncated, "采集限制": explainEvidenceCodes(e.limitations), "未归属连接": e.unattributed, "网络覆盖": e.network_coverage === "partial" ? "部分覆盖 (partial)" : e.network_coverage === "complete" ? "完整覆盖 (complete)" : e.network_coverage })}<small>— 表示缺失或未上报，不等于 0。${e.truncated === true ? "采集结果已截断；未列出的进程和连接不可推断。" : "采集仅反映当时可观测范围。"}</small></div>
     <div class="evidence-signals"><h3>规则信号 <span class="badge gray">${signals.length} / ${ev(e.signals_total)}</span></h3>${e.signals_truncated ? '<p class="note">规则信号已截断，仅展示保存的部分。</p>' : ""}${signalList || `<p>${Array.isArray(e.signals) ? "未保存规则信号，不代表不存在风险。" : "此证据未提供规则信号。"}</p>`}</div>
@@ -2534,7 +2673,7 @@ function audit() {
   return title("按需进程取证与指标审计，以及自动滥用处置报告。AI 结论仅供核实，不作为自动封禁条件。", btn(icon("plus") + "新建审计", "review", "", "primary")) +
     `<div class="audit-levels">${Object.entries(levels).map(([k,v]) => `<section class="card ${k === "process" ? "default-level" : ""}"><h2>${v}${k === "process" ? tag("默认") : ""}</h2><p>${descriptions[k]}</p></section>`).join("")}</div>
     <section class="card audit-reports"><div class="row">${head("最近 30 份报告")}<div class="spacer"></div>${tag(state.services.ai ? "模型已启用" : "模型未启用", state.services.ai ? "" : "warn")}</div><div class="list">${state.reports.map(r => `<details class="audit-report" data-report-id="${esc(r.id)}"><summary><span><b>${esc(r.host)} · ${esc(r.target)}</b><small>${esc(date(r.ts))} · ${esc(reportLevel(r.level))}</small></span>${tag(hasReportEvidence(r) ? r.has_evidence === false ? "证据缺失" : reportEvidenceLabel(r) : "指标报告", hasReportEvidence(r) ? r.has_evidence === false ? "warn" : "" : "gray")}</summary>
-    <div class="report-content"><div class="report-ai"><div class="report-section-title"><h3>AI 审计报告</h3>${tag("模型分析 · 仅供参考", "gray")}</div><div class="markdown">${markdown(r.body) || "<p>无报告正文</p>"}</div></div>${hasReportEvidence(r) ? `<section class="report-evidence"><div class="report-section-title"><h3>${r.level === "auto_abuse" ? "封禁前指标与已保存证据" : "取证摘要与已保存证据"}</h3>${tag("真实证据")}</div>${btn("读取取证证据", "loadEvidence", r.id)}<div class="evidence-body" aria-live="polite"></div></section>` : '<p class="muted">指标报告不包含进程取证证据。</p>'}</div></details>`).join("") || empty("还没有审计报告")}</div></section>`;
+    <div class="report-content"><div class="report-ai"><div class="report-section-title">${reportAIHeading()}</div><div class="markdown">${markdown(r.body) || "<p>无报告正文</p>"}</div></div>${hasReportEvidence(r) ? `<section class="report-evidence"><div class="report-section-title"><h3>${r.level === "auto_abuse" ? "封禁前指标与已保存证据" : "取证摘要与已保存证据"}</h3>${tag("真实证据")}</div>${btn("读取取证证据", "loadEvidence", r.id)}<div class="evidence-body" aria-live="polite"></div></section>` : '<p class="muted">指标报告不包含进程取证证据。</p>'}</div></details>`).join("") || empty("还没有审计报告")}</div></section>`;
 }
 
 const defaultAuditPrompt = "重点核查容器是否提供面向不特定公众的代理服务、是否存在恶意扫描、爆破、DDoS 或其他网络攻击、隧道/中转及进程伪装（进程名与真实可执行文件、用途、连接行为是否一致）；逐项给出可核查证据、置信度、正常业务的可能解释及缺失信息，区分正常 CDN 多 IP 访问与短时间同 /24 同端口扇出，禁止仅凭工具名、端口或连接数量定性。";
@@ -2629,7 +2768,7 @@ async function loadAIIntegration() {
   }
 }
 function validAITimeout(seconds) {
-  return Number.isInteger(seconds) && seconds >= 15 && seconds <= 100;
+  return aiInteger(seconds, 15, 300);
 }
 function paintAIIntegration(panel, saved) {
   const timeout = validAITimeout(saved.AI_TIMEOUT_SECONDS) ? saved.AI_TIMEOUT_SECONDS : 90;
@@ -2647,8 +2786,10 @@ function paintAIIntegration(panel, saved) {
       <label><span>OpenAI 兼容 Base URL</span><input type="url" name="AI_BASE_URL" value="${esc(base)}" placeholder="https://api.example.com/v1" maxlength="2048" spellcheck="false" autocomplete="off"><small>仅允许 HTTPS 公网地址；自动追加 /chat/completions 或 /models。</small></label>
       <label><span>模型名称</span><input name="AI_MODEL" value="${esc(saved.AI_MODEL)}" placeholder="手动输入或从下方已读取列表选择" maxlength="2048" spellcheck="false" autocomplete="off"><small>可手动输入；读取后在下方完整列表中选择，不受当前名称过滤。</small></label>
       <label><span class="ai-key-title">API Key <span id="ai-key-badge" class="badge" ${saved.has_secret ? "" : "hidden"}>已配置</span></span><input type="password" name="AI_API_KEY" placeholder="${saved.has_secret ? "留空则保持现有 Key" : "输入服务商 API Key"}" maxlength="2048" spellcheck="false" autocomplete="new-password"><small id="ai-credential-hint"></small></label>
-      <label><span>AI 等待超时（秒）</span><input type="number" name="AI_TIMEOUT_SECONDS" value="${timeout}" min="15" max="100" step="1" required><small>15–100 秒，默认 90 秒。仅用于连接测试、手动和自动审计的网络读写超时，不是总耗时上限，不影响读取模型列表。</small></label>
+      <label><span>AI 等待超时（秒）</span><input type="number" name="AI_TIMEOUT_SECONDS" value="${timeout}" min="15" max="300" step="1" required><small>15–300 秒，默认 90 秒。仅用于连接测试、手动和自动审计的网络读写超时，不是总耗时上限，不影响读取模型列表。</small></label>
     </div>
+    <label class="ai-enable"><span><b>流式接收模型回复</b><small>默认关闭。仅在服务兼容流式响应时开启。回复未完成时不会自动回退或重试；连接测试仍为同步等待，可能产生费用。</small></span>
+      <input type="checkbox" role="switch" name="AI_STREAM" ${saved.AI_STREAM === true ? "checked" : ""}></label>
     <details id="ai-model-picker" class="ai-model-picker" hidden><summary>选择已读取模型（<span id="ai-model-count">0</span>）</summary>
       <label>搜索已读取模型<input id="ai-model-search" type="search" placeholder="留空显示全部模型" maxlength="2048" autocomplete="off"></label>
       <label>可用模型列表<select id="ai-model-options" size="6" aria-describedby="ai-model-match-count"></select></label>
@@ -2708,16 +2849,18 @@ async function updateAIIntegration(f, button, fields) {
   if (action === "models") {
     delete fields.AI_MODEL;
     delete fields.AI_TIMEOUT_SECONDS;
+    delete fields.AI_STREAM;
   } else {
     const timeout = f.elements.AI_TIMEOUT_SECONDS;
     if (!validAITimeout(timeout.valueAsNumber)) {
       status.hidden = true;
-      error.textContent = "AI 网络读写超时须为 15–100 秒的整数。";
+      error.textContent = "AI 网络读写超时须为 15–300 秒的整数。";
       error.hidden = false;
       timeout.focus();
       return;
     }
     fields.AI_TIMEOUT_SECONDS = timeout.valueAsNumber;
+    fields.AI_STREAM = f.elements.AI_STREAM.checked;
   }
   if (action !== "save") delete fields.AI_SYSTEM_PROMPT;
   f.busy = true;
@@ -3158,10 +3301,12 @@ modal.addEventListener("click", e => {
   if (e.detail > 0 && detailBackdropDown && modal.hasAttribute("data-backdrop-dismiss") && outsideModal(e)) modal.close();
   detailBackdropDown = false;
 });
+window.addEventListener("offline", () => $("#review")?.onAuditOffline?.());
 modal.onclose = () => {
   if (modal.open) return; // Ignore a queued close event after another detail has opened.
   modal.removeAttribute("data-backdrop-dismiss");
   detailBackdropDown = false;
+  if ($("#review")?.auditPending && state) toast("已停止查询。" + auditPendingHint);
   const staleForm = $("#modal form[inert]");
   $("#modal").replaceChildren();
   if (state && (staleForm || page === "agents" || page === "nodes")) refresh();

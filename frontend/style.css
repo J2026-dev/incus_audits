@@ -1187,7 +1187,14 @@ dialog:has(.detail-scroll) {
   .audit-report summary > .badge { display: none; }
 }
 .signal-high { color: #d44d4d; }
-.evidence-ai-failure { color: var(--ink); border: 1px solid #d44d4d; background: color-mix(in srgb,#d44d4d 9%,var(--surface)); }
+.ai-diagnostics { padding: 12px; background: var(--surface); border-radius: 10px; }
+.ai-diagnostics h3 { margin: 0; font-size: 16px; }
+.ai-diagnostics .evidence-detail { grid-template-columns: minmax(88px, 18%) minmax(0, 1fr); font-variant-numeric: tabular-nums; }
+.ai-diagnostics dd { overflow-wrap: anywhere; }
+@media (max-width: 520px) {
+  .ai-diagnostics .evidence-detail { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+  .ai-diagnostics dd + dt { margin-top: 6px; }
+}
 .audit-report { scroll-margin-top: 20px; }
 
 /* Per-node automatic abuse policy and case history */
