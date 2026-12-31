@@ -300,6 +300,31 @@ class Archive(unittest.TestCase):
     def test_json_metadata(self):
         self.prepare(fixture_members(yaml=False))
 
+    def test_empty_credentials_markers_are_omitted(self):
+        markers = ('backup/container/credentials', 'backup/snapshots/snap0/credentials')
+        names, dest = self.prepare([*fixture_members(), (markers[0], None), (markers[1], None)])
+        self.assertEqual(names, ('snap0',))
+        with tarfile.open(dest) as result:
+            for marker in markers:
+                self.assertNotIn(marker, result.getnames())
+
+    def test_credentials_only_accepts_empty_declared_directory_markers(self):
+        for path in ('backup/container/credentials', 'backup/snapshots/snap0/credentials'):
+            directory = tarfile.TarInfo(path)
+            directory.type = tarfile.DIRTYPE
+            for extra in ([(path, b'')], [(directory, b'\0')], [(path + '-other', None)],
+                          [(path, None), (path + '/file', b'x')], [(path, None), (path + '/sub', None)]):
+                with self.subTest(extra=extra), self.assertRaises(r.RestoreError):
+                    self.prepare([*fixture_members(), *extra])
+            for typ in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+                for name in (path, path + '/link'):
+                    link = tarfile.TarInfo(name)
+                    link.type, link.linkname = typ, 'backup/container/rootfs/etc/hostname'
+                    with self.subTest(name=name, typ=typ), self.assertRaises(r.RestoreError):
+                        self.prepare([*fixture_members(), (link, b'')])
+        with self.assertRaises(r.RestoreError):
+            self.prepare([*fixture_members(), ('backup/snapshots/undeclared/credentials', None)])
+
     def test_guest_symlink_and_same_filesystem_hardlink_preserved(self):
         link = tarfile.TarInfo('backup/container/rootfs/etc/mtab')
         link.type, link.linkname = tarfile.SYMTYPE, '/proc/mounts'

@@ -760,6 +760,8 @@ def prepare_archive(source, destination, job, policy, max_snapshots):
                                     raise RestoreError('invalid_backup_metadata')
                                 outgoing.addfile(member)
                                 continue
+                            if relative == 'credentials' and member.isdir() and member.size == 0:
+                                continue  # Incus 7.8 empty marker only; descendants remain unsupported.
                             if relative == 'metadata.yaml' or relative is not None and (
                                     relative == 'templates' or relative.startswith('templates/')):
                                 if not (member.isreg() or member.isdir()):
