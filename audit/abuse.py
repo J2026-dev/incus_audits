@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS abuse_cases(id TEXT PRIMARY KEY,node INTEGER NOT NULL
 CREATE INDEX IF NOT EXISTS abuse_cases_node ON abuse_cases(node,created);
 CREATE INDEX IF NOT EXISTS abuse_cases_identity ON abuse_cases(node,uuid,created);
 CREATE INDEX IF NOT EXISTS abuse_cases_ai ON abuse_cases(ai_status,finished);
+CREATE INDEX IF NOT EXISTS abuse_cases_admitted ON abuse_cases(created DESC,id) WHERE status<>'suppressed';
 CREATE TABLE IF NOT EXISTS abuse_admissions(id TEXT PRIMARY KEY, created BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS abuse_admissions_created ON abuse_admissions(created);
 '''
@@ -428,19 +429,28 @@ def safety_budget(db, node, ts, *, exclude_id=None):
 
 
 def migrate_fleet_budget(db, ts):
-    marker = 'abuse_fleet_budget_migrated'
-    if db.execute('SELECT 1 FROM kv WHERE key=?', (marker,)).fetchone():
-        return
-    # After an upgrade or restoring a legacy archive, existing automatic
-    # admissions also consume budget. Only the newest cap can affect a verdict.
-    window, cap = FLEET_BUDGETS[-1]
-    cutoff = ts - window
-    db.execute("INSERT INTO abuse_admissions(id,created) SELECT id,MAX(created) FROM ("
-               "SELECT id,created FROM abuse_cases WHERE created>? AND status<>'suppressed' "
-               "UNION ALL SELECT id,created FROM commands WHERE created>? AND action='auto_ban'"
-               ') AS known GROUP BY id ORDER BY MAX(created) DESC LIMIT ? ON CONFLICT(id) DO NOTHING',
-               (cutoff, cutoff, cap))
-    s.put(db, marker, 1)
+    """Reconcile even after a downgrade; never refund ledger-only admissions.
+
+    First delivery excludes the task's own reservation, so the largest cap
+    needs one additional distinct ID. IDs are unique within each source; its
+    top N contains every candidate for the combined top N (including ties).
+    """
+    cutoff = ts - max(span for span, _ in FLEET_BUDGETS)
+    limit = 1 + max(cap for _, cap in FLEET_BUDGETS)
+    db.execute("""WITH recent_cases AS (
+                    SELECT id,created FROM abuse_cases WHERE created>? AND status<>'suppressed'
+                    ORDER BY created DESC,id LIMIT ?
+                  ), recent_commands AS (
+                    SELECT id,created FROM commands WHERE created>? AND action='auto_ban'
+                    ORDER BY created DESC,id LIMIT ?
+                  )
+                  INSERT INTO abuse_admissions(id,created)
+                  SELECT id,MAX(created) FROM (
+                    SELECT * FROM recent_cases UNION ALL SELECT * FROM recent_commands
+                  ) AS known GROUP BY id ORDER BY MAX(created) DESC,id LIMIT ?
+                  ON CONFLICT(id) DO UPDATE SET created=excluded.created
+                  WHERE abuse_admissions.created<excluded.created""",
+               (cutoff, limit, cutoff, limit, limit))
 
 
 def fleet_budget(db, ts, *, exclude_id=None):

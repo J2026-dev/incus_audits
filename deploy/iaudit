@@ -451,11 +451,34 @@ PY
                 fi
                 [[ $file == /* && -f $file ]] || exit 1
                 archive_toc=$("${dc[@]}" exec -T postgres pg_restore --list < "$file")
-                legacy_retention_sql=''
-                # --clean does not drop destination-only relations. A pre-1.0
-                # archive cannot identify which destination overrides apply.
-                if ! grep -Eq '^[0-9]+; [0-9]+ [0-9]+ TABLE DATA public node_retention[[:space:]]' <<< "$archive_toc"; then
-                    legacy_retention_sql='DROP TABLE IF EXISTS public.node_retention; '
+                # --clean leaves destination-only tables intact. Require a recognizable
+                # controller dump before interpreting missing data as a legacy schema.
+                # Only fixed SQL literals may enter the cleanup statement.
+                if ! legacy_cleanup_sql=$(awk '
+                    BEGIN { split("node_retention abuse_admissions abuse_cases", optional) }
+                    /^[[:space:]]*(;|$)/ { next }
+                    $1 !~ /^[0-9]+;$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || NF < 4 { exit 1 }
+                    # A schema-only or unrecognized entry is not evidence of an old dump.
+                    {
+                        for (i in optional)
+                            if ($0 ~ ("(^|[^[:alnum:]_])" optional[i] "([^[:alnum:]_]|$)")) seen[optional[i]] = 1
+                    }
+                    $4 == "TABLE" && $5 == "DATA" {
+                        if (NF < 7) exit 1
+                        if ($6 == "public" && ++data[$7] > 1) exit 1
+                    }
+                    END {
+                        if (data["nodes"] != 1) exit 1
+                        for (name in seen) if (!data[name]) exit 1
+                        if (!data["node_retention"]) printf "DROP TABLE IF EXISTS public.node_retention; "
+                        if (!data["abuse_admissions"]) printf "DROP TABLE IF EXISTS public.abuse_admissions; "
+                        # Startup reconciles admissions from cases. A pre-control archive
+                        # must not inherit the destination history as a new budget.
+                        if (!data["abuse_cases"]) printf "DROP TABLE IF EXISTS public.abuse_cases; "
+                    }
+                ' <<< "$archive_toc"); then
+                    echo '无法可靠识别主控备份目录，已取消恢复，API 未停止。' >&2
+                    exit 1
                 fi
                 read -rp '仅可使用可信备份！恢复将覆盖当前库，输入 RESTORE 确认：' confirm
                 [[ $confirm == RESTORE ]] || exit 1
@@ -466,8 +489,8 @@ PY
                 "$0" backup
                 "${dc[@]}" exec -T postgres pg_restore -U postgres --role=auditor --no-owner --no-acl --clean --if-exists --single-transaction --exit-on-error -d incusaudits < "$file"
                 # Reset live state and disarm policies in one statement, even if the dump predates them.
-                # Keep case history; the API recreates the dropped tables on startup.
-                "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d incusaudits -c 'DO $$ BEGIN DROP TABLE IF EXISTS public.commands, public.inspection_jobs, public.abuse_observations, public.backup_latest, public.maintenance_holds, public.remote_backup_jobs, public.remote_backup_workers, public.remote_restore_jobs, public.remote_restore_workers, public.backup_schedule_slots, public.backup_schedules, public.data_inventory_state, public.data_retention_runs, public.tg_capacity_breaches; '"${legacy_retention_sql:-}"'IF to_regclass($rel$public.abuse_policies$rel$) IS NOT NULL THEN UPDATE public.abuse_policies SET enabled=0; END IF; END; $$;' >/dev/null
+                # Keep archived history; the API recreates the dropped tables on startup.
+                "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d incusaudits -c 'DO $$ BEGIN DROP TABLE IF EXISTS public.commands, public.inspection_jobs, public.abuse_observations, public.backup_latest, public.maintenance_holds, public.remote_backup_jobs, public.remote_backup_workers, public.remote_restore_jobs, public.remote_restore_workers, public.backup_schedule_slots, public.backup_schedules, public.data_inventory_state, public.data_retention_runs, public.tg_capacity_breaches; '"${legacy_cleanup_sql}"'IF to_regclass($rel$public.abuse_policies$rel$) IS NOT NULL THEN UPDATE public.abuse_policies SET enabled=0; END IF; END; $$;' >/dev/null
                 "${dc[@]}" start api
                 trap - EXIT
                 echo '恢复完成。自动封禁策略已停用，请核对后按需重新启用。';;

@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS commands(seq INTEGER PRIMARY KEY,id TEXT UNIQUE NOT N
  target TEXT NOT NULL,uuid TEXT NOT NULL,action TEXT NOT NULL,status TEXT NOT NULL,error TEXT,
  created INTEGER NOT NULL,expires INTEGER NOT NULL,delivered INTEGER,finished INTEGER);
 CREATE INDEX IF NOT EXISTS commands_identity ON commands(node,target,uuid,seq);
+CREATE INDEX IF NOT EXISTS commands_automatic ON commands(created DESC,id) WHERE action='auto_ban';
 CREATE INDEX IF NOT EXISTS commands_expiry ON commands(expires) WHERE status='pending';
 CREATE UNIQUE INDEX IF NOT EXISTS commands_pending_target ON commands(node,target) WHERE status='pending';
 CREATE UNIQUE INDEX IF NOT EXISTS commands_pending_uuid ON commands(node,uuid) WHERE status='pending';

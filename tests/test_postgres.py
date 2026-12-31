@@ -38,6 +38,14 @@ TABLES = ('pairing', 'nodes', 'host_snapshot', 'host_samples', 'pool_samples', '
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy' / 'iaudit'
 
 
+def seed_budget_case(db, ts):
+    ident = str(uuid4())
+    db.execute('INSERT INTO abuse_cases(id,node,target,uuid,created,finished,status,policy,context,ai_status) '
+               'VALUES(?,?,?,?,?,?,?,?,?,?)', (ident, 1, 'p/ct', str(uuid4()), ts, ts, 'failed',
+                                               json.dumps(abuse.default_policy()), '{"reasons":[]}', 'disabled'))
+    return ident
+
+
 def seed_new_runtime(db, ts):
     """Legacy raw-dump fixtures deliberately retain armed state to test disarming."""
     db.execute('INSERT INTO tg_capacity_breaches VALUES(?,?,?,?)', (2, 'epoch', 'pool', 'obsolete'))
@@ -126,6 +134,7 @@ class PostgreSQLBackupUnit(unittest.TestCase):
         for table in EPHEMERAL:
             self.assertIn(f'--exclude-table-data=public.{table}', args)
             self.assertNotIn(f'--exclude-table=public.{table}', args)
+        self.assertFalse(any('abuse_admissions' in arg for arg in args))
         self.assertIn('--format=custom', args)
         self.assertIn('--exclude-table=public.administrators', args)
         self.assertTrue(dump.kwargs['check'])
@@ -142,6 +151,7 @@ class PostgreSQLBackupUnit(unittest.TestCase):
 
     def test_deploy_backup_restore_arguments(self):
         args = deploy_args('pg_dump', '-Fc')
+        self.assertFalse(any('abuse_admissions' in arg for arg in args))
         self.assertIn('--exclude-table=public.administrators', args)
         for table in EPHEMERAL:
             self.assertIn(f'--exclude-table-data=public.{table}', args)
@@ -156,14 +166,12 @@ class PostgreSQLBackupUnit(unittest.TestCase):
             self.assertIn(f'public.{table}', cleanup[cleanup.index('-c') + 1])
         self.assertIn('UPDATE public.abuse_policies SET enabled=0', cleanup[cleanup.index('-c') + 1])
 
-
-    @unittest.skipUnless(shutil.which('bash'), 'requires Bash for mocked restore flow')
-    def test_deploy_restore_fail_closed(self):
-        # Run only the restore branch after confirmation, with fake compose and
-        # backup functions. No root, Docker, database, files or services needed.
+    def mock_restore(self, toc, failure='none'):
+        # Run the real preflight and post-confirmation branch with fake Compose and backup.
         probe, body = deploy_restore_sections()
         script = r'''set -euo pipefail
 failure=$1
+toc=$2
 file=/dev/null
 step() {
     printf 'STEP %s\n' "$1" >&2
@@ -173,9 +181,9 @@ fake_dc() {
     case "$*" in
         'stop api') step stop;;
         'start api') step start;;
-        'exec -T postgres pg_restore --list') step list;;
+        'exec -T postgres pg_restore --list') step list || return 1; printf '%s\n' "$toc";;
         'exec -T postgres pg_restore '*) step restore;;
-        'exec -T postgres psql '*) step cleanup;;
+        'exec -T postgres psql '*) step cleanup || return 1; printf 'SQL %s\n' "${@: -1}" >&2;;
         *) return 99;;
     esac
 }
@@ -184,6 +192,13 @@ dc=(fake_dc)
 case restore in
     restore)
 ''' + probe + '\n' + body + '\nesac\n'
+        result = subprocess.run([shutil.which('bash'), '-c', script, 'fake_backup', failure, toc],
+                                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10)
+        steps = [line.removeprefix('STEP ') for line in result.stderr.splitlines() if line.startswith('STEP ')]
+        return result, steps
+
+    @unittest.skipUnless(shutil.which('bash'), 'requires Bash for mocked restore flow')
+    def test_deploy_restore_fail_closed(self):
         for failure, expected in (
             ('list', ['list']),
             ('backup', ['list', 'stop', 'backup']),
@@ -192,12 +207,38 @@ case restore in
             ('none', ['list', 'stop', 'backup', 'restore', 'cleanup', 'start']),
         ):
             with self.subTest(failure=failure):
-                result = subprocess.run([shutil.which('bash'), '-c', script, 'fake_backup', failure],
-                                        capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10)
-                steps = [line.removeprefix('STEP ') for line in result.stderr.splitlines()
-                         if line.startswith('STEP ')]
+                result, steps = self.mock_restore('1; 0 1 TABLE DATA public nodes auditor', failure)
                 self.assertEqual(steps, expected, result.stderr)
                 self.assertEqual(result.returncode == 0, failure == 'none', result.stderr)
+
+    @unittest.skipUnless(shutil.which('bash'), 'requires Bash for mocked restore flow')
+    def test_restore_budget_toc(self):
+        nodes = '; Archive\n1; 0 1 TABLE DATA public nodes auditor\n'
+        cases = '2; 0 2 TABLE DATA public abuse_cases auditor\n'
+        budget = '3; 0 3 TABLE DATA public abuse_admissions auditor\n'
+        retention = '4; 0 4 TABLE DATA public node_retention auditor\n'
+        for extra, dropped in (
+            ('', {'abuse_cases', 'abuse_admissions', 'node_retention'}),
+            (cases + retention, {'abuse_admissions'}),
+            (cases + budget, {'node_retention'}),
+            (cases + budget + retention, set()),
+            (cases + '8; 1259 5 TABLE public abuse_admissions auditor\n' + budget, {'node_retention'}),
+        ):
+            with self.subTest(extra=extra):
+                result, steps = self.mock_restore(nodes + extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(steps[-1], 'start')
+                sql = next(line for line in result.stderr.splitlines() if line.startswith('SQL '))
+                for table in ('abuse_cases', 'abuse_admissions', 'node_retention'):
+                    self.assertEqual(f'public.{table}' in sql, table in dropped)
+        for toc in ('', '; header only', cases, nodes + budget * 2, nodes + 'bad TOC',
+                    nodes + '2; 0 2 TABLE DATA public', nodes + '2; 0 2 TABLE DATA public "abuse_admissions" owner',
+                    nodes + '2; 1259 2 TABLE public abuse_admissions owner',
+                    nodes + '2; 0 2 TABLE DATA other abuse_cases owner'):
+            with self.subTest(ambiguous=toc):
+                result, steps = self.mock_restore(toc)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(steps, ['list'], result.stderr)
 
 
 @unittest.skipUnless(os.getenv('PGDATABASE') == 'ia_test', 'requires isolated ia_test database')
@@ -247,6 +288,26 @@ class PostgreSQL(unittest.TestCase):
             self.assertEqual(db.execute('SELECT count(*) FROM abuse_admissions').fetchone()[0], 1)
             abuse.prune_fleet_budget(db, self.ts + 7 * 86400)
             self.assertEqual(db.execute('SELECT count(*) FROM abuse_admissions').fetchone()[0], 0)
+
+    def test_fleet_budget_rebuild_with_stale_marker_and_pending_delivery(self):
+        with s.connect(None, True) as db:
+            db.execute('DROP TABLE abuse_admissions')
+            s.put(db, 'abuse_fleet_budget_migrated', 1)
+            expected = {}
+            for i in range(40):
+                created = self.ts - 2 * 86400 - i
+                expected[seed_budget_case(db, created)] = created
+            pending = str(uuid4())
+            db.execute('INSERT INTO commands(id,node,target,uuid,action,status,created,expires) VALUES(?,?,?,?,?,?,?,?)',
+                       (pending, 1, 'p/ct', str(uuid4()), 'auto_ban', 'pending', self.ts, self.ts + 600))
+            expected[pending] = self.ts
+        for _ in range(2):
+            s.init(None)
+            with s.connect(None) as db:
+                ledger = {r['id']: r['created'] for r in db.execute('SELECT id,created FROM abuse_admissions')}
+                self.assertEqual(ledger, expected)
+                budget = abuse.fleet_budget(db, self.ts, exclude_id=pending)
+                self.assertEqual(budget['fleet_budget_windows'], [7 * 86400])
 
     def test_pool_forecast_and_telegram_threshold_persist(self):
         with s.connect(None, True) as db:
@@ -1249,6 +1310,9 @@ class PostgreSQL(unittest.TestCase):
             data_retention.configure(db, dict(action='node', node=1, confirm=data_retention.CONFIRM,
                                               raw_hours=48, trend_days=14, event_days=45, cleanup_minute=60))
             saved_retention = data_retention.listing(db, {})
+            # Ledger-only reservations cannot be recovered by replaying case history.
+            archived_id = str(uuid4())
+            db.execute('INSERT INTO abuse_admissions VALUES(?,?)', (archived_id, self.ts))
             for table in EPHEMERAL:
                 self.assertGreater(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 0)
         source = self.tasks()
@@ -1259,7 +1323,7 @@ class PostgreSQL(unittest.TestCase):
         old_inspections = {inspected['id'],pending_inspection['id']}
 
         with tempfile.TemporaryDirectory() as folder:
-            archives = {kind: Path(folder) / (kind + '.dump') for kind in ('api', 'cli', 'full', 'legacy')}
+            archives = {kind: Path(folder) / (kind + '.dump') for kind in ('api', 'cli', 'full', 'pre_budget', 'legacy')}
             dump_postgres(archives['api'])
             # Exercise the actual iaudit backup arguments, substituting only the test DB/user.
             with archives['cli'].open('wb') as stream:
@@ -1272,6 +1336,11 @@ class PostgreSQL(unittest.TestCase):
             raw_dump = ['pg_dump', '--no-password', '--dbname=ia_test', '-Fc', '--no-owner', '--no-acl']
             # Historical/incorrect backup with command data, and genuine pre-control schema.
             subprocess.run([*raw_dump, '-f', str(archives['full'])], check=True, timeout=60)
+            with s.connect(None, True) as db:
+                db.execute('DROP TABLE abuse_admissions')
+                db.execute("DELETE FROM kv WHERE key='abuse_fleet_budget_migrated'")
+                case_id = seed_budget_case(db, self.ts)
+            subprocess.run([*raw_dump, '-f', str(archives['pre_budget'])], check=True, timeout=60)
             with s.connect(None, True) as db:
                 db.execute('DROP TABLE commands')
                 db.execute('DROP TABLE inspection_jobs')
@@ -1291,6 +1360,9 @@ class PostgreSQL(unittest.TestCase):
                 with self.subTest(archive=kind):
                     cleanup_sql = deploy_cleanup_sql(archive)
                     self.assertEqual('DROP TABLE IF EXISTS public.node_retention;' in cleanup_sql, kind == 'legacy')
+                    self.assertEqual('DROP TABLE IF EXISTS public.abuse_admissions;' in cleanup_sql,
+                                     kind in ('pre_budget', 'legacy'))
+                    self.assertEqual('DROP TABLE IF EXISTS public.abuse_cases;' in cleanup_sql, kind == 'legacy')
                     # The current role owns both disposable databases. This reproduces
                     # pg_restore options and the actual cleanup SQL, not Docker/auth setup.
                     subprocess.run(['pg_restore', *restore_args, str(archive)], check=True, timeout=60)
@@ -1306,7 +1378,7 @@ class PostgreSQL(unittest.TestCase):
                             if kind in ('api', 'cli'):
                                 for table in EPHEMERAL:
                                     self.assertEqual(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 0)
-                            elif kind == 'full':
+                            elif kind in ('full', 'pre_budget'):
                                 self.assertEqual(restored_ids, old_ids)
                                 self.assertEqual(restored_inspections,old_inspections)
                                 self.assertEqual(db.execute('SELECT id FROM remote_backup_jobs').fetchone()[0], backup_id)
@@ -1315,7 +1387,13 @@ class PostgreSQL(unittest.TestCase):
                                 # archive leaves destination-only commands intact.
                                 self.assertEqual(restored_ids, {previous})
                                 self.assertEqual(restored_inspections,{previous_inspection})
-                            if kind in ('full', 'legacy'):
+                            # Before cleanup, --clean has left the previous restore's
+                            # unrelated ledger (and even its cases for pre-control dumps).
+                            before = case_id if kind == 'legacy' else archived_id
+                            self.assertEqual({r[0] for r in db.execute('SELECT id FROM abuse_admissions')}, {before})
+                            if kind == 'legacy':
+                                self.assertEqual({r[0] for r in db.execute('SELECT id FROM abuse_cases')}, {case_id})
+                            if kind in ('full', 'pre_budget', 'legacy'):
                                 self.assertEqual(db.execute('SELECT complete FROM data_inventory_state').fetchone()[0], 1)
                                 self.assertGreater(db.execute('SELECT count(*) FROM data_retention_runs').fetchone()[0], 0)
                         with s.connect(None, True) as db:
@@ -1325,6 +1403,10 @@ class PostgreSQL(unittest.TestCase):
                         with s.connect(None) as db:
                             expected_retention = saved_retention | {'nodes': []} if kind == 'legacy' else saved_retention
                             self.assertEqual(data_retention.listing(db, {}), expected_retention)
+                            expected_budget = {'legacy': set(), 'pre_budget': {case_id}}.get(kind, {archived_id})
+                            self.assertEqual({r[0] for r in db.execute('SELECT id FROM abuse_admissions')}, expected_budget)
+                            self.assertEqual({r[0] for r in db.execute('SELECT id FROM abuse_cases')},
+                                             {case_id} if kind == 'pre_budget' else set())
                             for table in ('inspection_jobs', 'abuse_observations', 'backup_latest', 'maintenance_holds',
                                           'remote_backup_workers', 'remote_backup_jobs', 'remote_restore_workers',
                                           'remote_restore_jobs', 'backup_schedules', 'backup_schedule_slots',

@@ -230,6 +230,53 @@ class AutomaticAbuse(unittest.TestCase):
         with s.connect(self.path) as db:
             self.assertEqual([r[0] for r in db.execute('SELECT id FROM abuse_admissions')], ['0'])
 
+    def test_fleet_reconciliation_rechecks_first_delivery_at_weekly_cap(self):
+        self.save(self.short_tcp_policy())
+        row = dict(self.row, tcp=900)
+        self.push_rows([row])
+        task = self.legacy_task(row, rules=('tcp',))
+        with s.connect(self.path, True) as db:
+            # The pending ID exists in both sources. 40 earlier reservations
+            # are outside the daily limit but still within seven days.
+            db.execute('DROP TABLE abuse_admissions')
+            for i in range(40):
+                at = self.clock - 2 * 86400 - i
+                db.execute('INSERT INTO commands(id,node,target,uuid,action,status,created,expires) '
+                           'VALUES(?,?,?,?,?,?,?,?)', (str(i), 2, 'p/old', str(uuid4()), 'auto_ban', 'failed', at, at+600))
+        s.init(self.path)
+        with s.connect(self.path) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM abuse_admissions').fetchone()[0], 41)
+            self.assertEqual(abuse.fleet_budget(db, self.clock, exclude_id=task['id'])['fleet_budget_windows'], [604800])
+            pending = db.execute('SELECT * FROM commands WHERE id=?', (task['id'],)).fetchone()
+            self.assertIsNone(abuse.dispatch_info(db, pending))
+        self.assertNotIn('command', self.push_rows([row]))
+        case, = self.cases()
+        self.assertEqual((case['status'], case['error']), ('cancelled', 'fleet_action_budget'))
+        self.assertEqual(json.loads(case['context'])['safety']['phase'], 'first_delivery')
+
+    def test_fleet_reconciliation_finds_rollback_writes_without_refunds_or_duplicates(self):
+        with s.connect(self.path, True) as db:
+            s.put(db, 'abuse_fleet_budget_migrated', 1)  # old one-shot migration had already run
+            db.execute('INSERT INTO abuse_admissions VALUES(?,?)', ('ledger-only', self.clock-60))
+            db.execute('INSERT INTO abuse_admissions VALUES(?,?)', ('duplicate', self.clock-300))
+            for ident, age, status in [('duplicate', 20, 'failed'), ('case-only', 10, 'cancelled'),
+                                       ('suppressed', 0, 'suppressed'), ('expired-at-cutoff', 604800, 'failed')]:
+                db.execute('INSERT INTO abuse_cases(id,node,target,uuid,created,status,policy,context,ai_status) '
+                           'VALUES(?,?,?,?,?,?,?,?,?)', (ident, 1, 'p/old', str(uuid4()), self.clock-age, status,
+                                                       '{}', '{}', 'disabled'))
+            for ident, age, action in [('duplicate', 40, 'auto_ban'), ('command-only', 50, 'auto_ban'), ('manual', 1, 'ban')]:
+                db.execute('INSERT INTO commands(id,node,target,uuid,action,status,created,expires) '
+                           'VALUES(?,?,?,?,?,?,?,?)', (ident, 2, 'p/old', str(uuid4()), action, 'failed', self.clock-age, self.clock))
+        s.init(self.path)
+        with s.connect(self.path, True) as db:
+            db.execute("DELETE FROM abuse_cases WHERE id='duplicate'")
+        s.init(self.path)
+        with s.connect(self.path) as db:
+            self.assertEqual(dict(db.execute('SELECT id,created FROM abuse_admissions').fetchall()),
+                             {'ledger-only': self.clock-60, 'duplicate': self.clock-20, 'case-only': self.clock-10,
+                              'command-only': self.clock-50})
+            self.assertEqual(abuse.fleet_budget(db, self.clock)['fleet_budget_windows'], [300])
+
     def test_fleet_budget_counts_open_start_and_excludes_own_reservation(self):
         with s.connect(self.path, True) as db:
             for i in range(40):
