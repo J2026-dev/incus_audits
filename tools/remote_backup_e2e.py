@@ -21,10 +21,14 @@ It is called once while stopped and once while running. pair_path is a private
 JSON file containing the test token; do not print it or use it externally.
 Read os.environ['IA_INCUS_SOCKET'] inside the hook for the resolved socket to
 mount, rather than using agent.SOCKET (which is captured at import time).
+
+An optional running_job_hook(root, admin, request) context manager can enqueue
+the positive running case instead of the manual POST. It yields the pending
+job around the same one-shot Worker invocation; all fixture checks still apply.
 """
 import argparse
 import base64
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 from dataclasses import asdict
 import hashlib
 import http.client
@@ -310,7 +314,7 @@ def report(fixture, controller_url, token, name, expected_uuid):
                                     status=item['status'], ban=False, ban_capable=False)]))
 
 
-def run(fixture, openssl, *, report_hook=None):
+def run(fixture, openssl, *, report_hook=None, running_job_hook=None):
     import agent
     import remote_backup_worker as worker
     from agent_backup import BackupConfig, WebDAVConfig
@@ -429,9 +433,12 @@ def run(fixture, openssl, *, report_hook=None):
         publish('Running')
         worker_once()
         admin.request('backup/request', request, expect=400)
-        pending = admin.request('backup/request', dict(request, allow_stop=True))
-        require(pending['status'] == 'pending', 'running_job_not_pending')
-        worker_once()
+        running = dict(request, allow_stop=True)
+        job = (nullcontext(admin.request('backup/request', running)) if running_job_hook is None
+               else running_job_hook(root, admin, running))
+        with job as pending:
+            require(pending['status'] == 'pending', 'running_job_not_pending')
+            worker_once()
         node, row = admin.observed(fixture.name, uuid)
         done = row['remote_backup']
         require(done['id'] == pending['id'] and done['status'] == 'succeeded' and
@@ -466,7 +473,7 @@ def snapshot_names(fixture, name):
     return {path[len(prefix):] for path in paths}
 
 
-def main(argv=None, *, report_hook=None):
+def main(argv=None, *, report_hook=None, running_job_hook=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n', 1)[0], allow_abbrev=False)
     parser.add_argument('--confirm', metavar=CONFIRM, help='explicitly authorize real local Incus mutations')
     args = parser.parse_args(argv)
@@ -495,7 +502,7 @@ def main(argv=None, *, report_hook=None):
             require(shutil.disk_usage(root).free >= HEADROOM, 'insufficient_temp_space')
             fixture = Fixture(root, incus)
             try:
-                run(fixture, openssl, report_hook=report_hook)
+                run(fixture, openssl, report_hook=report_hook, running_job_hook=running_job_hook)
             finally:
                 for role, name in (('restored', fixture.copy), ('source', fixture.name)):
                     try:
