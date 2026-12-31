@@ -333,6 +333,9 @@ def configure():
 
 
 def run(project, name, identity):
+    fuse = CONF / 'remote-restore-pending.json'
+    if fuse.exists() or fuse.is_symlink():
+        raise BackupError('restore_requires_local_review')
     config = load_config(CONFIG)
     if not config.enabled:
         raise BackupError('backup_disabled')

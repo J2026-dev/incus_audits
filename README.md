@@ -72,6 +72,8 @@ setup=$(curl -fsSL https://raw.githubusercontent.com/J2026-dev/incus_audits/main
 以下命令在安装目录 `/opt/incus-audits` 执行，前提是已通过向导准备相应模式的 `/etc/incus-audits/compose.env`、配置和证书；按模式只执行其中一条：
 
 ```bash
+# 手工重建安装目录中的前端；正常安装/升级由安装器自动完成
+sudo python3 -B tools/build_frontend.py --source frontend-source --output frontend/.local/public
 # 默认 direct 入口
 sudo docker compose --env-file /etc/incus-audits/compose.env -f compose.yaml -f compose.https.yaml up -d --build --wait
 # cloudflare 高位 HTTPS 回源入口
@@ -230,11 +232,14 @@ sudo iaudit auto-ban-enable  # 再单独授权自动快照+封禁，输入 ENABL
 ### 前端升级与缓存排查
 
 1. 先等待 `sudo iaudit update` 或新版源码中的 `sudo bash install.sh --upgrade controller` 完整成功，再验证页面；源码已拉取或镜像构建成功不等于安装完成。
-2. 核对实际部署目录 `/opt/incus-audits/frontend/`。前端通过 bind mount `./frontend:/srv:ro` 提供文件；只重建 Caddy 镜像或容器不会把源码目录的新 HTML/JS/CSS 复制到部署目录，应由升级安装器同步文件。
-3. 强制刷新（通常为 `Ctrl+Shift+R`），再用无痕窗口验证。仍异常时，在浏览器网络面板临时禁用缓存并检查实际下载的 HTML、JS、CSS 内容、响应头及与部署文件的版本一致性。单次 `MISS` 或添加随机查询参数不能排除浏览器缓存，也不能替代文件核对。
-4. 使用 Cloudflare 时，区分 **CDN 边缘缓存**与**浏览器缓存**：仅按管理站的**专用主机名精确匹配**配置 Cache Rule **Bypass Cache**，覆盖 HTML、JS、CSS 和 `/api/v1/*`；该主机名的浏览器 TTL 同时应尊重源站响应头（**Respect Existing Headers**）。Browser Cache TTL 可以覆盖源站更低的 `max-age`，所以只绕过边缘缓存并不足够。本项目 Caddy 已配置 `Cache-Control: no-cache`，无需为此改动 Caddy。Purge 只清边缘缓存，不能清除用户浏览器已有缓存；按需仅清理该主机名下相关 URL，再强刷或无痕验证。不要修改整个区域或其他网站的缓存/浏览器 TTL 设置。
+2. 安装器将源码复制到 `/opt/incus-audits/frontend-source/`，构建到 `/opt/incus-audits/frontend/.local/public/`。Caddy 保留 bind mount `./frontend:/srv:ro`，但只服务 `/srv/.local/public`，不再直接服务源码。只重建 Caddy 镜像或容器不等于复制和构建前端。
+3. **首次从旧版迁移必须处理历史缓存一次：**旧 HTML 仍可能引用 `/app.js`、`/style.css` 等旧地址；新 Caddy 不服务这些源码地址，会返回 `404`，旧页面可能空白。先保存未提交内容，清理专用主机名下的 CDN 入口缓存（至少 `/`、`/index.html`；如存在缓存规则覆盖，先修正规则），再让访问者硬刷新（通常 `Ctrl+Shift+R`）或清除此站点缓存后重新访问。无痕窗口可辅助验证。Purge 只清 CDN 边缘，**不能清除用户浏览器已有缓存**；新代码也不能自动驱逐历史缓存、补装到旧标签页或覆盖 Cloudflare 自定义规则。
+4. 后续构建使用 SHA-256 内容指纹文件名，连同 ES import 依赖一起改写并传播变更；先发布完整资产图，再原子替换 HTML 入口。旧指纹资源保留，避免升级中已打开的页面丢失依赖；不要在升级时清空整个资产目录。HTML、版本探测入口和 `/api/v1/*` 返回 `Cache-Control: no-store`；仅存在的指纹文件使用一年 `immutable`。Caddy 自行产生的错误响应也禁止缓存。该原子性针对前端资产图，不代表数据库/API/前端的整栈事务升级。
+5. 新页面每分钟及重新激活时匿名检查 `/index.html` 的版本标记，发现变更只显示提示，不自动刷新、关闭弹窗或提交表单。点击刷新仍需确认已保存；可选“稍后”。离线、超时或不合法响应会静默等待下一次检查，不代表更新已完成；旧页面或被强缓存的探测入口可能无法发现新版。
+6. 使用 Cloudflare 时，仅按管理站的**专用主机名精确匹配**配置 Cache Rule **Bypass Cache**，至少覆盖 `/`、`/index.html` 和 `/api/v1/*`；浏览器 TTL 使用 **Respect Existing Headers**，不要强制覆盖源站 TTL。可以让 `/assets/` 下真正的指纹 JS/CSS 遵循源站 immutable 规则；也可以为整个管理主机名绕过边缘缓存以简化配置。区分边缘与浏览器缓存，勿修改整个区域或其他网站。源站同时发送 `CDN-Cache-Control` 和 `Cloudflare-CDN-Cache-Control`，但不能保证胜过自定义覆盖规则。
+7. 仍异常时，在浏览器网络面板临时禁用缓存，核对 HTML 中 `ia-frontend-build` 标记，以及实际 HTML、指纹 JS/CSS、响应头与部署目录是否一致。旧 `/app.js` 返回 `404` 优先检查历史 HTML；新 `/assets/*.哈希.js` 返回 `404` 优先检查构建是否完整、旧资源是否被误删及请求是否到达正确源站。单次 `MISS` 或随机查询参数不能替代这些核对。首次迁移的清理和硬刷新是必要操作，不应描述为自动缓存迁移。
 
-Cloudflare 官方参考：[Browser Cache TTL 与源站响应头](https://developers.cloudflare.com/cache/how-to/edge-browser-cache-ttl/set-browser-ttl/)、[Cache Rules 设置](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/)。
+官方参考：[Cloudflare Browser Cache TTL 与源站响应头](https://developers.cloudflare.com/cache/how-to/edge-browser-cache-ttl/set-browser-ttl/)、[Cache Rules 设置](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/)、[CDN-Cache-Control 与规则优先级](https://developers.cloudflare.com/cache/concepts/cdn-cache-control/)、[Caddy 响应头](https://caddyserver.com/docs/caddyfile/directives/header)、[Caddy 错误处理](https://caddyserver.com/docs/caddyfile/directives/handle_errors)。
 
 ## 管理员账号和权限
 
@@ -271,14 +276,14 @@ Cloudflare 官方参考：[Browser Cache TTL 与源站响应头](https://develop
 网页「系统设置 → 数据管理 → 恢复指引」提供操作步骤。恢复会中断 API 并覆盖数据库，须在主控终端执行：
 
 1. 从私有 WebDAV 下载可信 `.dump` 至主控受限目录，或使用本地备份。确认来源、版本、时间和磁盘余量；归档目录可读取不等于文件可信。
-2. `sudo iaudit restore`（维护菜单 12）输入文件绝对路径，核对后输入 `RESTORE`。系统先停 API、备份当前数据库，再以单事务恢复。若备份失败不会覆盖现库，恢复事务失败将回滚。恢复完成后删除 `commands`、`inspection_jobs` 和 `abuse_observations` 表（防止旧归档自带任务、观察或目标库残留），并关闭已恢复的自动封禁策略；启动时重建空表。**只有恢复及任务清除都成功，才会启动 API；停 API 后若备份、恢复或任务清除失败，保持 API 停止，不自动重启。** 任务清除失败时恢复事务可能已经提交，不能认为现库已回滚。记录恢复前的备份路径，排查故障后重新执行可信归档恢复；必要时使用恢复前的备份。不要通过 `iaudit start` / `restart` 绕过任务清除。
+2. `sudo iaudit restore`（维护菜单 12）输入文件绝对路径，核对后输入 `RESTORE`。系统先停 API、备份当前数据库，再以单事务恢复。若备份失败不会覆盖现库，恢复事务失败将回滚。恢复完成后清除控制/取证/备份/恢复任务及就绪、临时观察/回执/维护授权和计划/时隙表（防止旧归档自带任务、计划或目标库残留），并关闭已恢复的自动封禁策略；启动时重建空表。**只有恢复及任务清除都成功，才会启动 API；停 API 后若备份、恢复或任务清除失败，保持 API 停止，不自动重启。** 任务清除失败时恢复事务可能已经提交，不能认为现库已回滚。记录恢复前的备份路径，排查故障后重新执行可信归档恢复；必要时使用恢复前的备份。不要通过 `iaudit start` / `restart` 绕过任务清除。
 3. `sudo iaudit probe`，再登录后台验证历史、节点上报、通知和备份配置。管理员密码、域名及外部集成凭据不在数据库备份内；恢复到更早时间点会回退节点令牌状态，检查撤销记录并重新绑定有变动的节点。数据库恢复不会撤销 Incus 已实际发生的封禁/解封，也不恢复被控本地授权；等待新上报并核对宿主机实际状态，不依据旧快照重新下发任务。
 
 换机时先完成旧主控最后一次备份，再停旧主控。新机安装同版主控，配置同一域名和外部集成，下载可信 `.dump` 并用 `sudo iaudit restore /绝对路径/备份.dump` 恢复。不要恢复来源不明的文件。切换 DNS，检查证书、节点心跳和告警。备份后的节点撤销或新增需要重新核对。两个主控不要同时轮询同一机器人。
 
 ## 独立前端与本地开发
 
-`frontend/` 为独立静态站点，只有 `api.js` 接触 HTTP。`controller.py` 和 `audit/` 只提供 JSON，不读前端源码。可独立重构前端并保持 [v1 接口](docs/API.md)。
+`frontend/` 为独立静态站点，业务 HTTP 由 `api.js` 处理；独立 `version.js` 只匿名读取 HTML 版本标记。`controller.py` 和 `audit/` 只提供 JSON，不读前端源码。可独立重构前端并保持 [v1 接口](docs/API.md)。源码检出目录中，手工 Compose 前先运行 `python3 -B tools/build_frontend.py`；安装目录重建须显式指定 `--source frontend-source --output frontend/.local/public`，避免混淆源码与产物。构建无需 Node/npm；当前支持平面本地 JS/CSS、静态导入/再导出及字面量动态导入，不支持循环图、计算式导入及 CSS 依赖，遇到不支持的情况中止构建而不替换已发布入口。
 
 ```bash
 python3 tools/preview.py --demo          # http://127.0.0.1:8080，演示密码 demo
@@ -293,7 +298,7 @@ python3 -m tools.smoke                   # 有权限读取 Incus 的 Linux 测�
 
 ### 审计重点与误判复核（v0.9.0）
 
-每次新建 AI 审计可独立选择并预览七种内置重点：综合、公共代理与隧道、扫描与爆破、攻击与异常外联、进程伪装、资源与流量、误判复核。采集级别与提示词分别设置。报告记录所选重点；无足够证据时应写明无法判断，不能根据模型输出自动封禁。参阅 [误判/漏判独立研究及验证矩阵](docs/FALSE_POSITIVES.md) 与 [跨会话加固计划](docs/HARDENING.md)。
+风险中心每条容器事件提供「AI 审计」快捷入口，复用提示词和采集深度选择；无权限、节点离线、AI 未配置、历史身份缺失或实例已变化时显示禁用原因，不按同名实例降级审计。每次新建 AI 审计可独立选择并预览七种内置重点：综合、公共代理与隧道、扫描与爆破、攻击与异常外联、进程伪装、资源与流量、误判复核。采集级别与提示词分别设置。报告记录所选重点；无足够证据时应写明无法判断，不能根据模型输出自动封禁。参阅 [误判/漏判独立研究及验证矩阵](docs/FALSE_POSITIVES.md) 与 [跨会话加固计划](docs/HARDENING.md)。
 
 Telegram 配置页可选择「猫娘女仆 · 克制提醒」或「标准运维通知」，并查看待发/过期统计。通知中的风险线索不是违规结论；入站攻击受害者、CDN、备份和正常高并发服务均应有人工复核路径。主控安装/升级会在私有 `compose.env` 生成内部反代认证令牌，外部客户端不需要也不应获取该值。
 
@@ -302,7 +307,7 @@ Telegram 配置页可选择「猫娘女仆 · 克制提醒」或「标准运维�
 
 「Agent 管理 → Incus 存储与占用」展示各存储池已用/总量、系统文件系统、容器根盘已测占用、日志已测分配及覆盖。空间统计来源不同，同一底层磁盘可能被多个池引用；不将池容量相加或把根盘报告用量当唯一物理分配。日志只读取文件元数据，不读内容；Docker 默认使用轻量宿主机定时任务生成单个最新聚合文件，通过原有只读配置目录共享，不挂载原始日志。该任务可用 `sudo iaudit storage-meta-disable` 关闭，或 `sudo iaudit storage-meta-enable` 恢复。
 
-业务备份与主控 PostgreSQL/网络历史 WebDAV 完全分离。支持宿主机手动执行，也支持获得本机明确授权后由主控管理员按实例发起；不会自动定时创建备份。业务归档可能包含客户文件、私钥及密码，应使用可信 HTTPS 目的地和与审计数据库不同的专用账号；暂存目录应使用私有、容量受限的文件系统，不将其放到公开路径。初次配置及运行：
+业务备份与主控 PostgreSQL/网络历史 WebDAV 完全分离。支持宿主机手动执行，也支持获得本机明确授权后由主控管理员按实例发起；默认不定时创建备份；管理员可在网页显式启用计划备份（UTC）。业务归档可能包含客户文件、私钥及密码，应使用可信 HTTPS 目的地和与审计数据库不同的专用账号；暂存目录应使用私有、容量受限的文件系统，不将其放到公开路径。初次配置及运行：
 
 ```bash
 sudo iaudit container-backup-config
@@ -315,7 +320,11 @@ sudo iaudit container-backup default example-container 12345678-1234-4123-8123-1
 
 **从主控发起备份：**新装被控时可输入 `AUTHORIZE REMOTE BACKUP` 为当前主控单独授权；回车跳过，升级不会自动授权。已有被控可运行 `sudo iaudit remote-backup-enable`。无论是原生还是 Docker，远程备份均由单独的宿主机 systemd 服务执行，业务 WebDAV 仍通过 `sudo iaudit container-backup-config` 在本机配置，封禁控制必须关闭（`sudo iaudit control-disable`）。完成配置后，到主控「节点与实例 → 实例详情 → 远程容器备份」，输入完整 `项目/实例` 名称。仅当网页显示运行中且管理员明确允许时，才可安全停机；如果实例在下发后才变为运行中，未授权停机的请求会被拒绝。网页显示最新任务及成功归档的对象名、大小与 SHA-256，不发送凭据或下载链接。可用 `sudo iaudit remote-backup-disable` 撤销；已领取任务不能中途撤销，请等待并核对回执。
 
-恢复演练应将可信文件下载到私有目录，先校验 SHA-256，在测试环境恢复成新实例身份（支持该选项的 Incus 如 `incus import backup.tar.gz new-container --copy`；需检查目标网络、配置和其他设备，不启动未知业务容器）。网页恢复、预定备份、保留策略和更多容量口径在 [长期功能路线图](docs/ROADMAP.md) 持续推进。
+**网页恢复到新实例：**在被控本机准备独立的隔离项目和存储预算，执行 `sudo iaudit remote-restore-enable` 交互授权；此权限与备份/封禁权限独立。主控「容器备份任务历史 → 成功回执 → 恢复到新实例…」填写新名称和完整确认，查看独立恢复历史。仅支持经复核的 **Incus 7.8.x、standalone、可移植单根盘容器归档**，复杂或未知结构安全拒绝。恢复会重建受限离线配置，移除原网络、profiles 和危险配置，使用新 UUID，保持停止且禁止启动；不是原业务配置的一键上线。详细准备与限制见 [恢复说明](docs/RESTORE.md)。
+
+恢复领取前持久化本机熔断标记；丢包、超时或部分导入不会自动重试。未核实恢复会暂停本项目支持的备份/处置/更新路径；root 核查 Incus 后台任务和实际实例/存储后，用 `sudo iaudit remote-restore-review` 交互记录人工核实并撤销授权，不将其标成功，不删除部分实例，不释放旧目标名。维护锁不能约束直接 root 命令或其他 Incus 管理器。
+
+**计划备份：**在「容器备份任务历史 → 计划备份」新建、编辑、停用或删除；全局最多 100 个，默认关闭。支持 UTC 每日/每周时间与 1–60 分钟领取窗口；运行实例须显式授权停机并输入完整目标名。绑定节点配对代际、实例 UUID、创建者权限，离线/忙碌/错过直接跳过，不补跑；维护窗口不保证整场停机时长。修改不撤回已领取任务，删除不删归档；统一操作记录独立保留 90 天，含计划、实例 UUID 与任务关联。参见 [计划说明](docs/BACKUP_SCHEDULES.md)。
 
 **容器备份任务历史：**有 `backup` 权限的账号可从「系统设置 → 容器备份任务历史」、所选节点的「Agent 管理 → 备份任务历史」或实例的「此实例备份历史」进入。按节点、实例 `project/name + UUID`、状态及最近 24 小时 / 7 天 / 30 天的**创建时间**筛选，每页 25 条，按任务序号倒序翻看更早记录。展示创建、领取、结束时间、当时的停机授权和最终回执；成功归档信息为被控报告的对象名、大小及 SHA-256，未经远端对象或恢复能力的独立验证。`claimed` 本身只表示已领取，不能推断当前阶段。
 
@@ -323,7 +332,7 @@ sudo iaudit container-backup default example-container 12345678-1234-4123-8123-1
 
 **最终阶段回执：**新 Worker 在提交总体结果后，另行尽力报告前置检查、停机、快照、导出、恢复原状态、上传和临时文件清理七个阶段的状态、开始偏移与耗时。在实例最新备份记录及历史回执中查看；它不是实时进度，没有阶段百分比。尚未收到、旧版不支持或元数据无效时明确显示未知，不从总体成功推断各阶段成功。上传确认不证明可恢复，恢复原状态不是从归档恢复，也不证明实例当前仍在运行。时间线传输失败不重做备份或改变总体结果；旧版主控/Worker 仍可通过原协议完成作业。
 
-历史仅包含当前节点仍保留的远程业务备份请求，不包含本机手动备份或主控数据库归档；已结束任务约保留 30 天，节点重绑/撤销会清除该节点记录，任务历史不进入审计数据库归档。查询不领取、重试或执行备份，不扫描 WebDAV，也不下载或恢复；没有记录不等于从未备份。网页恢复到新实例、计划备份、新环境阶段观测及外部业务 WebDAV 实机验收仍待完成，详见 [备份设计与边界](docs/BACKUP_DESIGN.md)。
+历史仅包含当前节点仍保留的远程业务备份请求，不包含本机手动备份或主控数据库归档；已结束任务约保留 30 天，节点重绑/撤销会清除该节点记录，任务历史不进入审计数据库归档。历史查询本身不领取、重试或执行备份，不扫描 WebDAV 或下载归档；恢复须使用独立入口并再次确认，没有记录不等于从未备份。网页恢复和计划备份已实现并本地验证；新环境实机导入、阶段观测及外部业务 WebDAV 验收仍待完成，详见 [备份设计与边界](docs/BACKUP_DESIGN.md)。
 
 
 ### 节点历史监控
@@ -333,4 +342,4 @@ sudo iaudit container-backup default example-container 12345678-1234-4123-8123-1
 从「节点与实例 → 宿主机资源历史」或「Agent 管理 → 资源历史」进入，可选最近 1 小时、6 小时、24 小时、3 天、7 天、14 天共六种时间窗。CPU、内存、宿主采样文件系统、默认路由网卡下行/上行、运行中/全部实例共七项指标展示原始有效样本均值、最低/最高、有效/实际报告数量、缺测覆盖及首末观测时间；均值不是时间加权，采样极值也不是采样间隔内的瞬时峰值。保留期不足所选时间窗时提示截短，不回填缺失历史。本轮增量须线上升级后用真实上报验收；详见 [使用说明与统计口径](docs/HOST_HISTORY.md)。
 
 
-自动处置的附加保护：策略默认关闭，节点存在未完成请求、间隔不足、已用完滚动预算或同批多个实例同时出现异常时，不新增自动封禁；后台保留未执行原因供人工复核，不将风险指标直接当作违规结论。TG 可在已授权私聊使用 `/health` 查看节点心跳、容量覆盖和各存储池记录。独立业务备份状态命令还显示本机最近一次备份的最小安全回执；本机回执默认不上报；远程备份使用独立任务记录，不会触发定时备份。
+自动处置的附加保护：策略默认关闭，节点存在未完成请求、间隔不足、已用完滚动预算或同批多个实例同时出现异常时，不新增自动封禁；后台保留未执行原因供人工复核，不将风险指标直接当作违规结论。TG 可在已授权私聊使用 `/health` 查看节点心跳、容量覆盖和各存储池记录。独立业务备份状态命令还显示本机最近一次备份的最小安全回执；本机回执默认不上报；远程备份使用独立任务记录；只有网页显式启用的计划才会周期调度。

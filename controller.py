@@ -16,7 +16,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from audit import remote_backup
+from audit import remote_backup, remote_restore, backup_schedules, risk_audit
 from audit import store as s
 from audit.services import Services
 from audit.geoip import GeoDB
@@ -33,7 +33,7 @@ from audit import VERSION, administrators, operations, auth, control, inspection
 DEFAULT_PROXY_CIDRS = '127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7'
 AGENT_ROUTES = frozenset(('/api/v1/enroll', '/api/v1/report', '/api/v1/control/result', '/api/v1/inspection/result',
                           '/api/v1/backup/claim', '/api/v1/backup/result', '/api/v1/backup/timeline',
-                          '/api/v1/backup/progress'))
+                          '/api/v1/backup/progress', '/api/v1/restore/claim', '/api/v1/restore/result', '/api/v1/restore/reconcile'))
 
 # Every browser POST other than login/logout has an explicit policy. None
 # means read-only monitoring. The Agent bearer protocol is separate.
@@ -44,6 +44,8 @@ WEB_PERMISSIONS = {
     'ack': 'alerts', 'settings': 'settings', 'control': 'control', 'abuse/policy': 'control',
     'inspection': 'audit', 'inspection/status': 'audit', 'audit/evidence': 'audit', 'audit': 'audit',
     'backup': 'backup', 'backup/request': 'backup', 'backup/history': 'backup',
+    'restore/request': 'backup', 'restore/options': 'backup', 'restore/history': 'backup',
+    'backup/schedules': 'backup', 'backup/schedule': 'backup',
     'system/health': 'superuser', 'storage': 'data', 'purge': 'data',
     'abuse/coverage': None, 'host-history': None, 'pool-history': None, 'network': None,
 }
@@ -53,10 +55,11 @@ WEB_PERMISSIONS = {
 # it under the same database write lock as the actual node mutation.
 NODE_WRITES = {
     'node': 'id', 'rebind': 'id', 'abuse/policy': 'id', 'control': 'id',
-    'backup/request': 'id', 'inspection': 'id', 'maintenance': 'node', 'instance-meta': 'node',
+    'backup/request': 'id', 'restore/request': 'id', 'backup/schedule': 'node',
+    'inspection': 'id', 'maintenance': 'node', 'instance-meta': 'node',
 }
 NODE_CONFIGURATION = frozenset(('node', 'abuse/policy', 'maintenance', 'instance-meta'))
-JOB_ROUTES = frozenset(('control', 'inspection', 'backup/request'))
+JOB_ROUTES = frozenset(('control', 'inspection', 'backup/request', 'restore/request'))
 
 
 class StaleNode(Exception):
@@ -387,6 +390,13 @@ class Handler(BaseHTTPRequestHandler):
                     result = remote_backup.record_timeline(db, bearer[7:], data)
                 elif path == '/api/v1/backup/progress':
                     result = remote_backup.record_progress(db, bearer[7:], data)
+                elif path == '/api/v1/restore/claim':
+                    result = remote_restore.claim(db, bearer[7:], data)
+                elif path == '/api/v1/restore/result':
+                    result = remote_restore.result(db, bearer[7:], data)
+                    operations.preserve_result(db, s.now(), 'restore/request', data['id'])
+                elif path == '/api/v1/restore/reconcile':
+                    result = remote_restore.reconcile(db, bearer[7:], data)
                 else:
                     result = inspection.result(db, bearer[7:], data)
                     operations.preserve_result(db, s.now(), 'inspection', data['id'])
@@ -439,6 +449,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.session(db, permission)
                 result = remote_backup.listing(db, data)
             return self.send(result)
+        if path in ('/api/v1/restore/history', '/api/v1/restore/options', '/api/v1/backup/schedules'):
+            with s.connect(app.path) as db:
+                self.session(db, permission)
+                if path == '/api/v1/restore/history':
+                    result = remote_restore.listing(db, data)
+                elif path == '/api/v1/restore/options':
+                    result = remote_restore.options(db, data)
+                else:
+                    result = backup_schedules.listing(db, data)
+            return self.send(result)
         if path == '/api/v1/system/health':
             s.require(not data)
             with s.connect(app.path) as db:
@@ -481,6 +501,9 @@ class Handler(BaseHTTPRequestHandler):
                     revision = data.pop('node_revision', None)
                     if not node or not node['management_revision'] or revision != node['management_revision']:
                         raise StaleNode
+                    if route == 'inspection' and 'event' in data:
+                        risk_audit.validate(db, data | {'node_revision': revision})
+                        data.pop('event')
                 elif route == 'purge':
                     self.operation_node(db, data.get('node'))
                 if path == '/api/v1/pair':
@@ -506,6 +529,12 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == '/api/v1/backup/request':
                     s.require(not app.demo, '演示模式不执行业务备份')
                     result = remote_backup.enqueue(db, data)
+                elif path == '/api/v1/restore/request':
+                    s.require(not app.demo, '演示模式不执行容器恢复')
+                    result = remote_restore.enqueue(db, data)
+                elif path == '/api/v1/backup/schedule':
+                    s.require(not app.demo, '演示模式不保存备份计划')
+                    result = backup_schedules.configure(db, data, actor=self.operation['actor'])
                 elif path == '/api/v1/maintenance':
                     s.require(not app.demo, '演示模式不修改维护暂停')
                     result = maintenance.configure(db, data)
@@ -522,8 +551,10 @@ class Handler(BaseHTTPRequestHandler):
                 if route in NODE_CONFIGURATION:
                     s.rotate_node_revision(db, node['id'])
                 job = result.get('id') if route in JOB_ROUTES else None
-                target = (data.get('target') if route in JOB_ROUTES | {'instance-meta', 'maintenance'}
+                target = (data.get('target') if route in JOB_ROUTES | {'instance-meta', 'maintenance', 'backup/schedule'}
                           else data.get('name') if route in ('node', 'pair', 'pair/cancel') else None)
+                if route == 'restore/request':
+                    target = result['target']
                 self.write_operation(db, job=job, target=target, outcome='queued' if job else 'applied')
             self.operation = None
         self.send(result)

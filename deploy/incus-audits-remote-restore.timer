@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll for explicitly authorized Incus Audits quarantine restore jobs
+
+[Timer]
+OnActiveSec=30s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+Unit=incus-audits-remote-restore.service
+
+[Install]
+WantedBy=timers.target

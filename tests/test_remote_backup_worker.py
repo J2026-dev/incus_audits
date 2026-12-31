@@ -56,6 +56,13 @@ class Worker(unittest.TestCase):
         self.assertEqual(self.control.call_count, 2)
         self.assert_result('succeeded', None, artifact=ARTIFACT)
 
+    def test_unresolved_restore_fuse_blocks_polling_and_backup(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(worker, 'CONF', Path(root)):
+            (Path(root) / 'remote-restore-pending.json').write_text('{}', encoding='utf-8')
+            self.assertEqual(worker._worker_once(), 0)
+        self.post.assert_not_called()
+        self.engine.assert_not_called()
+
     def test_preflight_prevents_polling(self):
         for gate in (self.authorized, self.control):
             gate.return_value = False

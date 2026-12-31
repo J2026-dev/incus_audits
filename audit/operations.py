@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS operations (
     id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, actor TEXT NOT NULL,
     action TEXT NOT NULL, node INTEGER, node_name TEXT, target TEXT, job TEXT,
     outcome TEXT NOT NULL CHECK (outcome IN ('applied','queued','failed','rejected')),
-    job_status TEXT, job_finished INTEGER
+    job_status TEXT, job_finished INTEGER,
+    scheduled_plan TEXT,instance_uuid TEXT,scheduled_at BIGINT
 );
 CREATE INDEX IF NOT EXISTS operations_latest ON operations(ts DESC,id DESC);
 CREATE INDEX IF NOT EXISTS operations_job ON operations(job) WHERE job IS NOT NULL;
@@ -26,14 +27,15 @@ CREATE INDEX IF NOT EXISTS operations_job ON operations(job) WHERE job IS NOT NU
 _JOB_ACTIONS = {
     'commands': ('control', 'control/ban', 'control/unban'),
     'inspection_jobs': ('inspection',),
-    'remote_backup_jobs': ('backup/request',),
+    'remote_backup_jobs': ('backup/request', 'backup/scheduled'),
+    'remote_restore_jobs': ('restore/request',),
 }
 _ACTION_TABLE = {action: table for table, actions in _JOB_ACTIONS.items() for action in actions}
 ACTIONS = frozenset({
     'administrators', 'administrators/create', 'administrators/update', 'administrators/delete',
     'integrations', 'pair', 'rebind', 'pair/cancel', 'node', 'node/rename', 'node/interval',
     'node/revoke', 'ack', 'settings', 'audit', 'backup', 'maintenance', 'instance-meta',
-    'abuse/policy', 'purge', 'root/passwd',
+    'abuse/policy', 'purge', 'root/passwd', 'backup/schedule',
 }).union(_ACTION_TABLE)
 _OUTCOMES = frozenset({'applied', 'queued', 'failed', 'rejected'})
 _TERMINAL = ('succeeded', 'failed', 'cancelled', 'expired', 'uncertain')
@@ -42,6 +44,7 @@ _RESULT_STATES = {
     # Identity/state changes can still invalidate a successful inspection.
     'inspection_jobs': ('failed',),
     'remote_backup_jobs': ('succeeded', 'failed', 'uncertain'),
+    'remote_restore_jobs': ('succeeded', 'failed', 'uncertain'),
 }
 _ACTOR = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,31}')
 _JOB_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
@@ -66,7 +69,7 @@ def _job_id(value):
     return None
 
 
-def record(db, ts, actor, action, *, node=None, node_name=None, target=None, job=None, outcome='applied'):
+def record(db, ts, actor, action, *, node=None, node_name=None, target=None, job=None, outcome='applied', schedule=None):
     """Append one operation. Actions use route names relative to /api/v1/."""
     if not isinstance(actor, str) or not _ACTOR.fullmatch(actor):
         raise ValueError('Invalid operation actor')
@@ -80,8 +83,17 @@ def record(db, ts, actor, action, *, node=None, node_name=None, target=None, job
     if type(ts) is not int or not 0 <= ts < 2**63:
         raise ValueError('Invalid operation timestamp')
     job = _job_id(job) if outcome == 'queued' and action in _ACTION_TABLE else None
-    db.execute('INSERT INTO operations(ts,actor,action,node,node_name,target,job,outcome) VALUES(?,?,?,?,?,?,?,?)',
-               (ts, actor, action, _node_id(node), _label(node_name, 48), _label(target, 257), job, outcome))
+    plan = uuid = slot = None
+    if schedule is not None:
+        if (type(schedule) is not dict or schedule.keys() != {'plan', 'uuid', 'slot'} or
+                action != 'backup/scheduled' or not job or not _job_id(schedule['plan']) or
+                not _job_id(schedule['uuid']) or type(schedule['slot']) is not int or
+                not 0 <= schedule['slot'] <= ts):
+            raise ValueError('Invalid schedule provenance')
+        plan, uuid, slot = schedule['plan'], schedule['uuid'], schedule['slot']
+    db.execute('INSERT INTO operations(ts,actor,action,node,node_name,target,job,outcome,scheduled_plan,instance_uuid,scheduled_at) '
+               'VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+               (ts, actor, action, _node_id(node), _label(node_name, 48), _label(target, 257), job, outcome, plan, uuid, slot))
 
 
 def _placeholders(values):
@@ -107,7 +119,7 @@ def _live_status(row, table, ts):
             # acknowledge within its grace window; a future read can change.
             return 'expired', row['expires']
         return ('sent' if row['delivered'] is not None else 'pending'), None
-    if status == 'claimed' and table == 'remote_backup_jobs' and row['claimed'] is not None:
+    if status == 'claimed' and table in ('remote_backup_jobs', 'remote_restore_jobs') and row['claimed'] is not None:
         from .remote_backup import RESULT_SECONDS
         deadline = row['claimed'] + RESULT_SECONDS
         return ('uncertain', deadline) if deadline <= ts else ('claimed', None)
@@ -119,10 +131,14 @@ def _live_status(row, table, ts):
 def listing(db, ts):
     """Return the newest retained operations; status/finished describe jobs only."""
     items = {}
-    for row in db.execute('SELECT id,ts,actor,action,node,node_name,target,job,outcome,job_status,job_finished '
+    for row in db.execute('SELECT id,ts,actor,action,node,node_name,target,job,outcome,job_status,job_finished,'
+                          'scheduled_plan,instance_uuid,scheduled_at '
                           'FROM operations WHERE ts>? ORDER BY ts DESC,id DESC LIMIT ?', (ts - RETENTION, LIMIT)):
         item = dict(row)
         cached_status, cached_finished = item.pop('job_status'), item.pop('job_finished')
+        plan, uuid, slot = item.pop('scheduled_plan'), item.pop('instance_uuid'), item.pop('scheduled_at')
+        if plan is not None and uuid is not None and slot is not None:
+            item['schedule'] = dict(plan=plan, uuid=uuid, slot=slot)
         if item['outcome'] == 'queued':
             item.update(status=cached_status or 'unknown', finished=cached_finished)
         else:
@@ -134,7 +150,7 @@ def listing(db, ts):
         if not ids:
             continue
         placeholders = _placeholders(ids)
-        delivery = ('j.claimed, NULL AS delivered' if table == 'remote_backup_jobs'
+        delivery = ('j.claimed, NULL AS delivered' if table in ('remote_backup_jobs', 'remote_restore_jobs')
                     else 'NULL AS claimed, j.delivered')
         for row in db.execute(f'SELECT o.id,j.status,j.expires,j.finished,{delivery} FROM operations o '
                               f'JOIN {table} j ON {_job_match(table)} WHERE o.id IN ({placeholders})', (*actions, *ids)):
@@ -202,6 +218,7 @@ def snapshot_jobs(db, ts):
         ('commands', control.RETENTION, '<'),
         ('inspection_jobs', inspection.RETENTION, '<='),
         ('remote_backup_jobs', remote_backup.HISTORY_SECONDS, '<'),
+        ('remote_restore_jobs', remote_backup.HISTORY_SECONDS, '<'),
     ):
         cutoff = ts - retention
         _preserve(db, ts, table, f"(j.status IN ({_placeholders(_TERMINAL)}) AND j.finished{comparison}?) "

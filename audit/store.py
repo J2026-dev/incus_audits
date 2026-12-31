@@ -1,6 +1,6 @@
 """Metric storage, enrollment, rollups and incident lifecycle."""
 from .database import connect, initialize
-from . import administrators, control, inspection, abuse, host_history, pool_history, maintenance, instance_meta, backup_projection, remote_backup, operations
+from . import administrators, control, inspection, abuse, host_history, pool_history, maintenance, instance_meta, backup_projection, remote_backup, remote_restore, backup_schedules, operations
 import hashlib
 import ipaddress
 import json
@@ -21,7 +21,7 @@ CREATE INDEX IF NOT EXISTS samples_target ON samples(node,target,ts);
 CREATE TABLE IF NOT EXISTS hourly(hour INTEGER,node INTEGER,peak INTEGER,rx INTEGER,tx INTEGER,
  PRIMARY KEY(hour,node));
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,node INTEGER,host TEXT,target TEXT,
- kind TEXT, severity TEXT, detail TEXT, first INTEGER, last INTEGER, hits INTEGER DEFAULT 1, ack INTEGER, ended INTEGER, end_reason TEXT);
+ kind TEXT, severity TEXT, detail TEXT, first INTEGER, last INTEGER, hits INTEGER DEFAULT 1, ack INTEGER, ended INTEGER, end_reason TEXT, uuid TEXT, node_revision TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS active ON events(node,target,kind) WHERE ended IS NULL;
 CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY,ts INTEGER,host TEXT,target TEXT,level TEXT,body TEXT,node INTEGER,evidence TEXT);
 CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY,ts INTEGER,action TEXT);
@@ -88,15 +88,22 @@ def now():
 
 def init(path):
     initialize(path, SCHEMA + abuse.SCHEMA + host_history.SCHEMA + pool_history.SCHEMA
-               + maintenance.SCHEMA + instance_meta.SCHEMA + backup_projection.SCHEMA + remote_backup.SCHEMA + administrators.SCHEMA + operations.SCHEMA)
+               + maintenance.SCHEMA + instance_meta.SCHEMA + backup_projection.SCHEMA + remote_backup.SCHEMA
+               + remote_restore.SCHEMA + backup_schedules.SCHEMA + administrators.SCHEMA + operations.SCHEMA)
     with connect(path, True) as db:
         # Upgrade existing installations and restored pre-policy snapshots in place.
         for table, column, dtype in [('nodes', 'host_epoch', 'TEXT'), ('nodes', 'pool_sampled', 'BIGINT'), ('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
                                      ('reports', 'node', 'BIGINT'), ('reports', 'evidence', 'TEXT'),
+                                     ('events', 'uuid', 'TEXT'),
+                                     ('events', 'node_revision', 'TEXT'),
                                      ('nodes', 'coverage_since', 'BIGINT'), ('nodes', 'management_revision', 'TEXT'),
                                      ('remote_backup_jobs', 'timeline', 'TEXT'),
                                      ('remote_backup_jobs', 'progress', 'TEXT'),
                                      ('remote_backup_jobs', 'progress_at', 'BIGINT'),
+                                     ('remote_restore_jobs', 'reviewed', 'BIGINT'),
+                                     ('operations', 'scheduled_plan', 'TEXT'),
+                                     ('operations', 'instance_uuid', 'TEXT'),
+                                     ('operations', 'scheduled_at', 'BIGINT'),
                                      ('abuse_observations', 'cadence', 'BIGINT'),
                                      ('abuse_observations', 'prior_sampled', 'BIGINT')]:
             columns = db.execute(f'SELECT * FROM {table} LIMIT 0').description
@@ -157,6 +164,7 @@ def rebind(db, data):
     remote_backup.require_no_claim(db, ident)
     operations.preserve_node(db, now(), ident)
     remote_backup.clear_node(db, ident)
+    db.execute("UPDATE events SET ended=?,end_reason='identity_changed' WHERE node=? AND ended IS NULL", (now(), ident))
     abuse.clear_node(db, ident)
     control.clear_node(db, ident)
     inspection.clear_node(db, ident)
@@ -187,6 +195,7 @@ def enroll(db, code):
         remote_backup.require_no_claim(db, existing[0])
         operations.preserve_node(db, now(), existing[0])
         remote_backup.clear_node(db, existing[0])
+        db.execute("UPDATE events SET ended=?,end_reason='identity_changed' WHERE node=? AND ended IS NULL", (now(), existing[0]))
         abuse.clear_node(db, existing[0])
         control.clear_node(db, existing[0])
         inspection.clear_node(db, existing[0])
@@ -354,22 +363,29 @@ def checks(row):
             'mbps': ((rx + tx) / 125000 if None not in (rx, tx) else None, '总带宽', ' Mbps')}
 
 
-def transition(db, node, target, kind, detail, severity, ts, cfg):
+def transition(db, node, target, kind, detail, severity, ts, cfg, *, instance_uuid=None):
     mode = cfg['alert_' + kind]
     if mode == 0:
         return
     key = (node['id'], target, kind)
-    current = db.execute('SELECT id FROM events WHERE node=? AND target=? AND kind=? AND ended IS NULL', key).fetchone()
+    current = db.execute('SELECT id,uuid FROM events WHERE node=? AND target=? AND kind=? AND ended IS NULL', key).fetchone()
+    if current and target and instance_uuid is not None and current['uuid'] != instance_uuid:
+        # Never carry a same-name incident (or legacy unknown identity) over to
+        # a replacement container. Missing historical UUIDs are not backfilled.
+        db.execute("UPDATE events SET ended=?,end_reason='identity_changed' WHERE id=?", (ts, current['id']))
+        current = None
     if current and severity:
-        db.execute('UPDATE events SET hits=hits+1,last=?,detail=?,severity=? WHERE id=?',
-                   (ts, detail, severity, current[0]))
+        db.execute('UPDATE events SET hits=hits+1,last=?,detail=?,severity=?,node_revision=? WHERE id=?',
+                   (ts, detail, severity, node['management_revision'] if 'management_revision' in node.keys() else None, current[0]))
         return
     if current:
         db.execute('UPDATE events SET ended=? WHERE id=?', (ts, current[0]))
         ident = current[0]
     elif severity:
-        ident = db.execute('''INSERT INTO events(node,target,kind,host,detail,severity,first,last)
-                              VALUES(?,?,?,?,?,?,?,?) RETURNING id''', (*key, node['name'], detail, severity, ts, ts)).fetchone()[0]
+        ident = db.execute('''INSERT INTO events(node,target,kind,host,detail,severity,first,last,uuid,node_revision)
+                              VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id''',
+                           (*key, node['name'], detail, severity, ts, ts, instance_uuid,
+                            node['management_revision'] if 'management_revision' in node.keys() else None)).fetchone()[0]
     else:
         return
     if mode != 2:
@@ -563,7 +579,8 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
         if cfg['alert_rate_limit'] and info.get('network') and ';' not in info['network']:
             missing = [title for key, title in [('rx_limit', '下行'), ('tx_limit', '上行')] if not info.get(key)]
             detail = '单网卡未报告' + '、'.join(missing) + '限速配置' if missing else '已报告双向限速配置'
-            transition(db, node, target, 'rate_limit', detail, '中风险' if missing else None, ts, cfg)
+            transition(db, node, target, 'rate_limit', detail, '中风险' if missing else None, ts, cfg,
+                       instance_uuid=r.get('uuid'))
         for kind, (value, title, unit) in checks(r).items():
             if value is None:
                 continue  # Missing data is not evidence of recovery.
@@ -580,7 +597,7 @@ def report(db, token, data, *, response=False, deliver_inspection=True, deliver_
                            f" · ESTABLISHED {scan['established']} · 仅观察到 SYN_SENT {scan['syn_only']}")
                 if scan['port'] in (80, 443, 8080, 8443):
                     detail += ' · Web 端口按仅观察到 SYN_SENT 的目的 IP 计阈值'
-            transition(db, node, target, kind, detail, severity, ts, cfg)
+            transition(db, node, target, kind, detail, severity, ts, cfg, instance_uuid=r.get('uuid'))
     # A stopped/deleted instance is no longer consuming the monitored resources.
     inactive = {r['project'] + '/' + r['name'] for r in rows if r['status'] == 'Stopped'}
     active = db.execute("SELECT target,kind FROM events WHERE node=? AND target!='' AND ended IS NULL", (ident,)).fetchall()
@@ -644,6 +661,7 @@ def maintain(db):
     control.maintain(db, ts)
     inspection.maintain(db, ts)
     remote_backup.maintain(db, ts)
+    remote_restore.maintain(db, ts)
     abuse.maintain(db, ts, cfg['event_days'])
     for node in db.execute('SELECT id,name,created,seen,interval FROM nodes'):
         if not online(node, ts) and ts - node['created'] > 60:

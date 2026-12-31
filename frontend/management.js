@@ -1,4 +1,4 @@
-// Read-only management views. API transport and shared presentation are injected
+// Management views. API transport and shared presentation are injected
 // so a replacement frontend can keep using the same JSON contracts.
 export function createManagementViews({api, showDetail, hasPermission, getState,
   escapeHTML: esc, formatDate: date, formatBytes: bytes, renderBackupSummary}) {
@@ -13,6 +13,416 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
   const opts = (entries, selected) => entries.map(([key, label]) =>
     `<option value="${esc(key)}" ${String(selected ?? "") === String(key) ? "selected" : ""}>${esc(label)}</option>`).join("");
   let historyQuery = null;
+  let restoreHistoryQuery = null;
+  let planNode = null;
+  const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  const localName = value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value) && !value.includes("..");
+  const instanceName = value => typeof value === "string" && /^[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(value);
+  const validUUID = value => typeof value === "string" && uuidPattern.test(value);
+  const validTarget = value => typeof value === "string" && value.split("/").length === 2 && value.split("/").every(localName);
+  const revisionOf = node => node?.management_revision ?? node?.revision;
+  const nodeFor = id => getState()?.nodes?.find(node => node.id === id);
+  const connected = panel => panel?.isConnected && $("dialog")?.open;
+  const canRead = panel => connected(panel) && hasPermission("backup");
+  const restorable = row => row?.status === "succeeded" && validUUID(row.id) &&
+    Number.isSafeInteger(row.node) && row.node > 0 && validTarget(row.target) && validUUID(row.uuid) &&
+    typeof row.artifact?.object_name === "string" && /^ia-backup-[0-9a-f]{64}\.tar\.gz$/.test(row.artifact.object_name) &&
+    Number.isSafeInteger(row.artifact.size_bytes) && row.artifact.size_bytes > 0 &&
+    typeof row.artifact.sha256 === "string" && /^[0-9a-f]{64}$/.test(row.artifact.sha256);
+  const restoreStatuses = {...statuses, succeeded:"被控报告导入完成 · 待核查业务"};
+  const weekdays = ["周一","周二","周三","周四","周五","周六","周日"];
+  const boundedInt = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
+  const utcTime = value => boundedInt(value, 1, 253402300799) ? esc(new Date(value * 1000).toISOString().replace(".000Z", "Z")) : "未安排 / 未确认";
+  const planReasons = {disabled:"管理员已停用", owner_revoked:"所有者账号或备份权限已撤销", node_removed:"节点已删除",
+    node_cleared:"节点已撤销或重新绑定", node_rebound:"节点已重新绑定", rebind_pending:"节点等待重新绑定",
+    identity_changed:"实例身份已变化", node_offline:"节点离线或采样过期", instance_ineligible:"实例当前不可备份或未授权停机",
+    worker_unready:"宿主备份 Worker 未就绪", node_busy:"节点有互斥任务", window_missed:"已错过领取窗口",
+    window_closed:"领取窗口已关闭", clock_rollback:"主控时钟回退", preflight_rejected:"备份前置检查拒绝",
+    not_enqueued:"未能确认入队", plan_deleted:"计划已删除", plan_updated:"计划已修改"};
+  const reasonText = reason => reason == null ? "无" : Object.hasOwn(planReasons, reason) ? planReasons[reason] : `未知原因（${String(reason)}）`;
+  const validPlan = plan => plan && typeof plan === "object" && validUUID(plan.id) &&
+    boundedInt(plan.node, 1, Number.MAX_SAFE_INTEGER) && validTarget(plan.target) && validUUID(plan.uuid) &&
+    typeof plan.enabled === "boolean" && typeof plan.allow_stop === "boolean" &&
+    ["daily","weekly"].includes(plan.cadence) && (plan.cadence === "daily" ? plan.weekday === null : boundedInt(plan.weekday, 0, 6)) &&
+    boundedInt(plan.hour, 0, 23) && boundedInt(plan.minute, 0, 59) && boundedInt(plan.window_minutes, 1, 60);
+  const periodText = plan => `${plan.cadence === "weekly" ? `每${weekdays[plan.weekday]}` : "每天"} ${String(plan.hour).padStart(2,"0")}:${String(plan.minute).padStart(2,"0")} UTC`;
+  const instanceTarget = row => typeof row?.project === "string" && typeof row?.name === "string" ? `${row.project}/${row.name}` : "";
+
+  function configNodeReason(node) {
+    if (!node || node.online !== true) return "节点离线或尚未上报";
+    if (typeof revisionOf(node) !== "string" || !revisionOf(node)) return "节点管理版本缺失";
+    const now = getState()?.ts;
+    if (!Number.isFinite(now) || !Number.isFinite(node.sampled) || node.sampled <= 0 ||
+        !Number.isFinite(node.interval) || Math.abs(now - node.sampled) > Math.max(60, 2 * node.interval + 15))
+      return "节点采样过期或未确认";
+    return "";
+  }
+
+  function planChoices(node) {
+    if (configNodeReason(node) || !Array.isArray(node.instances)) return [];
+    const rows = node.instances;
+    return rows.filter(row => validTarget(instanceTarget(row)) && validUUID(row.uuid) && row.ban === false &&
+      row.ban_capable !== true && ["Stopped","Running"].includes(row.status) &&
+      rows.filter(other => instanceTarget(other) === instanceTarget(row)).length === 1 &&
+      rows.filter(other => validUUID(other?.uuid) && other.uuid.toLowerCase() === row.uuid.toLowerCase()).length === 1)
+      .map(row => ({target:instanceTarget(row), uuid:row.uuid, status:row.status}));
+  }
+
+  function latestSlot(plan) {
+    const latest = plan.latest;
+    if (!latest || typeof latest !== "object") return '<small>最近时段：尚无保留观测；不代表从未执行。</small>';
+    const outcomes = {queued:"已排队，不代表备份成功", skipped:"已跳过，不补跑", cancelled:"未领取任务已取消"};
+    const outcome = Object.hasOwn(outcomes, latest.outcome) ? outcomes[latest.outcome] : "时段结果未知";
+    const job = latest.job;
+    return `<div class="management-plan-slot"><small>最近时段 ${utcTime(latest.slot)} · 观测 ${utcTime(latest.observed)}</small>
+      <small>${esc(outcome)} · 原因：${esc(reasonText(latest.reason))}</small>
+      ${job && typeof job === "object" ? `<small>备份任务 ${esc(job.id)} · ${esc(Object.hasOwn(statuses, job.status) ? statuses[job.status] : job.status === "unavailable" ? "任务记录已不保留" : "任务状态未知")}</small>` : ""}</div>`;
+  }
+
+  async function openPlans(node = null) {
+    if (!hasPermission("backup")) throw Error("需要主控与容器备份权限。");
+    planNode = node;
+    showDetail("容器计划备份", "UTC 调度 · 与审计数据库备份独立 · 全局最多 100 个计划。",
+      `<div class="management-filters"><label>节点<select id="backup-plan-node">${opts([["","全部当前节点"], ...(getState()?.nodes || []).map(n => [n.id,n.name])], node)}</select></label></div>
+      <div class="row management-actions">${button("刷新计划", "backupPlanRefresh")}${button("返回备份历史", "backupHistoryBack")}</div>
+      <p class="note">新建默认关闭；只绑定指定节点和实例 UUID。维护窗口只限制下发/领取，不是整场备份时长。每个 UTC 时段最多尝试一次，错过、离线或忙碌均跳过，不补跑。保存计划不代表已完成备份，也不授予宿主 Worker 权限。</p>
+      <div id="backup-plan-view"></div>`, {readOnly:true});
+    await loadPlans();
+  }
+
+  async function loadPlans() {
+    const panel = $("#backup-plan-view");
+    if (!canRead(panel)) return;
+    const request = {}, node = planNode;
+    panel.request = request;
+    panel.rows = [];
+    const active = () => canRead(panel) && panel.request === request;
+    panel.innerHTML = '<p role="status">正在读取计划备份…</p>';
+    try {
+      const data = await api("backup/schedules", {node});
+      if (!active()) return;
+      if (!Array.isArray(data?.rows) || data.rows.length > 100 || data.timezone !== "UTC" ||
+          data.rows.some(row => !validPlan(row) || (node !== null && row.node !== node)) ||
+          new Set(data.rows.map(row => row.id)).size !== data.rows.length)
+        throw Error("主控未提供有效的 UTC 备份计划列表，请确认已更新主控。");
+      panel.rows = data.rows;
+      panel.innerHTML = `<div class="row management-actions"><small>查询于 ${safeTime(data.generated_at)} · 当前范围 ${data.rows.length} 个 / 全局最多 100 个</small><div class="spacer"></div>${button("新建计划", "backupPlanCreate", "", getState()?.demo || data.rows.length >= 100)}</div>
+        <div class="management-history-list">${data.rows.map((plan,index) => `<article class="management-history-card management-plan-card"><div class="row"><b>${esc(nodeFor(plan.node)?.name ?? `已移除节点 #${plan.node}`)} · ${esc(plan.target)}</b><div class="spacer"></div>${badge(plan.enabled ? "已启用" : "已停用", plan.enabled ? "ok" : "unknown")}</div>
+          <small>实例 UUID ${esc(plan.uuid)} · 所有者 ${esc(plan.owner ?? "账号已移除 / 未确认")}</small><small>${esc(periodText(plan))} · 领取窗口 ${plan.window_minutes} 分钟 · ${plan.allow_stop ? "已授权计划备份停机" : "未授权停机，仅备份 Stopped 实例"}</small>
+          <small>下次 UTC：${plan.enabled ? utcTime(plan.next_at) : "已停用，无调度"}${plan.disabled_reason ? ` · ${esc(reasonText(plan.disabled_reason))}` : ""}</small>
+          ${latestSlot(plan)}<div class="row management-actions">${button("编辑", "backupPlanEdit", index, getState()?.demo)}${button("停用…", "backupPlanDisable", index, !plan.enabled || getState()?.demo)}${button("删除…", "backupPlanDelete", index, getState()?.demo)}${button("查看此实例备份历史", "backupPlanHistory", index)}</div></article>`).join("") || '<p class="empty">当前范围暂无计划；可新建后保持关闭，确认后再启用。</p>'}</div>
+        <small>编辑会完整替换配置，并将所有者改为当前账号。账号权限撤销、节点重绑或实例身份变化会停用计划，不会自动迁移授权。停用/删除可阻止后续调度及未领取任务，不能撤回已领取的任务。</small>`;
+    } catch (error) {
+      if (active()) panel.innerHTML = `<p class="error" role="alert">${esc(error.message)}</p>${button("重试读取计划", "backupPlanRefresh")}`;
+    }
+  }
+
+  function openPlanForm(plan = null, mode = plan ? "update" : "create") {
+    if (!hasPermission("backup")) throw Error("需要主控与容器备份权限。");
+    if (getState()?.demo) throw Error("演示模式不保存备份计划。");
+    const reducing = mode === "delete" || mode === "disable";
+    if (plan && !validPlan(plan)) throw Error("计划身份或配置不完整，请刷新列表。");
+    const nodes = getState()?.nodes || [];
+    const selectedNode = plan ? nodeFor(plan.node) : nodeFor(planNode) || nodes.find(n => !configNodeReason(n));
+    if (plan && !selectedNode) throw Error("节点已不存在或管理版本缺失，不能提交此确认。");
+    if (plan && !reducing && configNodeReason(selectedNode)) throw Error(`${configNodeReason(selectedNode)}，无法新增授权或修改计划；仍可使用停用/删除入口。`);
+    if (selectedNode && (typeof revisionOf(selectedNode) !== "string" || !revisionOf(selectedNode)))
+      throw Error("节点管理版本缺失，请刷新后重试。");
+    const title = mode === "delete" ? "确认删除备份计划" : mode === "disable" ? "确认停用备份计划" : plan ? "编辑备份计划" : "新建备份计划";
+    showDetail(title, "修改需完整目标确认；不会立即执行备份。",
+      `<form id="backup-plan-form" class="management-restore-form">
+        ${plan ? `<div class="management-restore-summary"><b>${esc(selectedNode.name)} · ${esc(plan.target)}</b><small>UUID ${esc(plan.uuid)} · 计划 ${esc(plan.id)}</small><small>当前所有者：${esc(plan.owner ?? "账号已移除 / 未确认")}；保存修改后由服务端绑定当前账号。</small></div>` : ""}
+        ${reducing ? `<p class="note">${mode === "delete" ? "将删除计划及其时段观测，不删除已生成的归档或备份任务历史。统一操作记录独立保留 90 天，不随计划删除。" : "将停止后续计划调度，并取消尚未领取的计划任务。"}已经领取的任务不能撤回，可能仍在备份。不会停止正在运行的容器来执行本次设置。</p>` :
+        `<label>节点<select name="node" ${plan ? "disabled" : ""}>${opts(nodes.filter(n => !plan || n.id === plan.node).map(n => [n.id,`${n.name}${configNodeReason(n) ? " · " + configNodeReason(n) : ""}`]), selectedNode?.id)}</select></label>
+        <label>当前实例<select name="instance" required></select></label><small id="backup-plan-instance-note"></small>
+        <div class="management-plan-fields"><label>UTC 周期<select name="cadence">${opts([["daily","每天"],["weekly","每周"]], plan?.cadence || "daily")}</select></label>
+          <label id="backup-plan-weekday">UTC 星期<select name="weekday">${opts(weekdays.map((d,i) => [i,d]), plan?.weekday ?? 0)}</select></label>
+          <label>UTC 小时<input name="hour" type="number" min="0" max="23" step="1" value="${plan?.hour ?? 3}" required></label>
+          <label>UTC 分钟<input name="minute" type="number" min="0" max="59" step="1" value="${plan?.minute ?? 0}" required></label>
+          <label>领取窗口（分钟）<input name="window_minutes" type="number" min="1" max="60" step="1" value="${plan?.window_minutes ?? 30}" required></label></div>
+        <small>全部时间按 UTC，不使用浏览器本地时区或夏令时。维护窗口只限制下发与领取；备份可在窗口结束后继续。错过不补跑。</small>
+        <label class="remote-backup-consent"><input name="allow_stop" type="checkbox"><span>我明确授权此计划为备份临时停止所选实例，可能中断业务且不保证恢复运行。Running 实例必须勾选。停机授权每次编辑默认清空，防止无意续授。</span></label>
+        <label class="remote-backup-consent"><input name="enabled" type="checkbox" ${plan?.enabled ? "checked" : ""}><span>启用计划，允许后续 UTC 时段调度（新建默认关闭）。保存不是立即备份；宿主 Worker 未就绪时该时段会跳过。</span></label>`}
+        <div class="management-restore-target">完整目标：<output id="backup-plan-full-target">${plan ? esc(plan.target) : "请选择当前实例"}</output></div>
+        <label>完整输入 项目/实例 确认<input name="confirm" required autocomplete="off" spellcheck="false" maxlength="257"></label>
+        <p class="error" role="alert" hidden></p><p class="note" role="status" hidden></p>
+        <div class="row management-actions"><button type="submit" class="${reducing ? "danger" : "primary"}">${mode === "delete" ? "确认删除计划" : mode === "disable" ? "确认停用计划" : "确认保存完整配置"}</button>${button("取消并返回计划列表", "backupPlanBack")}</div>
+      </form>`);
+    const form = $("#backup-plan-form");
+    form.planIntent = {mode, plan, node:selectedNode?.id ?? null, revision:revisionOf(selectedNode)};
+    form.addEventListener("submit", event => {
+      event.preventDefault(); event.stopPropagation();
+      void submitPlan(form);
+    });
+    if (!reducing) {
+      const syncInstance = () => {
+        const choice = form.elements.instance.value !== "" ? form.planChoices?.[Number(form.elements.instance.value)] : null;
+        $("#backup-plan-full-target").textContent = choice?.target || "无可配置的当前实例";
+        $("#backup-plan-instance-note").textContent = choice ? `UUID ${choice.uuid} · ${choice.status}；Worker 就绪不是配置条件，执行时会另行检查。` : "该节点没有身份唯一、未受管封禁且处于 Stopped/Running 的当前实例。";
+        form.elements.allow_stop.checked = false;
+        form.elements.allow_stop.required = choice?.status === "Running";
+        form.elements.confirm.setCustomValidity("");
+      };
+      const syncNode = () => {
+        const node = nodeFor(Number(form.elements.node.value));
+        form.planIntent.node = node?.id ?? null;
+        form.planIntent.revision = revisionOf(node);
+        form.planChoices = planChoices(node);
+        const preferred = plan ? form.planChoices.findIndex(choice => choice.target === plan.target && choice.uuid === plan.uuid) : 0;
+        form.elements.instance.innerHTML = opts(form.planChoices.map((choice,index) => [index,`${choice.target} · ${choice.status}`]), preferred);
+        if (preferred < 0) {
+          const unavailable = document.createElement("option");
+          unavailable.value = ""; unavailable.textContent = "原实例身份已变化，请重新选择当前实例或使用停用/删除";
+          unavailable.selected = true; form.elements.instance.prepend(unavailable);
+        }
+        if (!form.planChoices.length) form.elements.instance.innerHTML = '<option value="">无可配置的当前实例</option>';
+        syncInstance();
+      };
+      const syncCadence = () => {
+        const weekly = form.elements.cadence.value === "weekly";
+        $("#backup-plan-weekday").hidden = !weekly;
+        form.elements.weekday.disabled = !weekly;
+      };
+      form.elements.node.addEventListener("change", syncNode);
+      form.elements.instance.addEventListener("change", syncInstance);
+      form.elements.cadence.addEventListener("change", syncCadence);
+      syncNode(); syncCadence();
+    }
+    form.elements.confirm.addEventListener("input", () => form.elements.confirm.setCustomValidity(""));
+  }
+
+  async function submitPlan(form) {
+    if (!connected(form) || form.submitted) return;
+    const errorPanel = form.querySelector('[role="alert"]'), statusPanel = form.querySelector('[role="status"]');
+    const intent = form.planIntent, node = nodeFor(intent.node), reducing = ["disable","delete"].includes(intent.mode);
+    let sent = false;
+    errorPanel.hidden = true;
+    try {
+      if (!hasPermission("backup")) throw Error("当前账号已无备份权限，本次未提交。");
+      if (getState()?.demo || !node || typeof intent.revision !== "string" || !intent.revision || revisionOf(node) !== intent.revision)
+        throw Error("节点管理版本或模式已变化，本次未提交；请刷新并重新确认。");
+      let payload;
+      if (reducing) {
+        const plan = intent.plan;
+        payload = intent.mode === "delete" ? {action:"delete",node:plan.node,id:plan.id,confirm:form.elements.confirm.value} :
+          {action:"update",node:plan.node,id:plan.id,target:plan.target,uuid:plan.uuid,cadence:plan.cadence,weekday:plan.weekday,
+            hour:plan.hour,minute:plan.minute,window_minutes:plan.window_minutes,allow_stop:plan.allow_stop,enabled:false,confirm:form.elements.confirm.value};
+      } else {
+        const reason = configNodeReason(node);
+        if (reason) throw Error(`${reason}，本次未提交。`);
+        const selected = form.elements.instance.value;
+        const choice = selected !== "" ? form.planChoices?.[Number(selected)] : null;
+        const current = choice && planChoices(node).find(row => row.target === choice.target && row.uuid === choice.uuid);
+        if (!current) throw Error("当前实例身份缺失、已变化或不可备份，本次未提交。");
+        if (current.status === "Running" && !form.elements.allow_stop.checked) throw Error("Running 实例必须明确勾选停机授权，本次未提交。");
+        payload = {action:intent.mode,node:node.id,target:choice.target,uuid:choice.uuid,cadence:form.elements.cadence.value,
+          weekday:form.elements.cadence.value === "daily" ? null : Number(form.elements.weekday.value),
+          hour:Number(form.elements.hour.value),minute:Number(form.elements.minute.value),window_minutes:Number(form.elements.window_minutes.value),
+          allow_stop:form.elements.allow_stop.checked,enabled:form.elements.enabled.checked,confirm:form.elements.confirm.value,
+          ...(intent.plan ? {id:intent.plan.id} : {})};
+        if (!["daily","weekly"].includes(payload.cadence) || (payload.cadence === "weekly" && !boundedInt(payload.weekday,0,6)) ||
+            !boundedInt(payload.hour,0,23) || !boundedInt(payload.minute,0,59) || !boundedInt(payload.window_minutes,1,60))
+          throw Error("UTC 周期、时间或领取窗口超出允许范围。");
+      }
+      const target = reducing ? intent.plan.target : payload.target;
+      if (payload.confirm !== target) {
+        form.elements.confirm.setCustomValidity("请精确输入完整的 项目/实例。");
+        form.reportValidity(); throw Error("完整目标确认不匹配，本次未提交。");
+      }
+      if (!form.reportValidity()) return;
+      form.submitted = true;
+      for (const field of form.querySelectorAll("input,select,button[type=submit]")) field.disabled = true;
+      form.querySelector('[data-action="backupPlanBack"]').textContent = "返回计划列表（不会撤回已提交设置）";
+      statusPanel.textContent = "正在提交一次计划设置…不会自动重试。"; statusPanel.hidden = false;
+      sent = true;
+      const result = await api("backup/schedule", {...payload,node_revision:intent.revision});
+      if (!canRead(form)) return;
+      if (result?.ok !== true || (intent.mode === "delete" ? result.id !== intent.plan.id :
+          !validPlan(result.plan) || (intent.plan && result.plan.id !== intent.plan.id) ||
+          ["node","target","uuid","cadence","weekday","hour","minute","window_minutes","allow_stop","enabled"].some(key => result.plan[key] !== payload[key])))
+        throw Error("主控没有返回与提交配置一致的有效回执，结果尚未确认。");
+      showDetail(intent.mode === "delete" ? "计划已删除" : intent.mode === "disable" ? "计划已停用" : "计划配置已保存", "仅确认计划设置；没有执行备份，也不代表归档已生成。",
+        `<p>目标 ${esc(target)}</p>${intent.mode !== "delete" ? `<p>${badge(result.plan.enabled ? "已启用" : "已停用", result.plan.enabled ? "ok" : "unknown")} · ${esc(periodText(result.plan))}</p><p>下次 UTC：${result.plan.enabled ? utcTime(result.plan.next_at) : "已停用，无调度"}</p>` : ""}
+        <p class="note">维护窗口只限制下发/领取，错过不补跑。停用、删除或修改不能撤回已领取任务；请查看实例备份历史核对执行结果。</p>${button("返回计划列表", "backupPlanBack")}`, {readOnly:true});
+    } catch (error) {
+      if (!connected(form)) return;
+      statusPanel.hidden = true;
+      errorPanel.textContent = error.message + (sent ? " 本次不会自动重试，请返回计划列表刷新核对后再操作。" : "");
+      errorPanel.hidden = false;
+    }
+  }
+
+  function openReceipt(row, snapshotAt) {
+    showDetail("备份任务回执", `${row.node_name} · ${row.target}`,
+      `<div id="backup-receipt-view">${button("返回任务历史", "backupHistoryBack")}<p>实例 UUID：${esc(row.uuid)}</p><p>领取时间：${safeTime(row.claimed)}</p>${renderBackupSummary(row, {snapshotAt})}
+      <p class="note">已领取不代表正在停机或上传；最近阶段观测仅为查询快照，不保证实时连接。阶段时间线可能晚于终态送达。归档信息由被控报告，并非远端对象或可恢复性的独立验证。</p>
+      ${restorable(row) ? `${button("恢复到新实例…", "restoreOpen")}<small>仅使用本节点近 30 天内保留的成功备份回执；需要宿主机独立授权。不覆盖原实例，默认不启动；提交前还需确认。</small>` : '<small>本回执没有完整的成功归档信息，不提供恢复入口。</small>'}</div>`, {readOnly:true});
+    const panel = $("#backup-receipt-view");
+    panel.receipt = row;
+    panel.snapshotAt = snapshotAt;
+  }
+
+  async function openRestore(row) {
+    if (!hasPermission("backup")) throw Error("需要主控与容器备份权限。");
+    if (!restorable(row)) throw Error("只能从本节点保留的成功备份回执发起恢复。");
+    const node = nodeFor(row.node), revision = revisionOf(node);
+    if (!node || typeof revision !== "string" || !revision || revision.length > 256)
+      throw Error("节点身份或管理版本缺失，请刷新主控后重试。");
+    if (getState()?.demo) throw Error("演示模式不提交恢复。");
+    showDetail("恢复到新实例", `${node.name} · 来源 ${row.target}`,
+      `<div id="restore-options-view"><p role="status">正在读取被控独立恢复授权…</p></div>`, {readOnly:true});
+    const panel = $("#restore-options-view"), request = {};
+    panel.request = request;
+    const active = () => canRead(panel) && panel.request === request;
+    try {
+      const options = await api("restore/options", {id:row.node});
+      if (!active()) return;
+      if (revisionOf(nodeFor(row.node)) !== revision || getState()?.demo)
+        throw Error("节点身份或管理状态已变更，请刷新并重新打开恢复确认。");
+      if (!options || typeof options.ready !== "boolean" || typeof options.busy !== "boolean" ||
+          (options.ready && (!localName(options.project) || !localName(options.pool))))
+        throw Error("主控未提供有效的恢复授权信息，请确认主控与被控已更新。");
+      if (!options.ready || options.busy || nodeFor(row.node)?.online !== true) {
+        panel.innerHTML = `<p class="note">${options.busy ? "节点正在执行互斥维护任务，暂不能恢复。" : !options.ready ? "被控尚未报告独立恢复授权就绪。请在宿主机由 root 配置授权的项目及存储池。" : "节点离线或尚未上报，暂不能恢复。"}</p>
+          <small>项目与存储池只接受宿主机 root 预授权；网页不能放宽授权，也不接收任意 URL、WebDAV 凭据或本地路径。</small>${button("返回备份历史", "backupHistoryBack")}`;
+        return;
+      }
+      showDetail("确认恢复到新实例", `${node.name} · 来源 ${row.target}`,
+        `<form id="restore-request-form" class="management-restore-form">
+          <div class="management-restore-summary"><b>仅同节点恢复</b><small>来源备份任务：${esc(row.id)}</small><small>来源实例：${esc(row.target)} · UUID ${esc(row.uuid)}</small>
+          <small>宿主机授权项目：${esc(options.project)} · 存储池：${esc(options.pool)}（网页不可更改）</small></div>
+          <label>新实例名称<input name="new_name" autocomplete="off" maxlength="63" pattern="[A-Za-z]([A-Za-z0-9\\-]{0,61}[A-Za-z0-9])?" placeholder="例如 restored-instance" required></label>
+          <small>以英文字母开头，仅字母、数字和连字符，最长 63 位且不能以连字符结尾。</small>
+          <div class="management-restore-target">完整恢复目标：<output id="restore-full-target">${esc(options.project)}/（请输入新名称）</output></div>
+          <label>完整输入上方 项目/新名称 确认<input name="confirm" autocomplete="off" spellcheck="false" required maxlength="192"></label>
+          <label class="remote-backup-consent"><input name="consent" type="checkbox" required><span>我确认：恢复到新实例、不覆盖任何已有实例，默认不启动。被控必须已取得独立宿主授权；导入完成不代表业务可用，需管理员另行核验。</span></label>
+          <p class="note">主控只下达回执引用，不接收任意下载 URL 或凭据。没有执行结果时不得重复提交；请先查看恢复历史。无法确认新身份或 Stopped 状态的结果需要人工核查。</p>
+          <p class="error" role="alert" hidden></p><p class="note" role="status" hidden></p>
+          <div class="row management-actions"><button type="submit" class="danger">确认排队恢复</button>${button("取消并返回备份历史", "backupHistoryBack")}</div>
+        </form>`);
+      const form = $("#restore-request-form");
+      form.restoreIntent = {node:row.node, source:row.id, project:options.project, revision, sourceTarget:row.target};
+      form.elements.new_name.addEventListener("input", () => {
+        $("#restore-full-target").textContent = `${options.project}/${form.elements.new_name.value || "（请输入新名称）"}`;
+        form.elements.confirm.setCustomValidity("");
+      });
+      form.elements.confirm.addEventListener("input", () => form.elements.confirm.setCustomValidity(""));
+      // Own this submit so the generic app handler cannot close the dialog or
+      // display a generic success before the restore contract is validated.
+      form.addEventListener("submit", event => {
+        event.preventDefault(); event.stopPropagation();
+        void submitRestore(form);
+      });
+    } catch (error) {
+      if (active()) panel.innerHTML = `<p class="error" role="alert">${esc(error.message)}</p>${button("返回备份历史", "backupHistoryBack")}`;
+    }
+  }
+
+  async function submitRestore(form) {
+    if (!connected(form) || form.submitted) return;
+    const errorPanel = form.querySelector('[role="alert"]');
+    const statusPanel = form.querySelector('[role="status"]');
+    const intent = form.restoreIntent;
+    const submit = form.querySelector('[type="submit"]');
+    let sent = false;
+    errorPanel.hidden = true;
+    try {
+      if (!hasPermission("backup")) throw Error("当前账号已无备份权限，本次未提交。");
+      const node = nodeFor(intent.node);
+      if (getState()?.demo || !node || node.online !== true || revisionOf(node) !== intent.revision)
+        throw Error("节点身份、在线状态或管理版本已变更，本次未提交。请刷新后重新打开确认。");
+      const name = form.elements.new_name.value;
+      const target = `${intent.project}/${name}`;
+      if (!instanceName(name)) throw Error("请填写有效的新实例名称。");
+      if (form.elements.confirm.value !== target) {
+        form.elements.confirm.setCustomValidity("请精确输入完整的 项目/新实例名称。");
+        form.reportValidity();
+        throw Error("完整目标确认不匹配，本次未提交。");
+      }
+      if (!form.elements.consent.checked || !form.reportValidity())
+        throw Error("请确认不覆盖、不自动启动和独立宿主授权后再提交。");
+      if (target === intent.sourceTarget || node.instances?.some(row => `${row.project || "default"}/${row.name}` === target))
+        throw Error("目标名称与现有实例或来源实例相同；请选择新的名称，不会覆盖原实例。");
+      form.submitted = true;
+      submit.disabled = true;
+      for (const field of form.querySelectorAll("input")) field.disabled = true;
+      form.querySelector('[data-action="backupHistoryBack"]').textContent = "返回备份历史（不会取消已提交请求）";
+      statusPanel.textContent = "正在提交一次恢复请求…请勿重复操作。";
+      statusPanel.hidden = false;
+      sent = true;
+      const result = await api("restore/request", {id:intent.node, source_job:intent.source,
+        new_name:name, confirm:target, node_revision:intent.revision});
+      if (!canRead(form)) return;
+      if (!result || !validUUID(result.id) || !["pending", "claimed"].includes(result.status))
+        throw Error("主控未返回有效的排队回执，不能确认请求结果。");
+      showDetail("恢复请求已登记", "仅表示主控已登记，不代表被控导入完成或业务可用。",
+        `<p>目标：${esc(target)}</p><p>任务：${esc(result.id)}</p><p>状态：${esc(restoreStatuses[result.status])}</p>
+        <p class="note">请在恢复历史查看被控结果。只有被控确认导入后 Stopped 状态及新的实例身份，才可视为导入确认；不会覆盖或自动启动。无结果时不要重复下发。</p>
+        ${button("查看恢复历史", "restoreHistory", intent.node)}`, {readOnly:true});
+    } catch (error) {
+      if (!connected(form)) return;
+      statusPanel.hidden = true;
+      errorPanel.textContent = error.message + (sent ? " 本次请求不会自动重试。请先查看恢复历史核对是否已登记，再决定下一步。" : "");
+      errorPanel.hidden = false;
+      if (sent && hasPermission("backup")) {
+        const history = document.createElement("button");
+        history.type = "button"; history.dataset.action = "restoreHistory";
+        history.dataset.id = String(intent.node); history.textContent = "查看恢复历史核对结果";
+        errorPanel.after(history);
+      }
+    }
+  }
+
+  async function openRestoreHistory(node = historyQuery?.node ?? null) {
+    if (!hasPermission("backup")) throw Error("需要主控与容器备份权限。");
+    restoreHistoryQuery = {node, before:null, limit:25};
+    showDetail("容器恢复任务历史", "独立恢复记录 · 不自动重试，不自动启动新实例。",
+      `<div class="management-filters"><label>节点<select id="restore-history-node">${opts([["","全部当前节点"], ...(getState()?.nodes || []).map(n => [n.id,n.name])], node)}</select></label></div>
+      <div class="row management-actions">${button("返回备份历史", "backupHistoryBack")}${button("刷新 / 返回第一页", "restoreHistoryRefresh")}</div>
+      <div id="restore-history-view"></div><small>仅查询同节点恢复任务；来源为保留约 30 天的成功备份回执。记录不存在不证明没有执行。被控报告导入成功也不等于业务可用；结果不确定时先人工核查。</small>`, {readOnly:true});
+    await loadRestoreHistory();
+  }
+
+  async function loadRestoreHistory() {
+    const panel = $("#restore-history-view");
+    if (!canRead(panel) || !restoreHistoryQuery) return;
+    const query = {...restoreHistoryQuery}, request = {};
+    panel.request = request;
+    const active = () => canRead(panel) && panel.request === request;
+    panel.innerHTML = '<p role="status">正在读取恢复任务历史…</p>';
+    try {
+      const data = await api("restore/history", query);
+      if (!active()) return;
+      if (!Array.isArray(data?.rows) || data.rows.length > query.limit ||
+          (data.next_before !== null && (!Number.isSafeInteger(data.next_before) || data.next_before < 1 ||
+            (query.before !== null && data.next_before >= query.before))))
+        throw Error("主控未提供有效的恢复历史，请确认已更新主控。");
+      panel.innerHTML = `<small>查询于 ${safeTime(data.generated_at)} · 每页最多 25 条 · ${query.before ? "后续页" : "第一页"}</small>
+        <div class="management-history-list">${data.rows.map(row => {
+          if (!row || typeof row !== "object" || !validUUID(row.id) || !Number.isSafeInteger(row.seq) || row.seq < 1 ||
+              !Number.isSafeInteger(row.node) || row.node < 1 || (query.node !== null && row.node !== query.node) ||
+              !validUUID(row.source_job) || !validTarget(row.target) || !validUUID(row.source_uuid))
+            throw Error("恢复历史中存在身份不完整或范围不匹配的记录，不能安全展示为成功。");
+          const identityConfirmed = row.status === "succeeded" && validUUID(row.uuid) &&
+            row.uuid.toLowerCase() !== row.source_uuid.toLowerCase() && Number.isSafeInteger(row.created) && row.created > 0 &&
+            Number.isSafeInteger(row.claimed) && row.claimed >= row.created && Number.isSafeInteger(row.finished) && row.finished >= row.claimed;
+          const label = row.status === "succeeded" ? identityConfirmed ? "被控确认导入 · Stopped 新身份" : "结果需核查 · 新身份未确认" : Object.hasOwn(restoreStatuses, row.status) ? restoreStatuses[row.status] : "状态未知";
+          const review = row.status !== "uncertain" ? "" : boundedInt(row.reviewed, 1, 253402300799) ?
+            `<p class="note">root已记录人工核实，不等于导入成功。<small>记录时间 ${utcTime(row.reviewed)}（UTC）；本记录仍是结果未确认，不会自动重试。</small></p>` :
+            '<p class="note">待本机root核查，节点业务写已暂停。<small>请由被控宿主机 root 检查实际实例与导入任务状态后，执行 <code>sudo iaudit remote-restore-review</code> 记录人工核实。网页不能解除此暂停。</small></p>';
+          return `<article class="management-history-card"><div class="row"><b>${esc(row.node_name)} · ${esc(row.target)}</b><div class="spacer"></div>${badge(label, identityConfirmed ? "ok" : ["pending","claimed"].includes(row.status) ? "unknown" : "warn")}</div>
+            <small>恢复任务 ${esc(row.id)} · 来源备份 ${esc(row.source_job)}</small><small>来源 UUID ${esc(row.source_uuid)}</small>
+            <small>新实例 UUID：${validUUID(row.uuid) ? esc(row.uuid) : "尚未确认"}</small>
+            <small>创建 ${safeTime(row.created)} · 领取 ${safeTime(row.claimed)} · 结束 ${safeTime(row.finished)}</small>
+            ${row.error ? `<p class="error">${esc(row.error)}</p>` : ""}
+            ${review}
+            <small>${identityConfirmed ? "仅被控确认已导入为 Stopped 新实例；未验证应用、数据完整性或业务可用性。" : "排队、领取和未知状态均不代表导入成功；不会自动启动或自动重试。"}</small></article>`;
+        }).join("") || '<p class="empty">所选节点暂无保留恢复任务。</p>'}</div>
+        <div class="row management-actions">${button("返回第一页", "restoreHistoryRefresh", "", !query.before)}${button("更早任务", "restoreHistoryNext", data.next_before ?? "", data.next_before === null)}</div>`;
+    } catch (error) {
+      if (active()) panel.innerHTML = `<p class="error" role="alert">${esc(error.message)}</p>${button("重试当前查询", "restoreHistoryRetry")}`;
+    }
+  }
 
   async function openHealth() {
     if (!hasPermission("superuser")) throw Error("需要全权管理员权限。");
@@ -52,9 +462,9 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
       `<div class="management-filters"><label>节点<select id="backup-history-node">${opts([["", "全部当前节点"], ...nodes.map(n => [n.id, n.name])], historyQuery.node)}</select></label>
         <label>状态<select id="backup-history-status">${opts([["", "全部状态"], ...Object.entries(statuses)], historyQuery.status)}</select></label>
         <label>创建时间范围<select id="backup-history-hours">${opts([[24,"最近 24 小时"],[168,"最近 7 天"],[720,"最近 30 天"]], historyQuery.hours)}</select></label></div>
-      <div id="backup-history-scope"></div><div class="row management-actions">${button("刷新 / 返回第一页", "backupHistoryRefresh")}</div>
+      <div id="backup-history-scope"></div><div class="row management-actions">${button("刷新 / 返回第一页", "backupHistoryRefresh")}${button("恢复任务历史", "restoreHistory")}${button("计划备份", "backupPlans")}</div>
       <div id="backup-history-view"></div>
-      <small>历史按任务创建时间筛选，完成记录最多约保留 30 天，节点重绑/撤销会清除该节点任务；没有记录不等于从未备份。本页不会停机、重试备份、下载或恢复。</small>`, {readOnly:true});
+      <small>历史按任务创建时间筛选，完成记录最多约保留 30 天，节点重绑/撤销会清除该节点任务；没有记录不等于从未备份。查询不执行备份或恢复；仅成功回执详情可进入独立恢复确认。</small>`, {readOnly:true});
     await loadHistory();
   }
 
@@ -88,6 +498,47 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
 
   async function handleAction(action, id) {
     if (action === "systemHealth") { await openHealth(); return true; }
+    if (action.startsWith("backupPlan")) {
+      if (!hasPermission("backup")) throw Error("需要主控与容器备份权限。");
+      if (action === "backupPlans") {
+        const node = id ? nodeFor(Number(id)) : null;
+        if (id && !node) throw Error("节点已变更，请刷新后重试。");
+        await openPlans(node?.id ?? ($("#backup-history-view") ? historyQuery?.node : null) ?? null);
+      } else if (action === "backupPlanRefresh") await loadPlans();
+      else if (action === "backupPlanBack") await openPlans(planNode);
+      else if (action === "backupPlanCreate") {
+        if (canRead($("#backup-plan-view"))) openPlanForm();
+      } else if (["backupPlanEdit","backupPlanDisable","backupPlanDelete","backupPlanHistory"].includes(action)) {
+        const panel = $("#backup-plan-view"), index = Number(id);
+        if (!canRead(panel) || !Number.isSafeInteger(index) || index < 0) return true;
+        const plan = panel.rows?.[index];
+        if (!plan) return true;
+        if (action === "backupPlanHistory") await openHistory({node:plan.node,target:plan.target,uuid:plan.uuid});
+        else openPlanForm(plan, action === "backupPlanDisable" ? "disable" : action === "backupPlanDelete" ? "delete" : "update");
+      } else return false;
+      return true;
+    }
+    if (action.startsWith("restore") && action !== "restoreGuide") {
+      if (!hasPermission("backup")) throw Error("需要主控与容器备份权限。");
+      if (action === "restoreOpen") {
+        const panel = $("#backup-receipt-view");
+        if (canRead(panel)) await openRestore(panel.receipt);
+      } else if (action === "restoreHistory") {
+        const node = id ? nodeFor(Number(id)) : null;
+        if (id && !node) throw Error("节点已变更，请刷新后重试。");
+        await openRestoreHistory(node?.id ?? historyQuery?.node ?? null);
+      } else if (action === "restoreHistoryRefresh" || action === "restoreHistoryRetry") {
+        if (!restoreHistoryQuery || !$("#restore-history-view")) return true;
+        if (action === "restoreHistoryRefresh") restoreHistoryQuery.before = null;
+        await loadRestoreHistory();
+      } else if (action === "restoreHistoryNext") {
+        const before = Number(id);
+        if (!restoreHistoryQuery || !Number.isSafeInteger(before) || before < 1) return true;
+        restoreHistoryQuery.before = before;
+        await loadRestoreHistory();
+      } else return false;
+      return true;
+    }
     if (!action.startsWith("backupHistory") && action !== "instanceBackupHistory") return false;
     if (!hasPermission("backup")) throw Error("需要主控与容器备份权限。");
     if (action === "backupHistory") {
@@ -110,15 +561,29 @@ export function createManagementViews({api, showDetail, hasPermission, getState,
       const row = $("#backup-history-view")?.rows?.[Number(id)];
       if (!row) return true;
       if (action === "backupHistoryOnly") await openHistory({node:row.node, target:row.target, uuid:row.uuid});
-      else showDetail("备份任务回执", `${row.node_name} · ${row.target}`,
-        `${button("返回任务历史", "backupHistoryBack")}<p>实例 UUID：${esc(row.uuid)}</p><p>领取时间：${safeTime(row.claimed)}</p>${renderBackupSummary(row, {snapshotAt:$("#backup-history-view").snapshotAt})}
-        <p class="note">已领取不代表正在停机或上传；最近阶段观测仅为查询快照，窗口保留旧数据不保证实时连接。阶段时间线是可选的最终回执元数据，可能晚于任务终态送达。归档信息与阶段确认由被控报告，并非远端对象或可恢复性的独立验证。网页恢复尚未开放。</p>`, {readOnly:true});
+      else openReceipt(row, $("#backup-history-view").snapshotAt);
     } else if (action === "instanceBackupHistory") return false; // The owning page resolves the live instance identity.
     else return false;
     return true;
   }
 
   function handleChange(event) {
+    if (event.target.id === "backup-plan-node") {
+      if (!canRead($("#backup-plan-view"))) return true;
+      const value = event.target.value, node = value ? nodeFor(Number(value)) : null;
+      if (value && !node) return true;
+      planNode = node?.id ?? null;
+      void loadPlans();
+      return true;
+    }
+    if (event.target.id === "restore-history-node") {
+      if (!$("#restore-history-view") || !restoreHistoryQuery || !hasPermission("backup")) return true;
+      const node = event.target.value ? nodeFor(Number(event.target.value)) : null;
+      if (event.target.value && !node) return true;
+      Object.assign(restoreHistoryQuery, {node:node?.id ?? null, before:null});
+      void loadRestoreHistory();
+      return true;
+    }
     if (!event.target.id.startsWith("backup-history-")) return false;
     if (!$("#backup-history-view") || !historyQuery || !hasPermission("backup")) return true;
     const {id, value} = event.target;

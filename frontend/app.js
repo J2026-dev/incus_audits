@@ -107,10 +107,14 @@ const SUPERUSER = "superuser";
 const actionPermissions = {
   pair: "nodes", cancelPair: "nodes", rebind: "nodes", rename: "nodes", interval: "nodes", revoke: "nodes",
   nodeMaintenance: "nodes", instanceMaintenance: "nodes", instanceMeta: "nodes",
-  ack: "alerts", review: "audit", loadEvidence: "audit",
+  ack: "alerts", review: "audit", riskAudit: "audit", loadEvidence: "audit",
   containerControl: "control", abusePolicy: "control",
   backup: "backup", remoteBackup: "backup", refreshRemoteBackup: "backup", restoreGuide: "backup",
   backupHistory: "backup", instanceBackupHistory: "backup", systemHealth: SUPERUSER,
+  restoreOpen: "backup", restoreHistory: "backup", restoreHistoryRefresh: "backup",
+  restoreHistoryRetry: "backup", restoreHistoryNext: "backup",
+  backupPlans: "backup", backupPlanRefresh: "backup", backupPlanBack: "backup", backupPlanCreate: "backup",
+  backupPlanEdit: "backup", backupPlanDisable: "backup", backupPlanDelete: "backup", backupPlanHistory: "backup",
   purge: "data", policyPage: "settings",
   loadAI: SUPERUSER, integration: SUPERUSER, disableIntegration: SUPERUSER,
   operations: SUPERUSER, administrators: SUPERUSER, createAdministrator: SUPERUSER, editAdministrator: SUPERUSER, deleteAdministrator: SUPERUSER,
@@ -264,6 +268,7 @@ async function refresh() {
     if (id !== seq) return;
     if (state) {
       dashboardReady = false;
+      document.querySelectorAll("[data-action=riskAudit]").forEach(b => { b.disabled = true; b.title = "主控连接中断，请刷新后重试。"; b.setAttribute("aria-disabled", "true"); });
       document.querySelectorAll("[data-action=containerControl], [data-action=abusePolicy], [data-action=nodeMaintenance], [data-action=instanceMaintenance], [data-action=instanceMeta]").forEach(b => { b.disabled = true; b.title = "主控连接中断"; });
       if ($("[data-abuse-local]")) $("[data-abuse-local]").textContent = "数据过期，本机能力待核实";
       if ($("[data-abuse-health]")) $("[data-abuse-health]").textContent = "待核实";
@@ -1971,7 +1976,7 @@ function agents() {
     <div class="row agent-heading"><div><b>验证 Agent 连接</b><small>以最近认证上报为准。Agent 0.4.0 起失败后每 30 秒重试，成功后恢复原周期。</small></div><div class="spacer"></div>${btn("采集周期", "interval", n.id)}${btn("验证连接", "verify", n.id, "primary")}</div>
     </section>` : "";
   return title("被控主动上报，主控不在宿主机执行远程命令。", btn(icon("plus") + "添加节点", "pair", "", "primary")) + summary + (n ? incusStorage(n) + abusePanel(n) : "") +
-    (n && hasPermission("backup") ? `<section class="card row management-actions"><div><h2>容器备份任务</h2><small>按节点、实例身份、状态和创建时间查看保留任务及回执。</small></div><div class="spacer"></div>${btn("备份任务历史", "backupHistory", n.id)}</section>` : "") +
+    (n && hasPermission("backup") ? `<section class="card row management-actions"><div><h2>容器备份任务</h2><small>按节点、实例身份、状态和创建时间查看保留任务及回执。</small></div><div class="spacer"></div>${btn("计划备份", "backupPlans", n.id)}${btn("备份任务历史", "backupHistory", n.id)}</section>` : "") +
     `${hasPermission("nodes") ? `<div class="agent-steps">
       <section class="card"><small class="step">01 · 安装或重新绑定</small><h2>在被控宿主机执行</h2>
       <p>以 root 运行安装向导，选择原生或 Docker 模式。到达配对提示后再生成一次性配对码。</p>
@@ -1993,10 +1998,64 @@ function matchingEvents() {
     (!eventNode || String(e.node) === eventNode) && (!q || [e.id,e.target,e.host,e.detail,alertKinds[e.kind]].join(" ").toLowerCase().includes(q)) &&
     (!phase || phase === (e.end_reason === "disabled" ? "disabled" : e.end_reason === "identity_changed" ? "identity_changed" : e.ended ? "closed" : e.ack ? "acked" : "active")));
 }
+// Events are historical evidence. Never resolve an old target name to a new UUID.
+// Nullable identity fields on legacy events deliberately disable this shortcut.
+function riskAuditReason(e, dashboard = state, ready = dashboardReady) {
+  if (!hasPermission("audit", dashboard)) return "需要 AI 审计与进程证据权限。";
+  if (!ready) return "主控连接中断或状态未更新，请刷新后重试。";
+  if (dashboard?.demo) return "演示模式不执行 AI 审计。";
+  if (!e || !Number.isSafeInteger(e.id) || e.id <= 0) return "风险事件已不存在，请刷新后重试。";
+  if (!e.target) return "宿主机事件没有对应的容器审计对象。";
+  if (typeof e.uuid !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(e.uuid) ||
+      e.uuid === "00000000-0000-0000-0000-000000000000" || typeof e.node_revision !== "string" || !e.node_revision)
+    return "历史事件缺少实例 UUID 或节点版本证据，不能按同名实例发起审计；请到节点与实例重新选择并确认当前对象。";
+  const n = dashboard?.nodes?.find(n => n.id === e.node);
+  if (!n) return "事件所属节点已移除或尚未重新上报。";
+  if (n.revision !== e.node_revision) return "事件所属节点版本已变化，请重新选择并确认当前实例。";
+  if (!n.online) return "节点离线，暂时不能审计该容器。";
+  const matching = n.instances.filter(r => target(r) === e.target && r.uuid === e.uuid);
+  if (matching.length !== 1 || n.instances.filter(r => r.uuid === e.uuid).length !== 1)
+    return "事件实例身份已变化、缺失或不唯一，不会审计同名新容器。";
+  if (matching[0].status !== "Running") return "容器当前未运行，请核对实例状态后再审计。";
+  if (dashboard.services?.ai !== true) return "主控 AI 尚未启用或配置，请由管理员完成模型配置。";
+  return "";
+}
+function riskAuditButton(e) {
+  const reason = riskAuditReason(e);
+  return `<button type="button" data-action="riskAudit" data-id="${esc(e.id)}" title="${esc(reason || "选择审计范围和提示词，确认后才执行 AI 审计。")}" ${reason ? `disabled aria-disabled="true" aria-label="${esc("AI 审计不可用：" + reason)}"` : ""}>AI 审计</button>`;
+}
+function riskAuditMatches(e, binding) {
+  return e?.id === binding.event && e.node === binding.id && e.target === binding.target &&
+    e.uuid === binding.uuid && e.node_revision === binding.node_revision;
+}
+async function openRiskAudit(id) {
+  const e = state.events?.find(e => e.id === +id), reason = riskAuditReason(e);
+  if (reason) throw Error(reason);
+  const binding = Object.freeze({event:e.id, id:e.node, target:e.target, uuid:e.uuid, node_revision:e.node_revision});
+  show('<h2>核对风险审计对象</h2><p data-risk-audit-check role="status">正在核对当前事件、实例身份与审计权限；尚未提交审计。</p>');
+  const panel = $("[data-risk-audit-check]"), username = state.administrator?.username;
+  const active = () => modal.open && panel.isConnected && state && state.administrator?.username === username;
+  try {
+    const fresh = await api("dashboard");
+    if (!active()) return;
+    const event = fresh.events?.find(e => e.id === binding.event);
+    const reason = riskAuditReason(event, fresh, true);
+    if (reason) throw Error(reason);
+    if (!riskAuditMatches(event, binding)) throw Error("风险事件身份已变化，请刷新后重新确认，不会改用其他实例。");
+    state = fresh;
+    dashboardReady = true;
+    review("", binding);
+  } catch (err) {
+    if (active()) {
+      panel.textContent = "未打开审计配置，也未提交审计。";
+      failure(err);
+    }
+  }
+}
 function eventRows(rows) {
   return rows.map(e => `<article class="risk-row"><div class="risk-top">${tag(e.severity,e.severity === "高风险" ? "red" : "warn")}<b>${esc(alertKinds[e.kind] || e.kind)}</b><span class="spacer"></span><small>#${esc(e.id)}</small></div>
     <div class="risk-target"><strong>${esc(e.host)}</strong><span>${esc(e.target || "宿主机")}</span></div><p>${esc(e.detail)}</p>
-    <div class="risk-foot"><small>首次 ${date(e.first)} · 最近 ${date(e.last)} · 累计 ${unit(e.hits)} 次${e.ended ? (e.end_reason === "disabled" ? " · 停用于 " : e.end_reason === "identity_changed" ? " · 身份变化结束于 " : " · 恢复于 ") + date(e.ended) : ""}</small><div class="risk-actions">${e.target ? btn("网络历史","history",e.id) : ""}${e.ended ? tag(e.end_reason === "disabled" ? "告警已停用" : e.end_reason === "identity_changed" ? "身份变化 · 未证实恢复" : "已恢复","gray") : e.ack ? tag("已确认") : btn("确认事件","ack",e.id)}</div></div></article>`).join("") || empty("没有符合条件的风险事件");
+    <div class="risk-foot"><small>首次 ${date(e.first)} · 最近 ${date(e.last)} · 累计 ${unit(e.hits)} 次${e.ended ? (e.end_reason === "disabled" ? " · 停用于 " : e.end_reason === "identity_changed" ? " · 身份变化结束于 " : " · 恢复于 ") + date(e.ended) : ""}</small><div class="risk-actions">${riskAuditButton(e)}${e.target ? btn("网络历史","history",e.id) : ""}${e.ended ? tag(e.end_reason === "disabled" ? "告警已停用" : e.end_reason === "identity_changed" ? "身份变化 · 未证实恢复" : "已恢复","gray") : e.ack ? tag("已确认") : btn("确认事件","ack",e.id)}</div></div></article>`).join("") || empty("没有符合条件的风险事件");
 }
 function events() {
   const rows = matchingEvents(), nodes = {"":"全部节点"};
@@ -2023,16 +2082,21 @@ function targets() {
   })) : []);
 }
 const processPrivacy = "进程审计仅向配置的模型发送进程名、可执行文件 basename、PID、已脱敏的端口与连接统计和规则标记；不发送原始参数、路径、IP、环境变量或业务文件。";
-function review(i) {
-  const list = targets();
+function review(i, riskBinding = null) {
+  if (riskBinding) {
+    const e = state.events?.find(e => e.id === riskBinding.event), reason = riskAuditReason(e);
+    if (reason || !riskAuditMatches(e, riskBinding)) throw Error(reason || "风险事件身份已变化，请重新确认。");
+  }
+  const list = targets().filter(t => !riskBinding || t.id === riskBinding.id && t.target === riskBinding.target &&
+    t.uuid === riskBinding.uuid && t.revision === riskBinding.node_revision);
   if (!list.length) {
     modal.close();
     toast("暂无正在运行的在线容器");
     return;
   }
-  const pre = i === "" ? Math.max(0, list.findIndex(t => !t.reason)) : list.findIndex(t => t.id === node().id && t.target === target(node().instances[i]));
+  const pre = riskBinding ? 0 : i === "" ? Math.max(0, list.findIndex(t => !t.reason)) : list.findIndex(t => t.id === node().id && t.target === target(node().instances[i]));
   const presets = Array.isArray(state.audit_presets) && state.audit_presets.length ? state.audit_presets : [{id:"comprehensive",label:"综合审计",description:"全面复核常见风险。"}];
-  show(head("新建审计") + `<form id="review"><label>审计对象<select name="index">${options(list.map(x => x.label), String(Math.max(0, pre)))}</select></label>
+  show(head("新建审计") + `<form id="review">${riskBinding ? `<p class="note">来自风险事件 #${esc(riskBinding.event)} · ${esc(riskBinding.target)}。仅审计该身份的当前容器，不重演历史现场；请选择范围和提示词并确认。</p>` : ""}<label>审计对象<select name="index">${options(list.map(x => x.label), String(Math.max(0, pre)))}</select></label>
     <label>分析范围<select name="level">${options(levels, "process")}</select></label>
     <label>审计重点 / 提示词<select name="preset">${options(Object.fromEntries(presets.map(p => [p.id,p.label])), "comprehensive")}</select></label>
     <div class="audit-focus"><b id="preset-title"></b><small id="preset-description"></small><details><summary>查看本次预设提示词</summary><p id="preset-prompt"></p></details></div>
@@ -2042,18 +2106,20 @@ function review(i) {
   const f = $("#review");
   f.auditTargets = list;
   f.auditPresets = presets;
+  f.riskAuditBinding = riskBinding;
   const update = () => {
     const t = list[+f.elements.index.value], process = f.elements.level.value === "process";
-    const reason = !dashboardReady ? "主控状态未更新，请刷新后重试。" : t.reason;
+    const eventReason = riskBinding ? riskAuditReason(state.events?.find(e => e.id === riskBinding.event)) : "";
+    const reason = eventReason || (!dashboardReady ? "主控状态未更新，请刷新后重试。" : t.reason);
     const preset = presets.find(p => p.id === f.elements.preset.value) || presets[0];
     f.querySelector("#preset-title").textContent = preset.label;
     f.querySelector("#preset-description").textContent = preset.description;
     f.querySelector("#preset-prompt").textContent = preset.prompt || preset.description;
     const info = f.querySelector("#review-capability"), b = f.querySelector('button[type="submit"]');
-    info.innerHTML = process ? reason ? `${esc(reason)}<br>请在被控本机执行 <code>sudo iaudit update</code> 更新 Agent，再按需执行 <code>sudo iaudit inspection-enable</code> 授权并等待上报。也可手动选择指标快照；不会自动降级。` : "支持进程取证 · 将先采集一次新快照，成功后才提交 AI 审计。" : "指标审计复用现有采样，不发起进程取证。";
+    info.innerHTML = eventReason ? esc(eventReason) : process ? reason ? `${esc(reason)}<br>请在被控本机执行 <code>sudo iaudit update</code> 更新 Agent，再按需执行 <code>sudo iaudit inspection-enable</code> 授权并等待上报。也可手动选择指标快照；不会自动降级。` : "支持进程取证 · 将先采集一次新快照，成功后才提交 AI 审计。" : "指标审计复用现有采样，不发起进程取证。";
     info.classList.toggle("inspection-unavailable", process && !!reason);
     f.querySelector("#review-privacy").textContent = process ? processPrivacy : "仅向已配置的模型发送数值指标与统计摘要，不发送名称、IP、文件或命令。";
-    if (b) { b.disabled = process && !!reason; b.textContent = process ? "采集并生成报告" : "生成报告"; }
+    if (b) { b.disabled = !!eventReason || process && !!reason; b.textContent = process ? "采集并生成报告" : "生成报告"; }
     f.querySelector(".inspection-progress").hidden = true;
     $("#modal .error").hidden = true;
   };
@@ -2082,18 +2148,37 @@ async function submitReview(f) {
   error.hidden = true;
   try {
     const payload = { id: t.id, target: t.target, level };
+    const riskBinding = f.riskAuditBinding;
+    let riskFresh;
+    const checkRisk = async () => {
+      const fresh = await api("dashboard");
+      if (!active()) return null;
+      const e = fresh.events?.find(e => e.id === riskBinding.event), reason = riskAuditReason(e, fresh, true);
+      if (reason || !riskAuditMatches(e, riskBinding)) throw Error(reason || "风险事件身份已变化，不会改用其他实例。");
+      if (t.id !== riskBinding.id || t.target !== riskBinding.target || t.uuid !== riskBinding.uuid || t.revision !== riskBinding.node_revision)
+        throw Error("审计对象与风险事件身份不匹配，未提交审计。");
+      return fresh;
+    };
+    if (riskBinding) {
+      paint("正在复核风险事件与当前容器", "提交前重新核对权限、节点版本和 UUID；不会按名称切换目标。", "waiting");
+      riskFresh = await checkRisk();
+      if (!riskFresh) return;
+      payload.event = riskBinding.event;
+      payload.uuid = riskBinding.uuid;
+    }
     if (state.audit_presets?.length) payload.preset = f.elements.preset.value;
     if (level === "process") {
       if (t.reason || !dashboardReady) throw Error(t.reason || "主控状态未更新");
       paint("正在核对实例身份与取证授权", "关闭窗口将停止浏览器等待流程，不会撤销已下发的采集请求。", "waiting");
-      const fresh = await api("dashboard");
+      const fresh = riskFresh || await api("dashboard");
       if (!active()) return;
       const n = fresh.nodes.find(x => x.id === t.id), r = n?.instances.find(x => target(x) === t.target && x.uuid === t.uuid);
       if (!n || !r) throw Error("实例身份已变化，请关闭后重新选择目标。");
       const reason = inspectionReason(n, r, fresh);
       if (reason) throw Error(reason + " 请尝试 sudo iaudit update / sudo iaudit inspection-enable 后重新上报。");
       paint("正在创建进程取证请求", "等待 Agent 确认…", "waiting");
-      job = await postNodeAction(f, "inspection", { id: t.id, target: t.target, uuid: t.uuid }, t.revision);
+      job = await postNodeAction(f, "inspection", { id: t.id, target: t.target, uuid: t.uuid,
+        ...(riskBinding ? {event:riskBinding.event} : {}) }, t.revision);
       if (!active()) return;
       if (typeof job.id !== "string" || !job.id) throw Error("主控未返回有效的取证请求 ID。" );
       const jobId = job.id, started = Date.now();
@@ -2114,9 +2199,11 @@ async function submitReview(f) {
       payload.inspection = jobId;
     }
     if (!active()) return;
+    if (riskBinding && level === "process" && !await checkRisk()) return;
     analyzing = true;
     paint(level === "process" ? "进程采集成功 · 正在生成 AI 报告" : "正在生成指标审计报告", "请等待模型响应。关闭窗口不会取消已提交的报告生成。", "waiting");
-    await api("audit", payload);
+    if (riskBinding) await postNodeAction(f, "audit", payload, riskBinding.node_revision);
+    else await api("audit", payload);
     if (!active()) return;
     go("audit");
     modal.close();
@@ -2629,7 +2716,7 @@ function settings() {
     `<section class="card preferences"><label class="row"><b>深色模式</b><input type="checkbox" role="switch" id="night" ${document.documentElement.dataset.theme === "dark" ? "checked" : ""}></label><label class="row"><div><b>自动刷新</b><small>每 5 秒更新页面，不改变节点采样周期</small></div><input type="checkbox" role="switch" id="auto" ${localStorage.pause === "yes" ? "" : "checked"}></label></section>` +
     (full ? `<section class="card row administrator-toolbar"><div><h2>管理员账号</h2><small>添加、删除管理员，或编辑权限和重置密码。</small></div><div class="spacer"></div>${btn("管理账号", "administrators", "", "primary")}</section>` : "") +
     (full ? `<section class="card row management-actions"><div><h2>系统健康中心</h2><small>主控、数据库、队列、GeoDB、集成配置与归档状态的只读检查。</small></div><div class="spacer"></div>${btn("查看健康快照", "systemHealth")}</section>` : "") +
-    (hasPermission("backup") ? `<section class="card row management-actions"><div><h2>容器备份任务历史</h2><small>与审计数据库备份分开；查询不执行备份或恢复。</small></div><div class="spacer"></div>${btn("查看任务历史", "backupHistory")}</section>` : "") +
+    (hasPermission("backup") ? `<section class="card row management-actions"><div><h2>容器备份任务历史</h2><small>与审计数据库备份分开；查询不执行备份或恢复。</small></div><div class="spacer"></div>${btn("计划备份", "backupPlans")}${btn("查看任务历史", "backupHistory")}</section>` : "") +
     (hasPermission("settings") ? systemSettings(c) : "") +
     (full ? integrationSettings(c) : "") + dataSettings(c) +
     `<section class="card"><div class="row operations-toolbar"><h2>最近操作</h2><div class="spacer"></div>${btn("统一操作记录", "operations")}</div>${state.logs.map((r) => `<div class="line row"><small>${date(r.ts)}</small>${esc(r.action)}</div>`).join("") || empty("暂无操作记录")}</section>`;
@@ -2641,6 +2728,7 @@ const operationActions = new Map([
   ["node/rename", "重命名节点"], ["node/interval", "修改采集周期"], ["node/revoke", "撤销节点"],
   ["maintenance", "修改维护暂停"], ["instance-meta", "编辑实例标签与备注"], ["abuse/policy", "修改自动处置策略"],
   ["control/ban", "请求封禁"], ["control/unban", "请求解封"], ["backup/request", "请求容器备份"],
+  ["backup/scheduled", "计划自动触发容器备份"], ["backup/schedule", "配置计划备份"], ["restore/request", "请求恢复到新实例"],
   ["inspection", "请求进程取证"], ["ack", "确认事件"], ["settings", "修改系统设置"],
   ["purge", "清理数据"], ["integrations", "操作外部服务配置"],
   ["administrators/create", "添加管理员"], ["administrators/update", "修改管理员"], ["administrators/delete", "删除管理员"],
@@ -2660,6 +2748,15 @@ const operationJobStatuses = new Map([
 const operationValue = value => value == null || value === "" ? "—" : esc(value);
 const operationTime = value => value === 0 ? "—" : Number.isFinite(value) ? esc(date(value)) : operationValue(value);
 const operationBadge = (labels, value) => value == null || value === "" ? "—" : tag(...(labels.get(value) || [value, "gray"]));
+function operationSchedule(record) {
+  if (record.action !== "backup/scheduled") return "";
+  const source = record.schedule;
+  const uuid = value => typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
+  if (!source || !uuid(source.plan) || !uuid(source.uuid) || !Number.isSafeInteger(source.slot) || source.slot < 0 || source.slot > 253402300799)
+    return '<small>计划来源信息未提供或不完整；不能推断触发计划。</small>';
+  return `<small>来源计划：${esc(source.plan)}</small><small>绑定实例 UUID：${esc(source.uuid)}</small>
+    <small>触发时段 UTC：${esc(new Date(source.slot * 1000).toISOString().replace(".000Z", "Z"))}</small>`;
+}
 function operationTable(records) {
   if (!records.length) return empty("暂无统一操作记录");
   return `<div class="scroll" tabindex="0" role="region" aria-label="操作记录表格，可横向滚动"><table class="operations-table">
@@ -2669,7 +2766,7 @@ function operationTable(records) {
       const jobHint = r.status === "expired" ? "过期不代表未执行，请核对实际结果。" :
         ["uncertain", "unknown"].includes(r.status) ? "请在节点上人工核对。" : "";
       return `<tr><td>${operationTime(r.ts)}${r.id != null ? `<small>记录 #${esc(r.id)}</small>` : ""}</td>
-        <td>${operationValue(r.actor)}</td><td>${action ? `${esc(action)}<small>${esc(r.action)}</small>` : operationValue(r.action)}</td>
+        <td>${operationValue(r.actor)}</td><td>${action ? `${esc(action)}<small>${esc(r.action)}</small>` : operationValue(r.action)}${operationSchedule(r)}</td>
         <td>${operationValue(r.node_name || (r.node == null ? null : "#" + r.node))}${r.target != null ? `<small>目标：${operationValue(r.target)}</small>` : ""}</td>
         <td>${operationBadge(operationOutcomes, r.outcome)}</td>
         <td>${operationBadge(operationJobStatuses, r.status)}${jobHint ? `<small>${esc(jobHint)}</small>` : ""}${r.job != null ? `<small>作业：${operationValue(r.job)}</small>` : ""}</td>
@@ -2680,7 +2777,7 @@ async function loadOperations() {
   if (!hasPermission(SUPERUSER)) return;
   if (!$("#operation-records")) {
     showDetail("统一操作记录", "请求结果与 Agent 作业现态独立显示；排队、下发或领取不代表执行成功。",
-      `${btn(icon("refresh", 15) + " 刷新记录", "operations")}<div id="operation-records"></div>`, {readOnly: true});
+      `${btn(icon("refresh", 15) + " 刷新记录", "operations")}<small>统一操作记录独立保留 90 天，此处最多显示最近 100 条；计划删除不删除操作记录。操作者列为当次记录的账号，计划来源为历史标识，不代表计划目前仍启用或存在。</small><div id="operation-records"></div>`, {readOnly: true});
   }
   const panel = $("#operation-records"), button = $("#modal [data-action=operations]");
   const active = () => modal.open && panel.isConnected && hasPermission(SUPERUSER);
@@ -2838,6 +2935,7 @@ document.addEventListener("click", async (e) => {
   if (!b || b.disabled) return;
   if (b.matches("tr") && window.getSelection().toString()) return;
   const { action, id } = b.dataset;
+  if (action === "riskAudit") { e.preventDefault(); e.stopPropagation(); }
   if (!state) return;
   const n = state.nodes.find((n) => n.id === +id);
   try {
@@ -2942,6 +3040,9 @@ document.addEventListener("click", async (e) => {
       }
       case "history":
         eventHistory(+id);
+        return;
+      case "riskAudit":
+        await openRiskAudit(id);
         return;
       case "detail":
         detail(+id);

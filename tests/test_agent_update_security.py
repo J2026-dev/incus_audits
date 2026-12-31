@@ -489,6 +489,15 @@ class PipelineAcceptance(Isolated):
         self.source.assert_not_called()
         self.assert_no_install()
 
+    def test_unresolved_restore_fuse_defers_without_fetch_or_clearing_it(self):
+        fuse = update.CONF / 'remote-restore-pending.json'
+        fuse.write_text('{"phase":"claim"}', encoding='utf-8')
+        self.assertEqual(update.run_once(), 0)
+        self.assertEqual(self.saved_state['status'], 'deferred_busy')
+        self.source.assert_not_called()
+        self.assertEqual(fuse.read_text(encoding='utf-8'), '{"phase":"claim"}')
+        self.assert_no_install()
+
     def test_stopped_or_unknown_service_defers_before_fetch(self):
         for error in (update.UpdateError('agent_not_running'), OSError('synthetic failure'),
                       subprocess.TimeoutExpired('synthetic-only', 1)):

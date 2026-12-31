@@ -14,7 +14,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from . import integrations, inspection, process_analysis, store as s
+from . import integrations, inspection, process_analysis, backup_schedules, store as s
 from .database import dump_postgres
 from . import notify
 
@@ -484,9 +484,12 @@ class Services:
             preset = data.get('preset', presets.DEFAULT)
             label, _, _ = presets.select(preset)
             required = {'id', 'target', 'level'} | ({'inspection'} if level == 'process' else set())
-            s.require(set(data) - {'preset'} == required, '审计请求字段无效或缺少本次取证任务')
+            from . import risk_audit
+            extras = {'preset'} | (risk_audit.FIELDS if 'event' in data else set())
+            s.require(set(data) - extras == required, '审计请求字段无效或缺少本次取证任务')
             captured = None
             with s.connect(self.path) as db:
+                risk_audit.validate(db, data)
                 host, payload = evidence(db, data['id'], target, level, self.geo)
                 if level == 'process':
                     captured = process_analysis.derived_evidence(inspection.for_analysis(
@@ -665,7 +668,9 @@ class Services:
                         # A restored snapshot must never replay queued container operations.
                         for table in ('commands', 'inspection_jobs', 'abuse_observations',
                                       'backup_latest', 'maintenance_holds',
-                                      'remote_backup_jobs', 'remote_backup_workers'):
+                                       'remote_backup_jobs', 'remote_backup_workers',
+                                       'remote_restore_jobs', 'remote_restore_workers',
+                                       'backup_schedules', 'backup_schedule_slots'):
                             if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                                 dest.execute('DELETE FROM ' + table)
                         if dest.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='abuse_policies'").fetchone():
@@ -814,6 +819,7 @@ class Services:
     def tick(self):
         with s.connect(self.path, True) as db:
             s.maintain(db)
+            backup_schedules.tick(db, s.now())
             cfg = s.settings(db)
         if self.enabled['dav'] and cfg['backup_hours'] and s.now() >= max(
                 cfg.get('backup_ts', 0) + cfg['backup_hours'] * 3600, cfg.get('attempt', 0) + 900):

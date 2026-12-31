@@ -1440,6 +1440,17 @@ dialog:has(.detail-scroll) {
 .management-health-nodes { min-width: 620px; }
 .management-health-nodes td { white-space: normal; overflow-wrap: anywhere; }
 .management-history-list { display: grid; gap: 10px; margin-block: 12px; }
+.management-restore-form { display: grid; gap: 10px; min-width: 0; overflow-wrap: anywhere; }
+.management-restore-summary, .management-restore-target { display: grid; gap: 4px; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
+.management-restore-form > label:not(.remote-backup-consent) { display: grid; gap: 5px; min-width: 0; }
+.management-restore-form input:not([type="checkbox"]) { width: 100%; min-width: 0; }
+.management-restore-form .remote-backup-consent { display: grid; gap: 9px; }
+.management-restore-target output { color: var(--ink); font-weight: 600; }
+.management-plan-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; min-width: 0; }
+.management-plan-fields label { display: grid; gap: 5px; min-width: 0; }
+.management-plan-fields input, .management-plan-fields select { width: 100%; }
+.management-plan-slot { padding-block: 6px; border-block: 1px solid var(--line); min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 390px) { .management-plan-fields { grid-template-columns: minmax(0,1fr); } }
 @media (max-width: 650px) { .management-health-grid { grid-template-columns: minmax(0, 1fr); } }
 .instance-display-toolbar { margin-block: 10px; }
 .instance-column-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; border: 1px solid var(--line); border-radius: 8px; padding: 12px; min-width: 0; }

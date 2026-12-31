@@ -12,10 +12,16 @@ class PreviewModules(unittest.TestCase):
     def test_installer_copies_complete_frontend_dependency_set(self):
         frontend = preview.ROOT / 'frontend'
         installer = (preview.ROOT / 'deploy/install.sh').read_text(encoding='utf-8')
-        declarations = re.findall(r'install -m 644 frontend/\{([^}]+)\} "\$base/frontend/"', installer)
+        declarations = re.findall(r'install -m 644 frontend/\{([^}]+)\} "\$base/frontend-source/"', installer)
         self.assertEqual(len(declarations), 1, 'Review frontend copy contract when changing installer syntax')
         copied = set(declarations[0].split(','))
         self.assertTrue({'index.html', 'style.css', 'app.js'} <= copied)
+        self.assertIn('version.js', copied)
+        self.assertIn('install -m 644 tools/build_frontend.py "$base/tools/"', installer)
+        self.assertIn('--source "$base/frontend-source" --output "$base/frontend/.local/public"', installer)
+        self.assertIn('--source "$src/frontend" --output "$base/frontend/.local/public"', installer)
+        self.assertLess(installer.index('python3 -B tools/build_frontend.py --source'),
+                        installer.index('install -m 644 deploy/{Caddyfile,'))
         for name in copied:
             self.assertTrue((frontend / name).is_file(), name)
         for source in frontend.glob('*.js'):

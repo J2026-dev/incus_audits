@@ -90,6 +90,10 @@ lock_agent_install() {
     flock -n 9 || { echo '已有容器备份或授权维护任务，请等待完成后重试安装。' >&2; exit 1; }
     [[ /proc/$$/fd/9 -ef $lock ]] || { echo '维护锁路径已变化。' >&2; exit 1; }
     agent_locked=yes
+    if [[ -e $conf/remote-restore-pending.json || -L $conf/remote-restore-pending.json ]]; then
+        echo '存在未核实的容器恢复；请先执行 sudo iaudit remote-restore-review，未执行安装或升级。' >&2
+        exit 1
+    fi
 }
 unattended_failure() { echo '无人值守升级检查失败，未修改前置环境；请在本机检查现有 Agent 安装。' >&2; exit 1; }
 check_unattended_environment() {
@@ -182,15 +186,23 @@ if [[ $src != "$base" ]]; then
     install -m 644 deploy/{wizard.py,network.py,Dockerfile,agent.Dockerfile} "$base/deploy/"
     install -m 644 .dockerignore backup_status.py compose*.yaml "$base/"
     if [[ $mode == controller ]]; then
-        install -d -m 755 "$base/audit" "$base/frontend"
+        install -d -m 755 "$base/audit" "$base/frontend" "$base/frontend-source" "$base/tools"
         install -m 644 controller.py "$base/"
         install -m 644 audit/*.py "$base/audit/"
-        install -m 644 frontend/{index.html,style.css,app.js,api.js,management.js,preferences.js} "$base/frontend/"
+        # Sources are not the served tree: do not mutate the old release during
+        # migration or copying. Build before replacing the deployed Caddy config.
+        install -m 644 frontend/{index.html,style.css,app.js,api.js,management.js,preferences.js,version.js} "$base/frontend-source/"
+        install -m 644 tools/build_frontend.py "$base/tools/"
+        python3 -B tools/build_frontend.py --source "$base/frontend-source" --output "$base/frontend/.local/public"
         install -m 644 deploy/{Caddyfile,Caddyfile.cloudflare,init-db.sh} "$base/deploy/"
     else
-        install -m 644 agent.py agent_inspection.py agent_storage.py agent_storage_meta.py agent_backup.py agent_backup_cli.py remote_backup_worker.py agent_update.py "$base/"
-        install -m 644 deploy/incus-audits-agent.service deploy/incus-audits-{storage-meta,remote-backup,agent-update}.{service,timer} "$base/deploy/"
+        install -m 644 agent.py agent_inspection.py agent_storage.py agent_storage_meta.py agent_backup.py agent_backup_cli.py remote_backup_worker.py agent_restore.py remote_restore_worker.py agent_update.py "$base/"
+        install -m 644 deploy/incus-audits-agent.service deploy/incus-audits-{storage-meta,remote-backup,remote-restore,agent-update}.{service,timer} "$base/deploy/"
     fi
+fi
+# In-place installs still build first; raw sources are never served by Caddy.
+if [[ $mode == controller && $src == "$base" ]]; then
+    python3 -B tools/build_frontend.py --source "$src/frontend" --output "$base/frontend/.local/public"
 fi
 cd "$base"
 if [[ $mode != controller ]]; then
@@ -198,6 +210,8 @@ if [[ $mode != controller ]]; then
     if [[ $unattended == no ]]; then printf 'IA_INCUS_SOCKET=%s\n' "$IA_INCUS_SOCKET" > "$conf/agent-socket.env"; fi
     # Both sampler modes use the same host worker. Installing units does not arm it.
     install -m 644 deploy/incus-audits-remote-backup.{service,timer} /etc/systemd/system/
+    # Restores require a separate host grant; installing never authorizes them.
+    install -m 644 deploy/incus-audits-remote-restore.{service,timer} /etc/systemd/system/
     # Consent and timer enablement belong to agent_update.py, never to upgrade.
     install -m 644 deploy/incus-audits-agent-update.{service,timer} /etc/systemd/system/
     if [[ $mode == native ]]; then
@@ -277,6 +291,8 @@ if [[ $offer_remote_backup == yes && -t 0 && -t 1 ]]; then
 fi
 if [[ $mode == controller ]]; then
     python3 -B -m deploy.network summary "$conf"
+elif [[ $unattended == no ]]; then
+    echo '网页恢复默认关闭，需独立隔离项目和存储池；请阅读 README 并执行 sudo iaudit remote-restore-enable。'
 fi
 if [[ -n $installed_revision ]]; then
     # Replace atomically, without following a pre-existing marker symlink.

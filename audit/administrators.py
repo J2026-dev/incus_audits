@@ -129,9 +129,14 @@ def change(db, prepared):
             'SELECT 1 FROM administrators WHERE superuser=1 AND id<>? LIMIT 1', (existing['id'],)).fetchone():
         raise ValueError('必须保留至少一个拥有全部权限的管理员')
     if action == 'delete':
+        from . import backup_schedules
+        backup_schedules.clear_owner(db, existing['id'])
         db.execute('DELETE FROM administrators WHERE id=?', (existing['id'],))
         return '删除管理员', name
     if encoded or bool(existing['superuser']) != full or json.loads(existing['permissions']) != grants:
+        if not full and 'backup' not in grants:
+            from . import backup_schedules
+            backup_schedules.clear_owner(db, existing['id'])
         db.execute('UPDATE administrators SET password_hash=?,revision=?,superuser=?,permissions=? WHERE id=?',
                    (encoded or existing['password_hash'], secrets.token_hex(16), int(full), json.dumps(grants), existing['id']))
     return '更新管理员', name

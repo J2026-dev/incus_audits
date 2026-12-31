@@ -25,6 +25,15 @@ class BackupCLI(unittest.TestCase):
             'https://example.invalid/container', 'user', 'private-test-credential'), enabled=True)
         self.target = ('default', 'qa', '11111111-1111-4111-8111-111111111111')
 
+    def test_unresolved_restore_fuse_blocks_manual_backup_before_config_or_input(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(cli, 'CONF', Path(root)), \
+                mock.patch.object(cli, 'load_config') as read, mock.patch('builtins.input') as ask:
+            (Path(root) / 'remote-restore-pending.json').write_text('{}', encoding='utf-8')
+            with self.assertRaisesRegex(BackupError, 'restore_requires_local_review'):
+                cli.run(*self.target)
+            read.assert_not_called()
+            ask.assert_not_called()
+
     def execute(self, args, control, reply):
         with mock.patch.object(cli, 'load_config', return_value=self.config), \
              mock.patch.object(cli, 'control_disabled', side_effect=control), \

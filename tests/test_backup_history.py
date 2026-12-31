@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from audit import remote_backup as backup, store as s
+from audit import remote_backup as backup, remote_restore, backup_schedules, store as s
 from audit.database import connect, initialize
 
 
@@ -27,7 +27,7 @@ class BackupHistory(unittest.TestCase):
         clock = patch.object(s, 'now', side_effect=lambda: self.ts)
         clock.start()
         self.addCleanup(clock.stop)
-        initialize(self.path, s.SCHEMA + backup.SCHEMA)
+        initialize(self.path, s.SCHEMA + backup.SCHEMA + remote_restore.SCHEMA + backup_schedules.SCHEMA)
         with connect(self.path, True) as db:
             # Offline nodes and empty snapshots must still have queryable history.
             db.executemany('INSERT INTO nodes(id,name,hash) VALUES(?,?,?)',

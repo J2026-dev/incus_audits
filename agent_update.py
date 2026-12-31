@@ -37,9 +37,11 @@ TIMER = 'incus-audits-agent-update.timer'
 AGENT_UNIT = 'incus-audits-agent.service'
 UNIT_NAMES = (AGENT_UNIT, 'incus-audits-storage-meta.service', 'incus-audits-storage-meta.timer',
               'incus-audits-remote-backup.service', 'incus-audits-remote-backup.timer',
+              'incus-audits-remote-restore.service', 'incus-audits-remote-restore.timer',
               'incus-audits-agent-update.service', TIMER)
 CONFIG_NAMES = ('mode', 'source', 'sampler/agent.json', 'agent-socket.env', 'agent-dns.yaml',
                 'remote-backup.json', 'container-backup.json', 'storage-meta-disabled',
+                  'remote-restore.json', 'remote-restore-pending.json',
                 'agent-auto-update.json')
 SHA = re.compile(r'[0-9a-f]{40}')
 IMAGE = re.compile(r'sha256:[0-9a-f]{64}')
@@ -511,6 +513,12 @@ def run_once():
 
 def _run_locked(config):
     mode = _mode()
+    # A timed-out restore client may leave an Incus daemon operation running.
+    # Only a local operator can reconcile the durable fuse, never an updater.
+    fuse = CONF / 'remote-restore-pending.json'
+    if fuse.exists() or fuse.is_symlink():
+        record('deferred_busy')
+        return 0
     pair = agent.read_private_sampler_json(CONF / 'sampler' / 'agent.json', agent.PAIR_CONFIG_LIMIT)
     agent.pairing_fingerprint(pair)
     if not control_disabled(CONF / 'sampler' / 'agent.json'):

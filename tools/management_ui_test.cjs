@@ -17,7 +17,7 @@ const NOW = 2000000000;
 const UUID = '11111111-1111-4111-8111-111111111111';
 const OLD_UUID = '22222222-2222-4222-8222-222222222222';
 const XSS = '<img src=x onerror="globalThis.__xss=1">';
-const SOURCES = new Set(['index.html', 'style.css', 'api.js', 'app.js', 'management.js', 'preferences.js']);
+const SOURCES = new Set(['index.html', 'style.css', 'api.js', 'app.js', 'management.js', 'preferences.js', 'version.js']);
 const STATES = ['pending', 'claimed', 'succeeded', 'failed', 'uncertain', 'expired'];
 // In-memory test hook follows host_history_ui_test.cjs. It does not replace any
 // production implementation. Public settings/instance entry points run separately;
@@ -427,7 +427,8 @@ async function main() {
       await expect(p.locator('.remote-backup-timeline')).toContainText('不是实时阶段进度');
       await expect(p.locator('.remote-backup-timeline')).toContainText('上传确认不等于已验证可恢复');
       await expect(p.locator('.remote-backup-timeline')).toContainText('恢复原状态不等于当前仍在运行');
-      await expect(p.locator('dialog')).toContainText('网页恢复尚未开放');
+      await expect(p.locator('dialog [data-action=restoreOpen]')).toBeVisible();
+      await expect(p.locator('dialog')).toContainText('默认不启动');
       await expect(p.locator('dialog')).not.toContainText('完整阶段进度尚未提供');
       await receiptReadonly(h,baseline);
       result.assertions.push('All seven reported confirmations; overall result and recovery caveats retained; no new requests or timers');

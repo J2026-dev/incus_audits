@@ -1,0 +1,19 @@
+[Unit]
+Description=Incus Audits independent host quarantine restore worker
+After=network-online.target incus.service
+ConditionPathExists=/etc/incus-audits/remote-restore.json
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/incus-audits
+EnvironmentFile=/etc/incus-audits/agent-socket.env
+ExecStart=/usr/bin/python3 -B /opt/incus-audits/remote_restore_worker.py
+# Long import; timeouts belong to the engine. No automatic retries on failure.
+TimeoutStartSec=infinity
+KillMode=control-group
+UMask=0077
+# No logs from guest metadata, downloaded archives, credentials or CLI stderr.
+StandardOutput=null
+StandardError=null

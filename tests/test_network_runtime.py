@@ -24,6 +24,7 @@ import urllib.response
 from audit import auth
 from controller import Controller
 from deploy import network
+from tools import build_frontend
 from test_network import OPENSSL
 
 
@@ -63,6 +64,8 @@ class CaddyIngress(unittest.TestCase):
     def test_origin_tls_and_proxy_auth_with_default_and_explicit_public_port(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
+            public = folder / 'public'
+            build_frontend.publish(build_frontend.build(), public)
             cert, key = folder / 'origin.crt', folder / 'origin.key'
             subprocess.run([OPENSSL, 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2',
                             '-subj', '/CN=local-test', '-addext', 'subjectAltName=DNS:audit.example.com',
@@ -108,8 +111,8 @@ class CaddyIngress(unittest.TestCase):
                     elif isinstance(value, str):
                         if value == 'api:9786':
                             return f'127.0.0.1:{app.server_port}'
-                        if value == '/srv':
-                            return str(ROOT / 'frontend')
+                        if value == '/srv/.local/public':
+                            return str(public)
                     return value
                 replace(config)
                 file = folder / 'caddy.json'

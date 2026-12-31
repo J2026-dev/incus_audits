@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from uuid import uuid4
 
-from audit import control, inspection, operations as ops, remote_backup, store
+from audit import control, inspection, operations as ops, remote_backup, remote_restore, backup_schedules, store
 from audit.database import connect, initialize
 
 
@@ -16,7 +16,7 @@ class OperationsTest(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = str(Path(tmp.name) / 'operations.sqlite3')
-        initialize(self.path, store.SCHEMA + remote_backup.SCHEMA + ops.SCHEMA)
+        initialize(self.path, store.SCHEMA + remote_backup.SCHEMA + remote_restore.SCHEMA + backup_schedules.SCHEMA + ops.SCHEMA)
 
     def list_at(self, ts=None):
         with connect(self.path) as db:

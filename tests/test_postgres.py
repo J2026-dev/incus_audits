@@ -19,7 +19,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from audit import administrators, operations, abuse, control, inspection, storage, host_history, pool_history, maintenance, instance_meta, remote_backup, health, store as s
+from audit import administrators, operations, abuse, control, inspection, storage, host_history, pool_history, maintenance, instance_meta, remote_backup, remote_restore, backup_schedules, health, store as s
 from audit.database import dump_postgres
 from audit.services import evidence, telegram_command
 from test_pool_history import pool, storage as pool_storage
@@ -28,10 +28,25 @@ from backup_status import TIMELINE_PHASES
 
 
 EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations',
-             'backup_latest', 'maintenance_holds', 'remote_backup_workers', 'remote_backup_jobs')
+             'backup_latest', 'maintenance_holds', 'remote_backup_workers', 'remote_backup_jobs',
+             'remote_restore_workers', 'remote_restore_jobs', 'backup_schedules', 'backup_schedule_slots')
 TABLES = ('pairing', 'nodes', 'host_snapshot', 'host_samples', 'pool_samples', 'pool_series', 'samples', 'hourly', 'events',
-          'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases', 'remote_backup_workers', 'remote_backup_jobs', 'administrators', 'operations')
+          'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases', 'remote_backup_workers', 'remote_backup_jobs', 'remote_restore_workers', 'remote_restore_jobs', 'backup_schedule_slots', 'backup_schedules', 'administrators', 'operations')
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy' / 'iaudit'
+
+
+def seed_new_runtime(db, ts):
+    """Legacy raw-dump fixtures deliberately retain armed state to test disarming."""
+    plan, job, source, uuid = (str(uuid4()) for _ in range(4))
+    db.execute('INSERT INTO remote_restore_workers(node,seen,project,pool) VALUES(?,?,?,?)', (2, ts, 'recovery', 'pool'))
+    db.execute('INSERT INTO remote_restore_jobs(id,node,source_job,source_uuid,artifact,target,pool,status,created,expires,claimed) '
+               'VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+               (job, 2, source, uuid, '{}', 'recovery/copy', 'pool', 'claimed', ts, ts + 300, ts))
+    db.execute('INSERT INTO backup_schedules(id,node,node_hash,target,uuid,owner,enabled,cadence,weekday,hour,minute,'
+               'window_minutes,allow_stop,created,updated,next_at,checked_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+               (plan, 2, 'test-generation', 'p/ct', uuid, 'old-owner', 1, 'daily', None, 1, 0, 10, 0, ts, ts, ts + 60, ts))
+    db.execute('INSERT INTO backup_schedule_slots(plan,slot,cycle,observed,outcome,job) VALUES(?,?,?,?,?,?)',
+               (plan, ts, 'daily:fixture', ts, 'queued', source))
 
 
 def deploy_args(tool, flag):
@@ -185,6 +200,7 @@ class PostgreSQL(unittest.TestCase):
             db.execute('ALTER TABLE reports DROP COLUMN evidence')
             db.execute('ALTER TABLE outbox DROP COLUMN kind')
             db.execute('ALTER TABLE events DROP COLUMN end_reason')
+            db.execute('ALTER TABLE events DROP COLUMN uuid')
             db.execute('ALTER TABLE remote_backup_jobs DROP COLUMN timeline')
             db.execute('ALTER TABLE remote_backup_jobs DROP COLUMN progress')
             db.execute('ALTER TABLE remote_backup_jobs DROP COLUMN progress_at')
@@ -597,6 +613,54 @@ class PostgreSQL(unittest.TestCase):
         with s.connect(None) as db:
             self.assertEqual(db.execute('SELECT status FROM remote_backup_jobs WHERE id=?',(job['id'],)).fetchone()[0], 'failed')
 
+    def test_scheduled_backup_and_restore_claims_are_atomic(self):
+        self.seed_control()
+        self.instance.update(ban_capable=False, status='Stopped')
+        self.report(self.instance)
+        with s.connect(None, True) as db:
+            administrators.bootstrap(db, {'ADMIN_PASSWORD_HASH': administrators.password_hash('isolated-plan-test-password')}, '')
+            plan = backup_schedules.configure(db, dict(action='create', node=1, target='p/ct',
+                uuid=self.instance['uuid'], confirm='p/ct', enabled=True, cadence='daily', weekday=None,
+                hour=1, minute=0, window_minutes=10, allow_stop=False), actor='incus')['plan']
+        self.ts = plan['next_at']
+        self.report(self.instance)
+        with s.connect(None, True) as db:
+            remote_backup.claim(db, self.token, {'ready': True})
+        gate = Barrier(2)
+
+        def tick(_):
+            gate.wait(timeout=10)
+            with s.connect(None, True) as db:
+                return backup_schedules.tick(db, self.ts)['queued']
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            self.assertCountEqual(workers.map(tick, range(2)), [0, 1])
+        with s.connect(None, True) as db:
+            job = remote_backup.claim(db, self.token, {'ready': True})['job']
+            self.assertIsNotNone(job)
+            remote_backup.result(db, self.token, dict(id=job['id'], status='succeeded', error=None,
+                artifact=dict(object_name='ia-backup-' + 'a' * 64 + '.tar.gz', size_bytes=100, sha256='b' * 64)))
+            remote_restore.claim(db, self.token, dict(ready=True, project='recovery', pool='pool'))
+            restored = remote_restore.enqueue(db, dict(id=1, source_job=job['id'], new_name='copy', confirm='recovery/copy'))
+        gate = Barrier(2)
+
+        def claim(_):
+            gate.wait(timeout=10)
+            with s.connect(None, True) as db:
+                return remote_restore.claim(db, self.token, dict(ready=True, project='recovery', pool='pool'))['job']
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            claims = list(workers.map(claim, range(2)))
+        claimed, = [row for row in claims if row]
+        self.assertEqual(claimed['id'], restored['id'])
+        with s.connect(None, True) as db:
+            remote_restore.result(db, self.token, dict(id=restored['id'], status='succeeded', error=None, uuid=str(uuid4())))
+        with s.connect(None) as db:
+            db.execute('SET TRANSACTION READ ONLY')
+            row, = remote_restore.listing(db, dict(node=1, before=None, limit=25))['rows']
+            self.assertEqual(row['status'], 'succeeded')
+            self.assertEqual(len(backup_schedules.listing(db, {})['rows']), 1)
+
     def test_read_only_backup_history_filters_and_pagination(self):
         self.seed_control()
         original_uuid = self.instance['uuid']
@@ -822,6 +886,7 @@ class PostgreSQL(unittest.TestCase):
             db.execute('INSERT INTO remote_backup_jobs(id,node,target,uuid,allow_stop,status,created,expires,claimed) '
                        'VALUES(?,?,?,?,?,?,?,?,?)',
                        (backup_id,2,'p/ct',self.instance['uuid'],0,'claimed',self.ts,self.ts+300,self.ts))
+            seed_new_runtime(db, self.ts)
             for table in EPHEMERAL:
                 self.assertGreater(db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 0)
         source = self.tasks()
@@ -854,6 +919,7 @@ class PostgreSQL(unittest.TestCase):
                 db.execute('DROP TABLE maintenance_holds')
                 db.execute('DROP TABLE backup_latest')
                 db.execute('DROP TABLE remote_backup_jobs,remote_backup_workers')
+                db.execute('DROP TABLE remote_restore_jobs,remote_restore_workers,backup_schedule_slots,backup_schedules')
             subprocess.run([*raw_dump, '-f', str(archives['legacy'])], check=True, timeout=60)
 
             restore_args = disposable_db_args(deploy_args('pg_restore', '--clean'), 'ia_restore')
@@ -891,7 +957,8 @@ class PostgreSQL(unittest.TestCase):
                         self.assertEqual(self.tasks(), [])
                         with s.connect(None) as db:
                             for table in ('inspection_jobs', 'abuse_observations', 'backup_latest', 'maintenance_holds',
-                                          'remote_backup_workers', 'remote_backup_jobs'):
+                                          'remote_backup_workers', 'remote_backup_jobs', 'remote_restore_workers',
+                                          'remote_restore_jobs', 'backup_schedules', 'backup_schedule_slots'):
                                 self.assertEqual(db.execute('SELECT count(*) FROM ' + table).fetchone()[0],0)
                             self.assertFalse(abuse.get_policy(db,1)[0]['enabled'])
                             for job in old_inspections | ({previous_inspection} if previous_inspection else set()):
@@ -913,6 +980,7 @@ class PostgreSQL(unittest.TestCase):
                             db.execute('INSERT INTO remote_backup_jobs(id,node,target,uuid,allow_stop,status,created,expires) '
                                        'VALUES(?,?,?,?,?,?,?,?)',
                                        (str(uuid4()),2,'p/ct',self.instance['uuid'],0,'pending',self.ts,self.ts+300))
+                            seed_new_runtime(db, self.ts)
 
 
 if __name__ == '__main__':

@@ -22,6 +22,26 @@ WRAPPER = (ROOT / 'deploy/iaudit').read_text(encoding='utf-8')
 
 
 class DeploymentContract(unittest.TestCase):
+    def test_restore_worker_is_host_only_and_does_not_persist_output(self):
+        service = configparser.ConfigParser(interpolation=None)
+        service.optionxform = str
+        service.read(ROOT / 'deploy/incus-audits-remote-restore.service')
+        values = service['Service']
+        self.assertEqual(values['User'], 'root')
+        self.assertEqual(values['Group'], 'root')
+        self.assertEqual(values['UMask'], '0077')
+        self.assertEqual(values['StandardOutput'], 'null')
+        self.assertEqual(values['StandardError'], 'null')
+        self.assertEqual(values['KillMode'], 'control-group')
+        self.assertEqual(values['TimeoutStartSec'], 'infinity')
+        self.assertEqual(values['ExecStart'], '/usr/bin/python3 -B /opt/incus-audits/remote_restore_worker.py')
+        self.assertEqual(service['Unit']['ConditionPathExists'], '/etc/incus-audits/remote-restore.json')
+        timer = configparser.ConfigParser(interpolation=None)
+        timer.read(ROOT / 'deploy/incus-audits-remote-restore.timer')
+        self.assertEqual(timer['Timer']['OnUnitInactiveSec'], '30s')
+        self.assertEqual(timer['Timer']['Unit'], 'incus-audits-remote-restore.service')
+        self.assertNotIn('Persistent', timer['Timer'])
+
     def test_host_worker_units(self):
         def unit(suffix):
             config = configparser.ConfigParser(interpolation=None)
@@ -44,8 +64,8 @@ class DeploymentContract(unittest.TestCase):
         self.assertNotIn('docker.sock', (ROOT / 'compose.agent.yaml').read_text(encoding='utf-8'))
 
     def test_worker_copy_and_consent_contract(self):
-        self.assertIn('remote_backup_worker.py agent_update.py "$base/"', INSTALLER)
-        self.assertIn('storage-meta,remote-backup,agent-update', INSTALLER)
+        self.assertIn('remote_backup_worker.py agent_restore.py remote_restore_worker.py agent_update.py "$base/"', INSTALLER)
+        self.assertIn('storage-meta,remote-backup,remote-restore,agent-update', INSTALLER)
         self.assertIn("$confirm == 'ENABLE AGENT AUTO UPDATE'", INSTALLER)
         self.assertIn('agent_update.py enable --authorized-install --maintenance-lock-fd 9', INSTALLER)
         self.assertNotIn('agent-auto-update.json', INSTALLER)
@@ -55,7 +75,8 @@ class DeploymentContract(unittest.TestCase):
     def test_agent_version_and_standalone_dependency_set(self):
         # This host bundle must stay importable without the controller package.
         files = ['agent.py', 'agent_inspection.py', 'agent_storage.py', 'agent_storage_meta.py',
-                 'agent_backup.py', 'agent_backup_cli.py', 'remote_backup_worker.py', 'backup_status.py']
+                 'agent_backup.py', 'agent_backup_cli.py', 'remote_backup_worker.py', 'backup_status.py',
+                 'agent_restore.py', 'remote_restore_worker.py']
         for name in files:
             tree = ast.parse((ROOT / name).read_text(encoding='utf-8'))
             for node in ast.walk(tree):
@@ -110,7 +131,7 @@ class IsolatedInstall(unittest.TestCase):
         # substitute so this suite does not depend on or execute the updater.
         for name in ('install.sh', '.dockerignore', 'backup_status.py', 'agent.py', 'agent_inspection.py',
                      'agent_storage.py', 'agent_storage_meta.py', 'agent_backup.py', 'agent_backup_cli.py',
-                     'remote_backup_worker.py'):
+                     'remote_backup_worker.py', 'agent_restore.py', 'remote_restore_worker.py'):
             shutil.copyfile(ROOT / name, self.source / name)
         for path in ROOT.glob('compose*.yaml'):
             shutil.copyfile(path, self.source / path.name)
@@ -229,6 +250,23 @@ esac
         self.assertNotIn('updater ', self.events())
         self.assertTrue((self.base / 'agent_update.py').is_file())
         self.assertTrue((self.units / 'incus-audits-agent-update.timer').is_file())
+
+    def test_restore_fuse_created_while_acquiring_lock_blocks_sensitive_commands(self):
+        real_flock = shutil.which('flock')
+        self.env['IA_REAL_FLOCK'] = real_flock
+        self.stub('flock', '''"$IA_REAL_FLOCK" "$@"
+printf '{}\\n' > "$IA_TEST_CONF/remote-restore-pending.json"
+chmod 600 "$IA_TEST_CONF/remote-restore-pending.json"
+''')
+        for command in ('control-enable', 'auto-ban-enable', 'rebind', 'uninstall-agent', 'container-backup'):
+            with self.subTest(command=command):
+                (self.conf / 'remote-restore-pending.json').unlink(missing_ok=True)
+                self.log.unlink(missing_ok=True)
+                result = self.wrapper(command, stdin='ENABLE\nREMOVE\n')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('remote-restore-review', result.stderr)
+                self.assertEqual(self.events(), '')
+                self.assert_preserved()
 
     def test_docker_upgrade_does_not_arm_metadata_or_backup_timers(self):
         result = self.install('docker')

@@ -72,5 +72,7 @@ def dump_postgres(path):
                     '--exclude-table-data=public.abuse_observations', '--exclude-table-data=public.backup_latest',
                     '--exclude-table-data=public.maintenance_holds',
                     '--exclude-table-data=public.remote_backup_workers', '--exclude-table-data=public.remote_backup_jobs',
+                    '--exclude-table-data=public.remote_restore_workers', '--exclude-table-data=public.remote_restore_jobs',
+                    '--exclude-table-data=public.backup_schedules', '--exclude-table-data=public.backup_schedule_slots',
                     '--file', str(path)], timeout=1800, check=True)
     subprocess.run(['pg_restore', '--list', str(path)], stdout=subprocess.DEVNULL, check=True, timeout=60)

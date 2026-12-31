@@ -87,6 +87,9 @@ def _authorized(fingerprint):
 
 
 def _ready_config(fingerprint):
+    fuse = CONF / 'remote-restore-pending.json'
+    if fuse.exists() or fuse.is_symlink():
+        raise ValueError('Unresolved restore requires local review')
     if not _authorized(fingerprint) or not control_disabled(PAIR):
         raise ValueError('Local backup not authorized')
     config = load_config(CONFIG)  # Includes strict validation of configured WebDAV.

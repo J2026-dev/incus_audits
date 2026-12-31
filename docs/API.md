@@ -1,5 +1,7 @@
 # HTTP 协议 v1
 
+本轮新增隔离恢复、UTC 计划备份及事件绑定审计，契约见文末独立章节；所有新增网页写入仍受会话权限、CSRF 头及节点版本检查约束。
+
 所有业务接口以 `/api/v1` 开头，使用 UTF-8 JSON；时间戳为 Unix 秒，容量和流量为字节，速率为 B/s。成功为 200，空结果为 `{}`。400 参数错误、401 认证失败或过期、403 已登录但缺少权限、404 路径不存在、409 节点配置或绑定已变化、502 外部服务或存储错误。常规错误返回 `{"error":"说明"}`。心跳检查为 `GET /healthz`，不带业务前缀，仅内部访问。后端不提供 HTML。
 
 ## Web 客户端
@@ -53,7 +55,7 @@
 
 自 v0.12，`rebind`、`node`、`maintenance`、`instance-meta`、`abuse/policy`、`control`、`backup/request`、`inspection` 请求必须附上确认时使用的 `node_revision`（取自 `dashboard.nodes[].revision`）。节点设置写入、重新绑定准备及实际绑定会更换该版本；普通心跳不更换。服务端在执行写事务内比较，不一致、缺失或节点已撤销返回 `409`，不下发请求；应刷新并重新人工确认，不能取新版本后自动重试。Agent 令牌协议不变。后续各接口的原字段说明省略了这一通用字段。
 
-`GET /operations` 仅全权账号可读，返回最近 100 条、最多保留 90 天的 `{operations:[{id,ts,actor,action,node,node_name,target,job,outcome,finished,status}]}`。其中 `outcome` 是网页请求层的 `applied` / `queued` / `rejected` / `failed`；Agent 回执另以 `status` 和 `finished` 表示，`sent`、`claimed`、`expired`、`uncertain`、`unknown` 不代表执行成功或一定没有执行。记录不含密码、配对码、令牌、请求正文、备注、异常文本或 WebDAV 路径。当前覆盖网页写操作、网页发起的 Agent 作业回执及 root 密码重置；自动策略、Telegram 和其他宿主机命令继续使用原事件或日志，不假冒为网页管理员操作。未回填旧日志。操作记录随审计数据库归档保存，不作为作业恢复或重放依据。
+`GET /operations` 仅全权账号可读，返回最近 100 条、最多保留 90 天的 `{operations:[{id,ts,actor,action,node,node_name,target,job,outcome,finished,status}]}`。其中 `outcome` 是网页请求层的 `applied` / `queued` / `rejected` / `failed`；Agent 回执另以 `status` 和 `finished` 表示，`sent`、`claimed`、`expired`、`uncertain`、`unknown` 不代表执行成功或一定没有执行。记录不含密码、配对码、令牌、请求正文、备注、异常文本或 WebDAV 路径。当前覆盖网页写操作、网页发起的 Agent 作业回执、root 密码重置及计划备份下发（附 schedule 来源）；自动封禁策略、Telegram 和其他宿主机命令继续使用原事件或日志，不假冒为网页管理员操作。未回填旧日志。操作记录随审计数据库归档保存，不作为作业恢复或重放依据。
 
 `dashboard` 顶层键：
 
@@ -61,7 +63,7 @@
 - `pending[]`：待用配对码的 `name,expires`，不含明文或摘要。
 - `nodes[]`：`id,name,online,seen,sampled,interval,version,arch,instances,host`。`seen` 为最近有效样本的接收时间，`sampled` 为采样时间，未上报可为 null。重复、倒序或超出时钟容差的上报只返回采样间隔，不累加指标、不更新在线时间，也不下发任务；主控和被控应启用时间同步。离线节点保留最后一次快照，不应加入当前实时总速率。实例可含 `uuid,ban,ban_capable,inspect_capable,auto_ban_capable,new_tcp,sample_span`（见被控协议）及最近同节点/目标/UUID 的 `control` 任务摘要。每个节点另含 `abuse_policy`、只读提示 `abuse_policy_capacity`（见下文）和最新 10 条 `abuse_cases`。
 - `trend[]`：最近 168 个 UTC 小时中有数据的桶 `hour,peak,rx,tx`。缺桶不要补零。`active` 为未恢复事件总数，`unacked` 为全库未恢复且尚未确认的数量（导航红点）。
-- `events[]`：活动优先、最多 500 条，字段 `id,node,host,target,kind,severity,detail,first,last,hits,ack,ended`。`ack`、`ended` 为时间或 null。`end_reason` 为 `disabled` 表示因策略停用而结束，不代表指标恢复。
+- `events[]`：活动优先、最多 500 条，字段 `id,node,host,target,kind,severity,detail,first,last,hits,ack,ended,uuid,node_revision`（后两者历史可为 null）。`ack`、`ended` 为时间或 null。`end_reason` 为 `disabled` 表示因策略停用而结束，不代表指标恢复。
 - `reports[]`：最近 30 条 `id,ts,node,host,target,level,body,has_evidence`，模型响应不可信，前端仅安全转义和有限 Markdown 渲染；大证据对象由独立接口按需读取。`logs[]` 为最近 30 条 `{ts,action}`。
 - `settings` 包含阈值与保留期；`backup_ts`、`mute` 等运行状态只读。客户端忽略未知字段。
 
@@ -285,7 +287,7 @@ Worker 使用独立可丢弃发送线程，至多一份在途请求及一份待�
 
 接收要求该任务属于当前认证节点，已经领取且已记录 `succeeded/failed/uncertain` 终态。首份元数据只在服务端终态时间后 **300 秒内**接收；写入后不可替换，同值规范化重传在任务仍保留时幂等。端点不创建、领取、重试任务，不改结果、终态时间、就绪状态或操作记录；单份规范化 JSON 限 4096 字符，无路径、名称、URL、凭据、错误原文或业务内容。
 
-Worker 先发送原有终态，仅收到严格的 `{ok:true}` JSON 对象确认后才尽力补发一次时间线；结果未确认时不补发，也不重试备份或结果。时间线确认同样要求严格的 `{ok:true}`；该补发未确认只记录固定提示，不重新运行备份或改变总体退出结果。新 Worker 对旧主控不支持端点的情况仅记录固定的元数据未确认提示；旧 Worker 不发送此字段仍可使用现有协议。元数据缺失、丢失、时间过窗或格式异常均不从总体结果或活动 `progress` 补造阶段；历史/仪表板仅在字段有效时投影，否则省略。新增 `remote_backup_jobs.timeline` 可空列由启动迁移补齐；随该任务清除，继续随任务表一起排除数据库归档/恢复重放。最终时间线与活动观测独立，不提供阶段百分比或网页恢复入口。
+Worker 先发送原有终态，仅收到严格的 `{ok:true}` JSON 对象确认后才尽力补发一次时间线；结果未确认时不补发，也不重试备份或结果。时间线确认同样要求严格的 `{ok:true}`；该补发未确认只记录固定提示，不重新运行备份或改变总体退出结果。新 Worker 对旧主控不支持端点的情况仅记录固定的元数据未确认提示；旧 Worker 不发送此字段仍可使用现有协议。元数据缺失、丢失、时间过窗或格式异常均不从总体结果或活动 `progress` 补造阶段；历史/仪表板仅在字段有效时投影，否则省略。新增 `remote_backup_jobs.timeline` 可空列由启动迁移补齐；随该任务清除，继续随任务表一起排除数据库归档/恢复重放。最终时间线与活动观测独立，其本身不提供阶段百分比；网页恢复使用文末独立确认入口，不由时间线驱动。
 
 ### 容器备份任务历史
 
@@ -352,3 +354,56 @@ Worker 与备份、授权维护共用 `/etc/incus-audits/backup-maintenance.lock
 `sort` 白名单为 `speed/risk_count/connections/src_count/dst_count/rx/tx/rx_rate/tx_rate/tcp/cpu/memory/disk`，`descending` 为布尔值；默认当前速率降序。列白名单为 `identity/resources/disk/speed/connections/peers/traffic/control`，默认全部显示，`identity` 固定显示，列按既定顺序呈现。缺失排序值置后，有效同值按目标名及 UUID 排序；排序不改采集、告警或访问权限。
 
 读取限长 4096 字符；损坏 JSON、不支持版本或无法读取时使用默认偏好，未知字段不持久化。保存失败仍在本次页面生效并提示；恢复默认只删除当前账号的这份键。不会保存会话、密码、搜索词或实例数据，不将偏好写入主控数据库或发送给 Agent/外部服务。
+
+
+## 网页隔离恢复
+
+网页接口均需 `backup` 权限、Cookie 及常规请求头。字段严格白名单，未知字段拒绝；只读查询不推进任务。`restore/request` 另要求当前 `node_revision`，由 controller 校验后剥离；不接受 URL、宿主路径、凭据、任意池或命令。demo 禁止写。
+
+| POST 路径（相对 `/api/v1/`） | 请求与结果 |
+|---|---|
+| `restore/options` | `{id:节点ID}` → `{ready,project,pool,busy}`。只返回近期 Worker 授权的固定项目/池，未就绪时为 null；就绪不是恢复能力证明。 |
+| `restore/request` | `{id,source_job,new_name,confirm,node_revision}` → 任务摘要。`source_job` 必须为当前节点近 30 天仍保留的成功业务备份回执，含有效对象名/大小/SHA-256；`confirm` 恰为授权项目加 `/` 加新名。不覆盖已有实例或历史恢复目标名。 |
+| `restore/history` | `{node:null或正整数,before:null或序号,limit:1..100}` → `{generated_at,rows,next_before}`，倒序游标翻页。 |
+
+摘要为 `{seq,id,node,source_job,source_uuid,target,status,created,claimed,finished,error,uuid,reviewed}`，历史行另有 `node_name`。`pending/claimed/succeeded/failed/uncertain/expired`；超时摘要可只读投影为 uncertain。成功只表示被控确认受限离线导入和新身份验证，不证明业务可运行。`reviewed` 为本机 root 人工核查时间，不等于成功；未核实 uncertain 及过期 claimed 持续阻止节点业务写入，不因 30 天维护自动解除。
+
+Agent-only 接口使用当前节点 Bearer 令牌，不接受网页 Cookie 代替授权：
+
+- `restore/claim`：恰 `{ready:bool,project,pool}`；false 时后二项为 null。返回 `{job:null}` 或 `{job:{id,source_job,source_uuid,artifact,target}}`。`artifact` 恰沿用成功备份的 `{object_name,size_bytes,sha256}`，没有 URL/凭据。领取一次，丢响应不重发。
+- `restore/result`：恰 `{id,status,error,uuid}`。成功 `status:'succeeded',error:null,uuid:新UUID`；失败 `status:'failed',error:'preflight'|'restore_failed',uuid:null`；不确定 `status:'uncertain',error:'needs_review',uuid:null`。同值幂等，拒绝跨节点、未领取及冲突结果；不以迟到成功覆盖已不确定结果。
+- `restore/reconcile`：恰 `{confirm:'RECONCILE RESTORE'}` → `{ok:true}`。仅供本机 root 持维护锁和真实 TTY 核查无 Incus 后台操作后调用；将 claimed/uncertain 标记人工核查并保留 uncertain，取消 pending，不释放已用目标名。Worker 收到精确确认后撤销独立恢复授权再清本机熔断。令牌本身不是可信硬件证明，不提供网页通用清熔断按钮。
+
+恢复任务/就绪数据不进入数据库归档。实际限制、预算及主机准备见 [RESTORE](RESTORE.md)。不能将旧数据库还原当作撤销已发生的 Incus 导入。
+
+## UTC 容器计划备份
+
+网页 `backup` 权限；只读 `POST backup/schedules` 接受 `{}` 或 `{node:null或正整数}`，返回 `{generated_at,timezone:'UTC',max_plans:100,rows}`。
+
+写入 `POST backup/schedule` 需当前 `node_revision`（controller 剥离）：
+
+- 新建：`{action:'create',node,target,uuid,cadence,weekday,hour,minute,window_minutes,allow_stop,confirm,enabled?}`。
+- 更新：同新建另加 `id`、`action:'update'`，完整替换而非 PATCH；未传 enabled 默认关闭。
+- 删除：恰 `{action:'delete',node,id,confirm}`。
+
+`cadence` 为 daily/weekly；daily 的 weekday 必须 null，weekly 为 0..6（周一..周日）；小时 0..23、分钟 0..59、窗口 1..60 分钟，enabled/allow_stop 必须布尔，confirm 为完整 target。uuid 绑定当前实例；运行实例必须允许停机。操作者来自认证会话，客户端不能指定 owner。删除返回 `{ok:true,id}`，保存返回 `{ok:true,plan}`。
+
+计划行含 `id,node,target,uuid,owner,enabled,disabled_reason,cadence,weekday,hour,minute,window_minutes,allow_stop,created,updated,next_at,next_utc,latest`。停用时 next_at/next_utc 为 null。`latest` 为 null 或 `{slot,observed,outcome,reason,job}`；job 为保留任务摘要、null 或 `{id,status:'unavailable'}`。结果不是远端归档目录。详见 [计划备份](BACKUP_SCHEDULES.md)。
+
+启用/更新只安排未来，UTC 周期最多一次尝试，错过/离线/忙不补跑；领取窗口半开，不能冒充停机总时限。领取前同事务复核，撤权/重绑/身份变化停用且不自动复活。计划/时隙表数据从数据库归档排除，恢复旧库清除，防任务重放。
+
+自动排队另写统一操作记录 `action:'backup/scheduled'`，含 `schedule:{plan,uuid,slot}`；其 90 天保留不依赖计划是否被删除。网页恢复 `restore/request` 记录后端确认的完整目标名。不记录业务凭据或归档内容。
+
+## 风险中心快捷审计身份绑定
+
+新容器事件附 `uuid` 和 `node_revision`；旧历史缺失不回填猜测值。身份变化终结旧事件为 `end_reason:'identity_changed'`。风险中心按钮复用审计深度与提示词；权限不足、离线、无 AI、非运行容器、宿主事件或缺少可靠身份时禁用。
+
+- 快捷 `POST audit` 在原 `{id,target,level,preset?,inspection?}` 上追加 **全部** `{event,uuid,node_revision}`；普通审计不强制有事件，但不能只传部分事件字段。
+- 快捷进程取证 `POST inspection` 在原实例 UUID/节点版本约束上追加 `event`；不增加任意命令能力。
+- 后端在读取本次证据/入队的同一事务校验事件节点、目标、UUID、版本、当前唯一且 Running 实例、近期上报及无待重绑；拒绝后不降级为按名称审计。新配置版本或同名重建须刷新并重新确认；历史未知身份不能套用到新容器。
+
+## 前端构建与缓存协议
+
+后端仍只提供 JSON。前端构建生成内容指纹 JS/CSS 和 import 依赖；发布先写全部资产、最后原子替换 HTML，保留旧指纹依赖，防跨版本缺文件。仅存在的规范指纹资产可 `public,max-age=31536000,immutable`；HTML、API、错误及版本检查禁止缓存。每分钟及重新获得焦点匿名读取 `/index.html` 版本标记，发现变化只提示刷新，避免自动刷新丢弃草稿；不是强制远程更新或离线保证。
+
+自定义 CDN 强制缓存可覆盖源站头，管理员应绕过 HTML/API，并在首次从旧无指纹版本升级时清理旧入口缓存；新源站不能主动驱逐已缓存的旧 HTML。详见 README 的前端升级/缓存说明。

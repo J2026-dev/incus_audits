@@ -54,10 +54,15 @@ def _control_busy(db, ident, ts):
                            (ident, ts, ts - control.ACK_GRACE)).fetchone())
 
 
-def busy(db, ident, ts):
+def _backup_busy(db, ident, ts):
     return bool(db.execute("SELECT 1 FROM remote_backup_jobs WHERE node=? AND "
                            "((status='pending' AND expires>?) OR (status='claimed' AND claimed>?)) LIMIT 1",
                            (ident, ts, ts - RESULT_SECONDS)).fetchone())
+
+
+def busy(db, ident, ts):
+    from . import remote_restore
+    return _backup_busy(db, ident, ts) or remote_restore.busy(db, ident, ts)
 
 
 def _expire(db, ts, ident=None):
@@ -212,13 +217,16 @@ def claim(db, token, data):
     s.require(set(data) == {'ready'} and type(data['ready']) is bool)
     node = _authenticated_node(db, token)
     ident, ts = node['id'], s.now()
+    from . import backup_schedules
+    backup_schedules.reconcile(db, ts)
     _expire(db, ts, ident)
     if not data['ready'] or _rebind_pending(db, node, ts):
         db.execute('DELETE FROM remote_backup_workers WHERE node=?', (ident,))
         return {'job': None}
     db.execute('INSERT INTO remote_backup_workers(node,seen) VALUES(?,?) '
                'ON CONFLICT(node) DO UPDATE SET seen=excluded.seen', (ident, ts))
-    if not _current(node, ts) or _control_busy(db, ident, ts):
+    from . import remote_restore
+    if not _current(node, ts) or _control_busy(db, ident, ts) or remote_restore.busy(db, ident, ts):
         return {'job': None}
     if db.execute("SELECT 1 FROM remote_backup_jobs WHERE node=? AND status='claimed' LIMIT 1", (ident,)).fetchone():
         return {'job': None}
@@ -321,6 +329,8 @@ def record_timeline(db, token, data):
 
 
 def require_no_claim(db, ident):
+    from . import remote_restore
+    remote_restore.require_no_claim(db, ident)
     ts = s.now()
     _expire(db, ts, ident)
     s.require(not db.execute("SELECT 1 FROM remote_backup_jobs WHERE node=? AND status='claimed'", (ident,)).fetchone(),
@@ -328,6 +338,9 @@ def require_no_claim(db, ident):
 
 
 def clear_node(db, ident):
+    from . import remote_restore, backup_schedules
+    remote_restore.clear_node(db, ident)
+    backup_schedules.clear_node(db, ident)
     db.execute('DELETE FROM remote_backup_workers WHERE node=?', (ident,))
     db.execute('DELETE FROM remote_backup_jobs WHERE node=?', (ident,))
 

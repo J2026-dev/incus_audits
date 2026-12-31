@@ -15,7 +15,8 @@ from audit.database import initialize
 
 
 TRANSIENT = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations',
-             'backup_latest', 'maintenance_holds', 'remote_backup_jobs', 'remote_backup_workers')
+             'backup_latest', 'maintenance_holds', 'remote_backup_jobs', 'remote_backup_workers',
+             'remote_restore_jobs', 'remote_restore_workers', 'backup_schedules', 'backup_schedule_slots')
 DAV = dict(DAV_URL='https://dav.invalid/private-backup', DAV_USER='export-private-user',
            DAV_PASSWORD='export-private-password')
 INTEGRATIONS = dict(AI_BASE_URL='https://ai.invalid/v1', AI_MODEL='test-model',
@@ -51,6 +52,16 @@ class BackupExportIsolation(unittest.TestCase):
             self.insert(db, 'maintenance_holds', node=1, epoch='epoch', target='', uuid='', source='admin',
                         reason=self.marker('maintenance'), created=self.ts, until_ts=self.ts + 600)
             self.insert(db, 'remote_backup_workers', node=99123, seen=self.ts)
+            self.insert(db, 'remote_restore_workers', node=1, seen=self.ts, project='recovery', pool='pool')
+            self.insert(db, 'remote_restore_jobs', id=str(uuid4()), node=1, source_job=str(uuid4()),
+                        source_uuid=UUID, artifact=self.marker('restore_artifact'), target=self.marker('restore_target'),
+                        pool='pool', status='claimed', created=self.ts, expires=self.ts + 300, claimed=self.ts)
+            plan = str(uuid4())
+            self.insert(db, 'backup_schedules', id=plan, node=1, node_hash=self.marker('plan_generation'),
+                        target='p/ct', uuid=UUID, owner='admin', enabled=1, cadence='daily', hour=1, minute=0,
+                        window_minutes=10, allow_stop=0, created=self.ts, updated=self.ts, next_at=self.ts + 60, checked_at=self.ts)
+            self.insert(db, 'backup_schedule_slots', plan=plan, slot=self.ts, cycle='daily:fixture', observed=self.ts, outcome='queued',
+                        job=self.marker('scheduled_job'))
             for status in ('pending', 'claimed', 'succeeded', 'failed', 'uncertain', 'expired'):
                 finished = status not in ('pending', 'claimed')
                 self.insert(db, 'remote_backup_jobs', id=str(uuid4()), node=1,

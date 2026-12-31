@@ -12,7 +12,7 @@ const {expect} = require('playwright/test');
 const ROOT = path.resolve(__dirname, '..');
 const OUTPUT = path.join(ROOT, '.local', 'ai-models-ui');
 const ORIGIN = 'http://ai-models.test';
-const FILES = ['index.html','style.css','api.js','app.js','management.js','preferences.js'];
+const FILES = ['index.html','style.css','api.js','app.js','management.js','preferences.js','version.js'];
 const MODELS = ['qa-alpha','qa-beta','qa-gamma','qa-delta'];
 const XSS = '<img src=x onerror="globalThis.__xss=1">';
 const sha = name => crypto.createHash('sha256').update(fs.readFileSync(path.join(ROOT,'frontend',name))).digest('hex');
