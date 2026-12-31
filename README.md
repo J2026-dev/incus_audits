@@ -61,6 +61,8 @@ setup=$(curl -fsSL https://raw.githubusercontent.com/J2026-dev/incus_audits/main
 
 `sudo iaudit probe` 先检查数据库与内部 API；网络部分在 `cloudflare` 模式下先检查本机回源：校验证书文件，通过 `127.0.0.1:回源端口` 建立 TLS，以配置域名为 SNI，使用已导入证书作为信任锚校验证书和主机名，并要求 `GET /` 返回 HTTP `200`。以导入证书作为本机信任锚不证明其签发 CA 被 Cloudflare 信任，仍需用户在 Cloudflare 确认 Full (strict) 回源结果。本机回源检查不验证公网防火墙，也不单独检查本机仪表板 API。随后通过 `public_url` 检查公网 HTTPS：首页须返回 `200` 且包含 `Incus Audits` 页面标识，未登录 `/api/v1/dashboard` 须返回 `401`，还会向 `/api/v1/login` POST JSON `[]`，要求返回 `400` 且 JSON `error` 为“请求参数不正确”，以确认请求经内部反代令牌校验后到达参数校验；这不提供账号或密码，不进行账号登录尝试。以上公网请求均不接受重定向。公网检查失败会报告“公网入口尚未通过”，提示核查 DNS、CDN 回源端口、Full (strict)、缓存及验证规则；本机通过不等于公网就绪。公网检查不强制检查真实 Cloudflare 响应标识，也不读取 CF 控制台配置，检查通过仅说明该 URL 的网页、API 代理链与未登录认证响应符合预期，不能证明已经过 Cloudflare 或其配置正确。
 
+公网探测使用固定的 `Incus-Audits-Probe/1.0` 客户端标识，不冒充浏览器。若首页返回 HTTP `403`，含 `CF-Ray` 且正文为 `error code: 1010`，命令会提示检查域名的浏览器完整性检查和安全事件。此时探测没有通过，不能据此推断源站证书错误或浏览器也无法访问。不要仅凭客户端标识放行请求，探测不会自动修改安全规则。
+
 若公网**首页**返回 HTTP `400`，且响应前 **4 KiB** 含精确签名 `Client sent an HTTP request to an HTTPS server`，`probe` 保留“公网入口尚未通过”前缀并给出 HTTP/HTTPS 协议不匹配提示；不输出原始响应、响应头或异常详情。该签名不能确定具体出错环节；Cloudflare 模式下应核查该主机名是否仍以 Flexible 明文回源，并按上述两条规则分别设置 Strict 和所选目标端口，同时检查其他代理的回源协议。其他 `400` 不据此判断为 Flexible；API 登录参数校验的预期 `400` 仍按原来的 JSON 内容验证，不使用这条首页诊断。
 
 验证进度：真实本机 **Caddy 2.10.2** 已完成回环 TLS、域名 SNI、普通域名及 `域名:8443` Host 场景，并通过实际 Controller 的测试账号登录。该受控登录验证与日常 `probe` 的无账号参数校验请求不同。**Compose 2.39.4** 的配置合并、端口映射及只读挂载验证已通过；尚未实跑 Linux Docker 发布模式，真实 Cloudflare 专用域名集成验收也未完成。这几层验证分别记录，不相互替代。

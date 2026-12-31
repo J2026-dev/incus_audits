@@ -214,6 +214,30 @@ class PublicProbe(unittest.TestCase):
                         self.assertNotIn(private, message + self.output.getvalue())
                     self.opener.open.assert_called_once_with(network.public_url(self.values) + '/', timeout=12)
 
+    def test_cloudflare_client_block_requires_exact_bounded_homepage_signature(self):
+        for body, ray, match in ((b'error code: 1010\n', True, True), (b'error code: 1010', True, True),
+                                 (b'error code: 1010\r\n', True, True), (b'error code: 1010', False, False),
+                                 (b'error code: 10100', True, False), (b'error code: 1009', True, False),
+                                 (b'error code: 1010\nprivate-body' + b'x' * 4096, True, False)):
+            with self.subTest(body=body[:24], ray=ray):
+                payload = BytesIO(body)
+                headers = {'CF-Ray': 'private-ray'} if ray else {}
+                self.opener.open.reset_mock()
+                self.opener.open.side_effect = urllib.error.HTTPError('https://private.invalid', 403, '', headers, payload)
+                with patch.object(payload, 'read', wraps=payload.read) as read:
+                    with self.assertRaisesRegex(ValueError, '^公网入口尚未通过') as raised:
+                        network.probe(Path('unused-test-config'))
+                    if ray:
+                        read.assert_called_once_with(64)
+                    else:
+                        read.assert_not_called()
+                self.assertTrue(payload.closed)
+                self.opener.open.assert_called_once()
+                msg = str(raised.exception)
+                self.assertEqual('Cloudflare 1010' in msg, match)
+                self.assertNotIn('private', msg + self.output.getvalue())
+                self.assertNotIn('Flexible', msg)
+
     def test_unreadable_homepage_error_uses_generic_private_diagnostic(self):
         payload = BytesIO()
         self.opener.open.side_effect = urllib.error.HTTPError('https://audit.example.com/', 400, '', {}, payload)
@@ -246,6 +270,7 @@ class PublicProbe(unittest.TestCase):
                         self.assertNotIn('Flexible', str(raised.exception))
                     else:
                         network.probe(Path('unused-test-config'))
+                    self.assertEqual(self.opener.addheaders, [('User-Agent', 'Incus-Audits-Probe/1.0')])
                     calls = self.opener.open.call_args_list
                     self.assertEqual(calls[0].args[0], url + '/')
                     self.assertEqual(calls[1].args[0].full_url, url + '/api/v1/dashboard')
@@ -254,7 +279,9 @@ class PublicProbe(unittest.TestCase):
                         self.assertEqual(request.full_url, url + '/api/v1/login')
                         self.assertEqual(request.data, b'[]')
                         self.assertEqual(request.get_header('Origin'), url)
-                    dashboard.close()
+                    self.assertTrue(dashboard.closed)
+                    if broken != 'dashboard':
+                        self.assertTrue(login.closed)
                     login.close()
 
 

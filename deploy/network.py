@@ -225,6 +225,9 @@ def probe(folder):
                     raise ValueError('本机 HTTPS 回源检查失败')
         print('本机高位端口 HTTPS 与已配置证书：通过')
     opener = urllib.request.build_opener(NoRedirect)
+    # Identify this CLI, not the default Python client. This opener is local to
+    # the three public checks; never send a browser identity or site metadata.
+    opener.addheaders = [('User-Agent', 'Incus-Audits-Probe/1.0')]
     failure = '公网入口尚未通过，请检查 DNS、CDN 回源端口、Full (strict)、缓存及验证规则'
     try:
         try:
@@ -232,10 +235,14 @@ def probe(folder):
                 if response.status != 200 or b'Incus Audits' not in response.read(262144):
                     raise ValueError('公网返回的网页与预期不符')
         except urllib.error.HTTPError as exc:
-            # Only inspect the first page's bounded error body, never API errors.
-            # The signature identifies a protocol mismatch, not its specific hop.
+            # Only match bounded homepage signatures, not API failures.
+            # These are diagnostic hints, not proof of which hop failed.
             with exc:
-                if exc.code == 400 and HTTP_TO_HTTPS_SIGNATURE in exc.read(4096):
+                if (exc.code == 403 and (exc.headers or {}).get('CF-Ray') and
+                        exc.read(64) in (b'error code: 1010', b'error code: 1010\n', b'error code: 1010\r\n')):
+                    failure = ('公网入口尚未通过：首页 HTTP 403 命中 Cloudflare 1010 客户端标识拦截提示；'
+                               '请核查该域名的浏览器完整性检查和安全事件。该结果不能判断源站是否正常。')
+                elif exc.code == 400 and HTTP_TO_HTTPS_SIGNATURE in exc.read(4096):
                     failure = ('公网入口尚未通过：首页 HTTP 400 命中 HTTP/HTTPS 协议不匹配签名；'
                                '请检查链路中是否有代理以明文 HTTP 连接 HTTPS 端口，响应不能确定具体出错环节。')
                     if mode(values) == 'cloudflare':
@@ -250,8 +257,9 @@ def probe(folder):
         try:
             opener.open(request, timeout=12).close()
         except urllib.error.HTTPError as exc:
-            if exc.code != 401:
-                raise ValueError('公网 API 未返回预期认证状态') from None
+            with exc:
+                if exc.code != 401:
+                    raise ValueError('公网 API 未返回预期认证状态') from None
         else:
             raise ValueError('公网 API 未返回预期认证状态')
         # Reaching JSON validation proves the trusted TLS proxy was accepted.
@@ -262,7 +270,8 @@ def probe(folder):
         try:
             opener.open(request, timeout=12).close()
         except urllib.error.HTTPError as exc:
-            reply = json.loads(exc.read(4096)) if exc.code == 400 else None
+            with exc:
+                reply = json.loads(exc.read(4096)) if exc.code == 400 else None
             if not isinstance(reply, dict) or reply.get('error') != PARAMETER_ERROR:
                 raise ValueError('公网 API 代理链检查失败') from None
         else:
