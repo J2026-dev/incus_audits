@@ -349,10 +349,10 @@ class DataRetentionTest(unittest.TestCase):
 
     def test_operations_two_argument_maintenance_with_only_published_schemas(self):
         path = self.path.with_name('standalone.sqlite')
-        from audit import backup_schedules, remote_backup, remote_restore
+        from audit import backup_schedules, remote_backup, remote_restore, remote_archive
 
         initialize(path, s.SCHEMA + operations.SCHEMA + remote_backup.SCHEMA
-                   + remote_restore.SCHEMA + backup_schedules.SCHEMA)
+                   + remote_restore.SCHEMA + remote_archive.SCHEMA + backup_schedules.SCHEMA)
         with connect(path, True) as db:
             s.put(db, 'operations_days', 365)
             ident = str(uuid4())

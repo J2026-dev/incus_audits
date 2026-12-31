@@ -165,8 +165,8 @@ def listing(db, ts):
 
 
 def _preserve(db, ts, table, condition, params, *, expire_pending=False):
-    status = "CASE WHEN j.status='pending' THEN 'expired' ELSE j.status END" if expire_pending else 'j.status'
-    finished = "CASE WHEN j.status='pending' THEN j.expires ELSE j.finished END" if expire_pending else 'j.finished'
+    status = "CASE WHEN j.finished IS NULL THEN 'expired' ELSE j.status END" if expire_pending else 'j.status'
+    finished = 'COALESCE(j.finished,j.expires)' if expire_pending else 'j.finished'
     # The predicate only selects known finish times. Only changed entries are
     # written, including when several audit requests reference the same job.
     db.execute(f'''UPDATE operations AS o SET job_status={status},job_finished={finished}
@@ -227,8 +227,12 @@ def snapshot_jobs(db, ts):
         ('remote_archive_jobs', remote_archive.HISTORY_SECONDS, '<'),
     ):
         cutoff = ts - retention
+        # A read-only archive claim also expires at expires. After a long
+        # outage, expiration and history pruning can happen in the same pass.
+        # Never project this onto backup/import claims, which become uncertain.
+        waiting = "j.status IN ('pending','claimed')" if table == 'remote_archive_jobs' else "j.status='pending'"
         _preserve(db, ts, table, f"(j.status IN ({_placeholders(_TERMINAL)}) AND j.finished{comparison}?) "
-                  f"OR (j.status='pending' AND j.expires<=? AND j.expires{comparison}?)",
+                  f"OR ({waiting} AND j.finished IS NULL AND j.expires<=? AND j.expires{comparison}?)",
                   (*_TERMINAL, cutoff, ts, cutoff), expire_pending=True)
 
 

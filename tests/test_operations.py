@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from uuid import uuid4
 
-from audit import control, inspection, operations as ops, remote_backup, remote_restore, backup_schedules, store
+from audit import control, inspection, operations as ops, remote_backup, remote_restore, remote_archive, backup_schedules, store
 from audit.database import connect, initialize
 
 
@@ -16,7 +16,8 @@ class OperationsTest(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = str(Path(tmp.name) / 'operations.sqlite3')
-        initialize(self.path, store.SCHEMA + remote_backup.SCHEMA + remote_restore.SCHEMA + backup_schedules.SCHEMA + ops.SCHEMA)
+        initialize(self.path, store.SCHEMA + remote_backup.SCHEMA + remote_restore.SCHEMA
+                   + remote_archive.SCHEMA + backup_schedules.SCHEMA + ops.SCHEMA)
 
     def list_at(self, ts=None):
         with connect(self.path) as db:
@@ -40,6 +41,23 @@ class OperationsTest(unittest.TestCase):
         ops.record(db, self.ts, 'owner', action, node=node, node_name='node', target=target,
                    job=job, outcome='queued')
         return job
+
+    def test_archive_claim_lost_during_long_outage_preserves_expiry_after_pruning(self):
+        job, expires = str(uuid4()), self.ts + 180
+        with connect(self.path, True) as db:
+            db.execute('INSERT INTO remote_archive_jobs(id,node,scope,node_revision,owner,owner_revision,action,'
+                       'status,created,expires,claimed) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                       (job, 1, 'a' * 64, 'rev', 'owner', 'v1', 'list', 'claimed', self.ts, expires, self.ts))
+            ops.record(db, self.ts, 'owner', 'backup/archive/request', node=1, job=job, outcome='queued')
+        self.assertEqual(self.list_at(expires - 1)[0]['status'], 'claimed')
+        self.assertEqual(self.list_at(expires)[0]['status'], 'expired')
+        after = expires + remote_archive.HISTORY_SECONDS + 1
+        with connect(self.path, True) as db:
+            ops.maintain(db, after, retention_days=90)
+            remote_archive.maintain(db, after)
+            self.assertIsNone(db.execute('SELECT id FROM remote_archive_jobs').fetchone())
+        entry, = self.list_at(after)
+        self.assertEqual((entry['status'], entry['finished']), ('expired', expires))
 
     def test_fixed_actions_outcomes_and_minimal_output(self):
         with connect(self.path, True) as db:
