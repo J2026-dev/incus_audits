@@ -15,7 +15,7 @@ from audit.database import initialize
 
 
 TRANSIENT = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations',
-             'backup_latest', 'maintenance_holds', 'remote_backup_jobs', 'remote_backup_workers',
+             'backup_latest', 'maintenance_holds', 'maintenance_boundaries', 'remote_backup_jobs', 'remote_backup_workers',
              'remote_restore_jobs', 'remote_restore_workers', 'backup_schedules', 'backup_schedule_slots',
              'remote_archive_jobs', 'remote_archive_workers', 'remote_archive_catalog',
              'tg_capacity_breaches', 'downsample_runs', 'audit_receipts')
@@ -64,6 +64,8 @@ class BackupExportIsolation(unittest.TestCase):
             self.insert(db, 'backup_latest', node=1, sampled=self.ts, status=self.marker('local_receipt'))
             self.insert(db, 'maintenance_holds', node=1, epoch='epoch', target='', uuid='', source='admin',
                         reason=self.marker('maintenance'), created=self.ts, until_ts=self.ts + 600)
+            self.insert(db, 'maintenance_boundaries', node=1, epoch=self.marker('maintenance_boundary'),
+                        target='', uuid='', ended=self.ts)
             self.insert(db, 'remote_backup_workers', node=99123, seen=self.ts)
             self.insert(db, 'remote_archive_workers', node=1, scope=self.marker('archive_scope'), seen=self.ts)
             self.insert(db, 'remote_archive_jobs', id=str(uuid4()), node=1, scope=self.marker('archive_scope'),

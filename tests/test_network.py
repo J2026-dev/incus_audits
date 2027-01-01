@@ -1,5 +1,6 @@
 """Ingress regressions: actual TLS files, local port conflicts and CDN URL choices."""
 from contextlib import ExitStack, redirect_stdout
+import errno
 from io import BytesIO, StringIO
 import os
 from pathlib import Path
@@ -108,6 +109,52 @@ class Ingress(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '无法绑定'):
                     network.check_ports(values, dict(values))
             self.assertEqual(busy.getsockname()[1], int(selected))
+
+    def test_ipv6_unavailable_during_create_option_or_bind_is_skipped(self):
+        values = dict(IA_WEB_MODE='cloudflare', IA_ORIGIN_PORT='18443')
+        for phase, code in (('create', errno.EAFNOSUPPORT), ('create', errno.EPROTONOSUPPORT),
+                            ('option', errno.ENOPROTOOPT), ('bind', errno.EADDRNOTAVAIL),
+                            ('bind', errno.EAFNOSUPPORT)):
+            with self.subTest(phase=phase, errno=code):
+                ipv4, ipv6 = MagicMock(), MagicMock()
+                unavailable = OSError(code, 'IPv6 unavailable')
+
+                def set_option(level, option, value):
+                    if (level, option) == (socket.IPPROTO_IPV6, socket.IPV6_V6ONLY):
+                        raise unavailable
+
+                if phase == 'option':
+                    ipv6.setsockopt.side_effect = set_option
+                if phase == 'bind':
+                    ipv6.bind.side_effect = unavailable
+                with (patch.object(socket, 'has_ipv6', True),
+                      patch.object(socket, 'socket', side_effect=[ipv4, unavailable if phase == 'create' else ipv6])):
+                    network.check_ports(values)
+
+                ipv4.bind.assert_called_once_with(('0.0.0.0', 18443))
+                ipv4.close.assert_called_once_with()
+                if phase != 'create':
+                    ipv6.close.assert_called_once_with()
+                if phase == 'option':
+                    ipv6.bind.assert_not_called()
+
+    def test_listener_errors_other_than_unavailable_ipv6_are_not_skipped(self):
+        values = dict(IA_WEB_MODE='cloudflare', IA_ORIGIN_PORT='18443')
+        for family, code in ((socket.AF_INET, errno.EADDRINUSE), (socket.AF_INET6, errno.EADDRINUSE),
+                             (socket.AF_INET, errno.EADDRNOTAVAIL), (socket.AF_INET6, errno.EACCES)):
+            with self.subTest(family=family, errno=code):
+                ipv4, ipv6 = MagicMock(), MagicMock()
+                busy = ipv4 if family == socket.AF_INET else ipv6
+                busy.bind.side_effect = OSError(code, 'cannot bind')
+                with (patch.object(socket, 'has_ipv6', True),
+                      patch.object(socket, 'socket', side_effect=[ipv4, ipv6]),
+                      self.assertRaisesRegex(ValueError, 'TCP 18443')):
+                    network.check_ports(values)
+
+                ipv4.close.assert_called_once_with()
+                if family == socket.AF_INET6:
+                    ipv6.bind.assert_called_once_with(('::', 18443))
+                    ipv6.close.assert_called_once_with()
 
     def test_certificate_bundle_cannot_escape_mount(self):
         for name in ('../../secrets', 'bundle-abc', '/tmp/cert', 'bundle-' + 'x' * 32):

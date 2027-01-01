@@ -1,5 +1,6 @@
 """Controller ingress settings shared by the installer and maintenance commands."""
 from pathlib import Path
+import errno
 import json
 import os
 import re
@@ -18,6 +19,9 @@ CF_HTTPS_PORTS = {443, 2053, 2083, 2087, 2096, 8443}
 PEM_LIMIT = 131072
 PARAMETER_ERROR = '请求参数不正确'
 HTTP_TO_HTTPS_SIGNATURE = b'Client sent an HTTP request to an HTTPS server'
+IPV6_UNAVAILABLE = {
+    errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.ENOPROTOOPT, errno.EADDRNOTAVAIL,
+}
 
 
 def read_env(folder):
@@ -91,17 +95,17 @@ def check_ports(values, previous=None):
             for family, address in ((socket.AF_INET, '0.0.0.0'), (socket.AF_INET6, '::')):
                 if family == socket.AF_INET6 and not socket.has_ipv6:
                     continue
-                sock = socket.socket(family, socket.SOCK_STREAM)
-                held.append(sock)
-                if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                if family == socket.AF_INET6:
-                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
                 try:
+                    sock = socket.socket(family, socket.SOCK_STREAM)
+                    held.append(sock)
+                    if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    if family == socket.AF_INET6:
+                        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
                     sock.bind((address, value))
                 except OSError as exc:
-                    if family == socket.AF_INET6 and exc.errno in (97, 99, 10047, 10049):
-                        continue  # IPv6 is disabled on this host.
+                    if family == socket.AF_INET6 and exc.errno in IPV6_UNAVAILABLE:
+                        continue
                     raise ValueError(f'TCP {value} 无法绑定，端口可能已占用，配置未保存') from None
     finally:
         for sock in held:

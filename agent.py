@@ -309,6 +309,13 @@ def process_start(pid, root):
         return None
 
 
+def run_incarnation(uuid, pid, started, birth, net):
+    if (uuid is not None and type(pid) is int and pid > 1 and
+            (birth is not None or isinstance(started, str) and bool(started))):
+        return hashlib.sha256(json.dumps((uuid, pid, started, birth, net)).encode()).hexdigest()
+    return None
+
+
 def interface_identity(interface):
     # Name alone can survive replacement of a NIC; Incus exposes the MAC and
     # link properties. Do not compare addresses (DHCP changes are not resets).
@@ -882,6 +889,7 @@ def inspection_result(sock, task, allow_inspection, rows, proc_root):
                 (task['project'], task['name']) or matches[0].get('status') != 'Running' or
                 matches[0].get('inspect_capable') is not True):
             raise InspectionError('not_reported')
+        reported_run = matches[0].get('incarnation')
         member = inspection_member(incus_get('/1.0', sock))
         query = {'project': task['project']}
         if member is not None:
@@ -902,6 +910,17 @@ def inspection_result(sock, task, allow_inspection, rows, proc_root):
             pid = state.get('pid')
             if state.get('status') != 'Running' or type(pid) is not int or pid <= 1:
                 raise InspectionError('not_running')
+            if reported_run is not None:
+                # The controller's newest heartbeat can still describe the
+                # old run if Incus restarted after sampling but before capture.
+                try:
+                    net = os.readlink(proc_root / str(pid) / 'ns' / 'net')
+                except OSError:
+                    net = None
+                started = state.get('started_at') or item.get('last_used_at')
+                current_run = run_incarnation(task['uuid'], pid, started, process_start(pid, proc_root), net)
+                if current_run != reported_run:
+                    raise InspectionError('identity_changed')
             return pid, item.get('last_used_at'), state.get('started_at'), state.get('processes')
 
         before = current()
@@ -1047,12 +1066,12 @@ class Sampler:
             uuid = instance_uuid(item)
             birth = process_start(pid, self.proc_root)
             key = (project, name, pid, started, uuid, birth)
-            incarnation_known = (uuid is not None and type(pid) is int and pid > 1 and
-                                 (birth is not None or isinstance(started, str) and bool(started)))
-            # A stable, opaque incarnation lets the controller discard evidence
-            # from the previous run even if it never observed Stopped.
+            # A stable, opaque incarnation lets both sides discard evidence
+            # from the previous run even if no one observed Stopped.
+            incarnation = run_incarnation(uuid, pid, started, birth, net)
+            incarnation_known = incarnation is not None
             if incarnation_known:
-                row['incarnation'] = hashlib.sha256(json.dumps((uuid, pid, started, birth, net)).encode()).hexdigest()
+                row['incarnation'] = incarnation
             # Same namespace/PID safeguards as the ordinary isolation estimate;
             # do not attribute known shared or raw-LXC network traffic to a tenant.
             scan_targets = [] if (incarnation_known and auto_isolated and scan_budget > 0 and

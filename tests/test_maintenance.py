@@ -27,11 +27,11 @@ class Maintenance(unittest.TestCase):
         self.b = dict(self.a, name='b', uuid=str(uuid4()), tcp=0)
         self.reason = 'private maintenance memo'
 
-    def report(self, *rows, advance=15, token=None, deliver_abuse=True):
+    def report(self, *rows, advance=15, token=None, deliver_abuse=True, lag=0):
         self.ts += advance
         with s.connect(self.path, True) as db:
             return s.report(db, token or self.token, dict(instances=list(rows), version='test',
-                            arch='test', sampled=self.ts), response=True, deliver_abuse=deliver_abuse)
+                            arch='test', sampled=self.ts - lag), response=True, deliver_abuse=deliver_abuse)
 
     def hold(self, row=None, *, minutes=20, node=1, **override):
         data = dict(node=node, minutes=minutes, reason=self.reason,
@@ -256,6 +256,65 @@ class Maintenance(unittest.TestCase):
         self.assertEqual(self.records('SELECT uuid,target,source FROM maintenance_holds'),
                          [dict(uuid=banned['uuid'], target=control.target_of(banned), source='unban')])
 
+    def test_manual_clear_does_not_admit_inflight_maintenance_sample(self):
+        self.policy()
+        self.report(self.a)
+        self.hold()  # Node-wide rather than instance scope.
+        self.report(self.a)
+        self.ts += 10
+        self.hold(minutes=0)
+        self.assertNotIn('command', self.report(self.a, advance=5, lag=10))
+        self.assertEqual(self.obs(), [])
+        self.assertNotIn('command', self.report(self.a, advance=5))
+        self.assertEqual(self.report(self.a)['command']['uuid'], self.a['uuid'])
+
+    def test_expiry_fences_only_automatic_traffic_even_after_cleanup(self):
+        p = abuse.default_policy()
+        p['enabled'] = True
+        for key, rule in p['rules'].items():
+            rule['enabled'] = key == 'traffic'
+        p['rules']['traffic']['threshold_gb'] = 1
+        with s.connect(self.path, True) as db:
+            abuse.configure(db, dict(id=1, confirm='node', policy=p))
+        zero = dict(self.a, sample_span=15, rx_bytes=0, tx_bytes=0)
+        high = dict(zero, rx_bytes=1_100_000_000)
+        self.report(zero)
+        self.ts += 5
+        self.hold(self.a, minutes=1)
+        self.report(zero, advance=10)
+        for _ in range(3):
+            self.report(zero)
+        # The hold ends at +65 between samples at +60 and +75.
+        self.ts += 5
+        with s.connect(self.path, True) as db:
+            maintenance.maintain(db, self.ts)
+        self.assertEqual(self.records('SELECT * FROM maintenance_holds'), [])
+        self.assertNotIn('command', self.report(high, advance=10))
+        self.assertEqual(self.records('SELECT span,rx,tx FROM abuse_observations'),
+                         [dict(span=None, rx=None, tx=None)])
+        self.assertEqual(sum(r['rx'] or 0 for r in self.records('SELECT rx FROM hourly')), high['rx_bytes'])
+        self.assertNotIn('command', self.report(zero))
+        self.assertEqual(self.report(high)['command']['uuid'], self.a['uuid'])
+
+    def test_recovering_abnormal_peer_vetoes_without_admitting_old_hits(self):
+        self.policy()
+        busy = dict(self.b, tcp=900)
+        self.report(self.a, self.b)
+        self.ts += 1
+        self.hold(self.a, minutes=1)
+        self.report(self.a, self.b, advance=14)
+        self.report(self.a, self.b)
+        self.report(self.a, self.b)
+        self.report(self.a, busy)
+        # No periodic cleanup: the natural cutoff must still take effect.
+        self.assertNotIn('command', self.report(self.a, busy))
+        cases = self.records('SELECT uuid,status,error,context FROM abuse_cases')
+        self.assertEqual([(r['uuid'], r['status'], r['error']) for r in cases],
+                         [(busy['uuid'], 'suppressed', 'shared_anomaly')])
+        self.assertEqual(json.loads(cases[0]['context'])['safety']['held_potential'], 1)
+        self.assertEqual(self.records('SELECT * FROM abuse_admissions'), [])
+        self.assertEqual(self.report(dict(self.a, tcp=0), busy)['command']['uuid'], busy['uuid'])
+
     def test_epoch_and_identity_isolation_and_cleanup(self):
         self.report(self.a)
         self.hold(self.a)
@@ -264,6 +323,9 @@ class Maintenance(unittest.TestCase):
         self.assertNotIn('command', self.report(replacement))
         self.assertIsNone(self.state()['instances'][0]['maintenance'])
         self.assertEqual(self.report(replacement)['command']['uuid'], replacement['uuid'])
+        self.hold(replacement)
+        self.hold(replacement, minutes=0)
+        self.assertEqual(len(self.records('SELECT * FROM maintenance_boundaries')), 1)
         self.hold()
         self.report(self.a, token=self.other_token)
         with s.connect(self.path, True) as db:
@@ -273,6 +335,7 @@ class Maintenance(unittest.TestCase):
             self.assertIn(maintenance.NODE_SCOPE, maintenance.active_scopes(db, 1, self.ts))
             old_token = self.token
             self.token = s.enroll(db, pairing)
+        self.assertEqual(self.records('SELECT * FROM maintenance_boundaries'), [])
         with self.assertRaises(s.Denied):
             self.report(self.a, token=old_token)
         self.report(self.a)

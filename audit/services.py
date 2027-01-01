@@ -22,7 +22,7 @@ from . import notify, pool_history, webdav_check, downsample, rollups
 
 LEVELS = {'process': 0, 'snapshot': 0, 'hour': 3600, 'day': 86400}
 TG_DIGEST_WINDOWS = {'tg_digest_daily': 1, 'tg_digest_weekly': 7}
-TG_DIGEST_GRACE = 900
+TG_DIGEST_GRACE = notify.DIGEST_GRACE
 TG_THRESHOLD = 'tg_pool_threshold'
 TG_QUIET_ZONE = 'tg_quiet_zone:'
 TG_QUIET_START, TG_QUIET_END = 'tg_quiet_start', 'tg_quiet_end'
@@ -332,6 +332,29 @@ def cdn_context(row, geo):
         return None  # Geographic data are optional and must not prevent AI review.
 
 
+_METRIC_BINDING_FIELDS = frozenset(('uuid', 'node_revision'))
+
+
+def _validate_metric_binding(db, data, target):
+    """Verify the ordinary audit form's selection in the evidence transaction."""
+    from . import control, remote_backup
+
+    s.require(_METRIC_BINDING_FIELDS <= data.keys(), '指标审计身份字段不完整')
+    uuid = control.identity(data['uuid'])
+    revision = data['node_revision']
+    s.require(uuid and isinstance(revision, str) and len(revision) == 32, '指标审计身份字段无效')
+    node = db.execute('SELECT * FROM nodes WHERE id=?', (s.number(data['id'], 1),)).fetchone()
+    s.require(node and node['management_revision'] == revision, '节点身份已变化，请刷新后重新选择审计对象')
+    ts = s.now()
+    s.require(remote_backup._current(node, ts) and not remote_backup._rebind_pending(db, node, ts),
+              '节点离线、数据过期或正在重新绑定')
+    rows = json.loads(node['snapshot'])
+    matches = [row for row in rows if control.target_of(row) == target]
+    s.require(len(matches) == 1 and matches[0].get('uuid') == uuid and
+              sum(row.get('uuid') == uuid for row in rows) == 1 and matches[0]['status'] == 'Running',
+              '实例身份已变化、不唯一或当前未运行，请刷新后重新选择审计对象')
+
+
 def evidence(db, node_id, target, level, geo=None):
     s.require(level in LEVELS)
     node = db.execute('SELECT * FROM nodes WHERE id=?', (s.number(node_id),)).fetchone()
@@ -451,26 +474,34 @@ def telegram_digest(db, days, ts, tone):
 
     queue = db.execute('SELECT count(*) FROM outbox').fetchone()[0]
     settings = {row['key']: row['value'] for row in db.execute(
-        "SELECT key,value FROM kv WHERE key IN ('event_days','tg_expired_count')")}
+        "SELECT key,value FROM kv WHERE key IN ('event_days','tg_expired_count','tg_suppressed_count')")}
     retention = settings.get('event_days', s.RULES['event_days'][0])
     return notify.digest(days, start, ts, events, nodes, actions, queue,
-                         settings.get('tg_expired_count'), retention, tone)
+                         settings.get('tg_expired_count'), retention, tone,
+                         suppressed=settings.get('tg_suppressed_count'))
 
 
 def queue_telegram_digests(db, cfg, ts, tone):
-    day = ts // 86400
+    today = ts // 86400
+    # Manual release clears the outbox cutoff, but a digest scheduled before
+    # that release is still a missed slot and must not be replayed.
+    muted_until = max(cfg.get('mute', 0), cfg.get('tg_unmuted_at', 0))
     for key, days in TG_DIGEST_WINDOWS.items():
         minute = cfg.get(key, -1)
-        if not 0 <= minute <= 1439 or (days == 7 and (day + 3) % 7 != 0):
+        if not 0 <= minute <= 1439:
             continue
+        day = today if days == 1 else today - (today + 3) % 7  # Monday UTC
         slot = day * 86400 + minute * 60
+        if slot > ts:
+            day -= days
+            slot -= days * 86400
         marker = key + '_day'
-        if not slot <= ts < slot + TG_DIGEST_GRACE or cfg.get(marker, -1) >= day:
+        if ts - slot >= TG_DIGEST_GRACE or cfg.get(marker, -1) >= day:
             continue
         # Commit the marker with the optional enqueue, including a deliberately
         # suppressed slot. A lag or restart must not replay a missed digest.
         s.put(db, marker, day)
-        if cfg.get('mute', 0) > slot:
+        if muted_until > slot:
             continue
         body = telegram_digest(db, days, ts, tone)
         db.execute('INSERT INTO outbox(ts,body,kind) VALUES(?,?,?)', (slot, body, key))
@@ -515,10 +546,12 @@ def telegram_command(db, message, allowed, tone='cat'):
         state = ('静音至 ' + notify.timestamp(mute) if mute > ts else
                  '夜间静默（关键结果仍正常推送）' if telegram_quiet(cfg, ts) else '正常推送')
         pending = db.execute('SELECT count(*) FROM outbox').fetchone()[0]
-        expired = s.settings(db).get('tg_expired_count', 0)
+        expired = notify.count_text(cfg.get('tg_expired_count'))
+        suppressed = notify.count_text(cfg.get('tg_suppressed_count'))
         return say('值班总览') + (f'\n节点在线：{sum(s.online(n,ts) for n in nodes)}/{len(nodes)}'
                 f'\n活动风险：{count} · 待确认已阅：{unacked}\n通知：{state}\n'
-                f'待发送：{pending} · 累计过期未送达：{expired}\n时间：{notify.timestamp(ts)}\n'
+                f'待发送：{pending} · 累计过期未送达：{expired} · 累计静音清理：{suppressed}\n'
+                f'时间：{notify.timestamp(ts)}\n'
                 '/nodes 查看节点 · /alerts 查看风险 · /health 查看容量')
     if cmd in ('/nodes', '/alerts', '/health'):
         try:
@@ -584,13 +617,19 @@ def telegram_command(db, message, allowed, tone='cat'):
         except ValueError:
             return usage('/mute 分钟（1–1440）')
         until = ts + minutes * 60
+        s.expire_outbox(db, ts)  # Account for any timeouts before this mute starts.
         s.put(db, 'mute', until)
+        s.expire_outbox(db, ts)
         s.log(db, f'TG 通知静音 {minutes} 分钟')
         operations.record(db, ts, 'telegram', 'tg/mute')
         return say(f'通知静音 {minutes} 分钟，至 {notify.timestamp(until)}。\n监测继续；静音期间告警不补发，/unmute 可提前恢复。')
     if cmd == '/unmute':
         if s.settings(db).get('mute', 0) > ts:
-            s.put(db, 'mute', ts)
+            # Drain muted rows before allowing a producer to enqueue again,
+            # even if both transactions use the same wall-clock second.
+            s.expire_outbox(db, ts)
+            s.put(db, 'mute', 0)
+            s.put(db, 'tg_unmuted_at', ts)
             s.log(db, 'TG 已恢复通知')
             operations.record(db, ts, 'telegram', 'tg/unmute')
             return say('已恢复通知，仅推送新的告警。/alerts 可查看当前风险。')
@@ -721,10 +760,20 @@ class Services:
             required = {'id', 'target', 'level'} | ({'inspection'} if level == 'process' else set())
             from . import risk_audit
             extras = {'preset'} | (risk_audit.FIELDS if 'event' in data else set())
+            bound_metrics = ('event' not in data and level in ('snapshot', 'hour', 'day') and
+                             bool(_METRIC_BINDING_FIELDS & data.keys()))
+            if bound_metrics:
+                extras |= _METRIC_BINDING_FIELDS
             s.require(set(data) - extras == required, '审计请求字段无效或缺少本次取证任务')
             captured = None
+            inspection_id = data['inspection'] if level == 'process' else None
             with s.connect(self.path) as db:
-                risk_audit.validate(db, data)
+                if bound_metrics:
+                    _validate_metric_binding(db, data, target)
+                else:
+                    # Event-bound audits retain the full event guard. Requests
+                    # with neither identity field keep the legacy contract.
+                    risk_audit.validate(db, data)
                 host, payload = evidence(db, data['id'], target, level, self.geo)
                 # Bind the report to the same read snapshot as the evidence,
                 # not a replacement host which may enroll during model I/O.
@@ -732,16 +781,16 @@ class Services:
                 host_epoch = source['host_epoch'] if source else None
                 if level == 'process':
                     captured = process_analysis.derived_evidence(inspection.for_analysis(
-                        db, data['id'], target, data['inspection']))
+                        db, data['id'], target, inspection_id))
                     payload['process_snapshot'] = process_analysis.model_evidence(
                         captured, (host, *target.split('/'), env['AI_API_KEY']))
-            # Finish all auth/identity checks and release the read transaction before
-            # dispatch. Only the model call and persistence move off the HTTP thread.
+            # Release the evidence snapshot before scheduling the model call.
+            # Process evidence is checked again against a fresh snapshot at send.
             trace = ai_response.Trace(env.get('AI_STREAM'))
 
             def execute(ticket=None):
                 return self._manual_report(env, trace, data['id'], host, host_epoch, target, level, preset,
-                                           label, payload, captured, ticket)
+                                           label, payload, captured, ticket, inspection_id=inspection_id)
 
             if background is None:
                 return execute()
@@ -753,11 +802,17 @@ class Services:
             if not transferred:
                 self.ai_lock.release()
 
-    def _manual_report(self, env, trace, node_id, host, host_epoch, target, level, preset, label, payload, captured, ticket):
+    def _manual_report(self, env, trace, node_id, host, host_epoch, target, level, preset, label, payload, captured,
+                       ticket, *, inspection_id=None):
         from . import presets
-        prompt = process_analysis.PROCESS_PROMPT if captured is not None else AI_SAFETY_PROMPT
+        prompt = presets.apply(process_analysis.PROCESS_PROMPT if captured is not None else AI_SAFETY_PROMPT, preset)
+        if inspection_id is not None:
+            # Do not send or save a stale capture as a model-error report. Close
+            # the read transaction before network I/O.
+            with s.connect(self.path) as db:
+                inspection.require_for_analysis(db, node_id, target, inspection_id)
         try:
-            content = model_review(env, presets.apply(prompt, preset), payload, trace=trace)
+            content = model_review(env, prompt, payload, trace=trace)
             status = 'succeeded'
         except Exception as exc:
             if captured is None:
@@ -935,7 +990,7 @@ class Services:
                         dest.execute('DELETE FROM outbox')
                         # A restored snapshot must never replay queued container operations.
                         for table in ('commands', 'inspection_jobs', 'audit_receipts', 'abuse_observations',
-                                      'backup_latest', 'maintenance_holds',
+                                      'backup_latest', 'maintenance_holds', 'maintenance_boundaries',
                                        'remote_backup_jobs', 'remote_backup_workers',
                                        'remote_restore_jobs', 'remote_restore_workers',
                                        'remote_archive_jobs', 'remote_archive_workers', 'remote_archive_catalog',
@@ -1070,15 +1125,11 @@ class Services:
                 return  # Avoid a write transaction on every idle poll.
             with s.connect(self.path, True) as db:
                 cfg = s.settings(db)
-                cutoff = cfg.get('mute', 0)
-                # Explicit mute suppresses older messages; otherwise critical outcomes get a longer retry horizon.
-                if cutoff:
-                    db.execute('DELETE FROM outbox WHERE ts<?', (cutoff,))
-                s.expire_outbox(db, s.now())
+                ts = s.now()
+                s.expire_outbox(db, ts)
                 rows = s.records(db, 'SELECT * FROM outbox ORDER BY id LIMIT 8')
             if not rows:
                 return
-            ts = s.now()
             silent = False
             if telegram_quiet(cfg, ts):
                 # Telegram applies disable_notification per message. Never mix

@@ -613,6 +613,23 @@ class Protocol(unittest.TestCase):
             self.assertEqual(self.result()['error'], 'not_local')
             collect.assert_not_called()
 
+    def test_reported_run_must_match_even_before_new_heartbeat(self):
+        self.state['started_at'] = 'fixture-start'
+        self.rows[0]['incarnation'] = agent.run_incarnation(UUID, 200, 'fixture-start', 123, 'net:[42]')
+        evidence = Fixture().collect()
+        with patch('agent.incus_get', side_effect=self.get), patch('agent.os.readlink', return_value='net:[42]'), \
+                patch('agent.process_start', return_value=456), patch('agent.collect_inspection') as collect:
+            self.assertEqual(self.result()['error'], 'identity_changed')
+            collect.assert_not_called()  # Incus fields and PID match, but PID was reused.
+        with patch('agent.incus_get', side_effect=self.get), patch('agent.os.readlink', return_value='net:[42]'), \
+                patch('agent.process_start', side_effect=[123, 456]), \
+                patch('agent.collect_inspection', return_value=evidence) as collect:
+            self.assertEqual(self.result()['error'], 'identity_changed')
+            collect.assert_called_once()
+        with patch('agent.incus_get', side_effect=self.get), patch('agent.os.readlink', return_value='net:[42]'), \
+                patch('agent.process_start', return_value=123), patch('agent.collect_inspection', return_value=evidence):
+            self.assertEqual(self.result(), {'id': TASK, 'ok': True, 'evidence': evidence})
+
     def test_capability_reporting_independent_of_control(self):
         sampler = agent.Sampler('/fake/socket', False, ROOT)
         item = dict(self.item, state=self.state)

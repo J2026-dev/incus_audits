@@ -3,7 +3,7 @@ import json
 import re
 from uuid import uuid4
 
-from . import control, notify, store as s
+from . import control, notify, operations, store as s
 from backup_status import (PROGRESS_MAX_BYTES, TIMELINE_PHASES, validate_backup_progress,
                            validate_backup_timeline)
 
@@ -82,21 +82,39 @@ def _queue_result(db, name, target, status, error, ts):
                (ts, notify.backup_result(name, target, error), notify.BACKUP_RESULT + status))
 
 
-def _expire(db, ts, ident=None):
+def _notify_expirations(db, rows):
+    if rows and _notify_enabled(db):
+        for row in rows:
+            node = db.execute('SELECT name FROM nodes WHERE id=?', (row['node'],)).fetchone()
+            if node:
+                _queue_result(db, node['name'], row['target'], row['status'], row['error'], row['finished'])
+
+
+def _expire_pending(db, ts, ident=None, *, scheduled_only=False):
+    # The persisted deadline is authoritative for both kinds of job: the slot
+    # closing edge for scheduled jobs, five minutes after creation for manual ones.
     scope = '' if ident is None else ' AND node=?'
-    node_arg = () if ident is None else (ident,)
-    enabled = _notify_enabled(db)
-    returning = ' RETURNING node,target,status,error,finished' if enabled else ''
-    for query, args in (("UPDATE remote_backup_jobs SET status='expired',finished=expires,error='not_claimed' "
-                         "WHERE status='pending' AND expires<=?", (ts,)),
-                        ("UPDATE remote_backup_jobs SET status='uncertain',finished=?,error='needs_review' "
-                         "WHERE status='claimed' AND claimed<=?", (ts, ts - RESULT_SECONDS))):
-        changed = db.execute(query + scope + returning, (*args, *node_arg))
-        if enabled:
-            for row in changed.fetchall():
-                node = db.execute('SELECT name FROM nodes WHERE id=?', (row['node'],)).fetchone()
-                if node:
-                    _queue_result(db, node['name'], row['target'], row['status'], row['error'], row['finished'])
+    if scheduled_only:
+        scope += ' AND EXISTS (SELECT 1 FROM backup_schedule_slots b WHERE b.job=remote_backup_jobs.id)'
+    args = (ts,) if ident is None else (ts, ident)
+    rows = db.execute("UPDATE remote_backup_jobs SET status='expired',finished=expires,error='not_claimed' "
+                      "WHERE status='pending' AND expires<=?" + scope +
+                      ' RETURNING id,node,target,status,error,finished', args).fetchall()
+    for row in rows:
+        db.execute("UPDATE backup_schedule_slots SET outcome='cancelled',reason='window_closed' "
+                   "WHERE job=? AND outcome='queued' AND reason IS NULL", (row['id'],))
+    _notify_expirations(db, rows)
+    return len(rows)
+
+
+def _expire(db, ts, ident=None):
+    _expire_pending(db, ts, ident)
+    scope = '' if ident is None else ' AND node=?'
+    args = (RESULT_SECONDS, ts - RESULT_SECONDS) if ident is None else (RESULT_SECONDS, ts - RESULT_SECONDS, ident)
+    rows = db.execute("UPDATE remote_backup_jobs SET status='uncertain',finished=claimed+?,error='needs_review' "
+                      "WHERE status='claimed' AND claimed<=?" + scope +
+                      ' RETURNING node,target,status,error,finished', args).fetchall()
+    _notify_expirations(db, rows)
 
 
 def _active_claim(row, ts):
@@ -260,7 +278,20 @@ def claim(db, token, data):
                      (ident,)).fetchone()
     if not row:
         return {'job': None}
-    if not _eligible(_snapshot(node, row['target'], row['uuid']), bool(row['allow_stop'])):
+    eligible = _eligible(_snapshot(node, row['target'], row['uuid']), bool(row['allow_stop']))
+    # Reconciliation and preflight ran under the write lock, but wall time
+    # isn't locked. Make the final delivery decision against the fresh clock.
+    wall = s.now()
+    if wall < max(ts, row['created']):
+        backup_schedules.cancel_rollback(db, row['id'], wall)
+        return {'job': None}
+    if wall >= row['expires']:
+        _expire_pending(db, wall, ident)
+        return {'job': None}
+    if not _current(node, wall):
+        return {'job': None}
+    ts = wall
+    if not eligible:
         db.execute("UPDATE remote_backup_jobs SET status='failed',finished=?,error='preflight' WHERE id=?", (ts, row['id']))
         if _notify_enabled(db):
             _queue_result(db, node['name'], row['target'], 'failed', 'preflight', ts)
@@ -293,6 +324,7 @@ def result(db, token, data):
     s.require(row['claimed'] is not None)
     ts = s.now()
     if row['status'] == 'claimed' and row['claimed'] + RESULT_SECONDS > ts:
+        ts = max(ts, row['claimed'])  # A backward clock must not produce a negative duration.
         db.execute('UPDATE remote_backup_jobs SET status=?,finished=?,error=?,artifact=? WHERE id=?',
                    (status, ts, error, artifact, job))
         # Queue only for the first accepted terminal receipt, in the job write
@@ -381,7 +413,9 @@ def clear_node(db, ident):
 def maintain(db, ts):
     _expire(db, ts)
     db.execute('DELETE FROM remote_backup_workers WHERE seen<=?', (ts - READY_SECONDS,))
-    db.execute('DELETE FROM remote_backup_jobs WHERE finished<?', (ts - HISTORY_SECONDS,))
+    cutoff = ts - HISTORY_SECONDS
+    operations.preserve_backup_cleanup(db, ts, cutoff)
+    db.execute('DELETE FROM remote_backup_jobs WHERE finished<?', (cutoff,))
 
 
 def enrich(db, nodes, ts):

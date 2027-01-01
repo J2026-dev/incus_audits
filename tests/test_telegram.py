@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch, Mock
 
-from audit import administrators, notify, store as s
+from audit import administrators, health, notify, store as s
 from audit.services import (Services, configure_telegram_digest, configure_telegram_notifications,
                             queue_telegram_digests, report_telegram_capacity, telegram_command,
                             telegram_preferences, telegram_quiet)
@@ -170,6 +170,59 @@ class TelegramTests(unittest.TestCase):
             queue_telegram_digests(db, s.settings(db), tuesday + 2 * 86400, 'plain')
             queue_telegram_digests(db, s.settings(db), slot + 7 * 86400, 'plain')
             self.assertEqual(db.execute('SELECT kind FROM outbox').fetchone()[0], 'tg_digest_weekly')
+
+    def test_midnight_digest_grace_uses_monday_slot_and_persists_deduplication(self):
+        monday = int(datetime(2026, 1, 5, tzinfo=timezone.utc).timestamp())
+        slot = monday + 23 * 3600 + 59 * 60
+        with s.connect(self.path, True) as db:
+            configure_telegram_digest(db, dict(tg_digest_daily=1439, tg_digest_weekly=1439))
+        for delay in (30, 60, 90, 899, 900, 901):
+            with self.subTest(delay=delay):
+                with s.connect(self.path, True) as db:
+                    db.execute('DELETE FROM outbox')
+                    db.execute("DELETE FROM kv WHERE key IN ('tg_digest_daily_day','tg_digest_weekly_day')")
+                    queue_telegram_digests(db, s.settings(db), slot + delay, 'plain')
+                with s.connect(self.path, True) as db:
+                    cfg = s.settings(db)
+                    queue_telegram_digests(db, cfg, slot + delay + 1, 'plain')
+                    rows = [tuple(r) for r in db.execute('SELECT kind,ts FROM outbox ORDER BY id')]
+                    expected = [('tg_digest_daily', slot), ('tg_digest_weekly', slot)] if delay < 900 else []
+                    self.assertEqual(rows, expected)
+                    for key in ('tg_digest_daily_day', 'tg_digest_weekly_day'):
+                        self.assertEqual(cfg.get(key), monday // 86400 if delay < 900 else None)
+
+    def test_queued_digests_are_not_delivered_at_the_grace_deadline(self):
+        self.ts = int(datetime(2026, 1, 5, 23, 59, tzinfo=timezone.utc).timestamp())
+        with s.connect(self.path, True) as db:
+            configure_telegram_digest(db, dict(tg_digest_daily=1439, tg_digest_weekly=1439))
+            queue_telegram_digests(db, s.settings(db), self.ts + 899, 'plain')
+        self.enqueue('ordinary exact boundary')
+        self.ts += 900
+        with patch.object(s, 'now', return_value=self.ts), patch.object(self.svc, 'telegram', side_effect=[[], True]) as bot:
+            self.svc.poll()
+        sent = bot.call_args.kwargs['text']
+        self.assertIn('ordinary exact boundary', sent)
+        self.assertNotIn('【值班日报】', sent)
+        self.assertNotIn('【值班周报】', sent)
+        self.assertEqual(self.pending(), 0)
+        self.assertIn('累计过期未送达：2', self.command('/status'))
+
+    def test_manually_released_mute_does_not_replay_midnight_digest_slot(self):
+        slot = int(datetime(2026, 1, 5, 23, 59, tzinfo=timezone.utc).timestamp())
+        self.ts = slot - 30
+        with s.connect(self.path, True) as db:
+            configure_telegram_digest(db, dict(tg_digest_daily=1439, tg_digest_weekly=1439))
+        with patch.object(s, 'now', side_effect=lambda: self.ts):
+            self.command('/mute 5')
+            self.ts = slot + 90
+            self.command('/unmute')
+            self.svc.tick()
+        self.assertEqual(self.pending(), 0)
+        with s.connect(self.path) as db:
+            cfg = s.settings(db)
+            self.assertEqual(cfg['tg_digest_daily_day'], slot // 86400)
+            self.assertEqual(cfg['tg_digest_weekly_day'], slot // 86400)
+            self.assertNotIn('tg_expired_count', cfg)
 
     def test_tick_schedules_only_with_configured_telegram(self):
         monday = int(datetime(2026, 1, 5, tzinfo=timezone.utc).timestamp())
@@ -488,6 +541,77 @@ class TelegramTests(unittest.TestCase):
             self.svc.poll()
         self.assertEqual(self.pending(), 0)
         self.assertEqual([c.args[0] for c in bot.call_args_list], ['getUpdates', 'sendMessage', 'getUpdates'])
+
+    def test_unmute_drops_only_transactions_before_release_at_same_second(self):
+        with patch.object(s, 'now', return_value=self.ts):
+            self.command('/mute 1')
+            self.enqueue('before transaction')
+            self.enqueue('future-stamped during mute', ts=self.ts + 60)
+            update = dict(update_id=5, message=self.message('/unmute'))
+
+            def telegram(method, token, **payload):
+                if method == 'getUpdates':
+                    return [update]
+                if '已恢复通知' in payload['text']:
+                    self.enqueue('after transaction')
+                    self.enqueue('after transaction, older timestamp', ts=self.ts - 1)
+                return True
+
+            with patch.object(self.svc, 'telegram', side_effect=telegram) as bot:
+                self.svc.poll()
+                self.svc.poll()
+            sent = bot.call_args.kwargs['text']
+            self.assertIn('after transaction', sent)
+            self.assertIn('after transaction, older timestamp', sent)
+            self.assertNotIn('before transaction', sent)
+            self.assertNotIn('future-stamped during mute', sent)
+            self.assertEqual(self.pending(), 0)
+            status = self.command('/status')
+        self.assertIn('累计静音清理：2', status)
+        self.assertIn('累计过期未送达：未记录', status)
+
+    def test_mute_cleanup_during_flood_backoff_precedes_expiry(self):
+        clock = 1000
+        flood = notify.TelegramError(429, {'parameters': {'retry_after': 1200}})
+        with patch.object(s, 'now', side_effect=lambda: self.ts), \
+                patch('audit.services.time.monotonic', side_effect=lambda: clock), \
+                patch.object(self.svc, 'telegram', side_effect=flood) as bot:
+            self.command('/mute 1')
+            self.enqueue('muted ordinary')
+            self.enqueue('muted critical', 'abuse:1')
+            self.svc.poll()
+            self.ts += 60  # A new arrival exactly at natural release is not muted.
+            self.enqueue('naturally released but eventually stale')
+            self.ts += 1139
+            clock += 1199
+            self.enqueue('fresh after natural release')
+            self.svc.poll()
+            self.svc.tick()
+            self.svc.tick()  # Already reconciled rows cannot increment twice.
+            self.assertEqual([call.args[0] for call in bot.call_args_list], ['getUpdates'])
+            self.assertEqual(self.pending(), 1)
+            status = self.command('/status')
+        self.assertIn('累计静音清理：2', status)
+        self.assertIn('累计过期未送达：1', status)
+
+    def test_counter_missing_zero_and_positive_in_read_only_views(self):
+        for value in (None, 0, 3):
+            with self.subTest(value=value):
+                if value is not None:
+                    with s.connect(self.path, True) as db:
+                        s.put(db, 'tg_expired_count', value)
+                        s.put(db, 'tg_suppressed_count', value)
+                word = '未记录' if value is None else str(value)
+                for label in ('累计过期未送达', '累计静音清理'):
+                    self.assertIn(f'{label}：{word}', self.command('/status'))
+                    self.assertIn(f'{label} {word}', self.command('/digest'))
+                with s.connect(self.path) as db:
+                    view = health.snapshot(db, services=self.svc, geo=None)
+                    check = next(check for check in view['checks'] if check['id'] == 'notifications')
+                    self.assertIn(f'累计过期未送达：{word}。', check['details'])
+                    self.assertIn(f'累计静音清理：{word}。', check['details'])
+                    self.assertEqual(s.settings(db).get('tg_expired_count'), value)
+                    self.assertEqual(s.settings(db).get('tg_suppressed_count'), value)
 
     def test_delayed_terminal_outcomes_and_expiry_are_visible(self):
         self.enqueue('old normal', ts=self.ts-901)

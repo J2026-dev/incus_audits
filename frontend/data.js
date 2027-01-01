@@ -12,7 +12,7 @@ const validCleanupMinute = minute => minute === -1 || (integer(minute) && minute
 const tableLabel = name => name === "history_rollups" ? "历史汇总（history_rollups）" : name;
 const BUCKETS = [5, 15, 60];
 const DOWNSAMPLE_CONFIRM = "保存降采样策略";
-const RUN_LABELS = {idle:"空闲", running:"运行中", error:"执行出错"};
+const RUN_LABELS = {idle:"空闲", running:"运行中", error:"执行出错", pending:"等待按当前策略处理", not_applicable:"当前保留期不适用"};
 const validDownsamplePolicy = row => record(row) && integer(row.after_hours) && row.after_hours <= 335 &&
   BUCKETS.includes(row.bucket_minutes);
 const samePolicy = (a, b) => a?.after_hours === b?.after_hours && a?.bucket_minutes === b?.bucket_minutes;
@@ -318,6 +318,7 @@ export function createDataViews({api, hasPermission, getState, isActive,
           <p>${override ? "节点覆盖" : "继承全局"}：${policyText(override || downsample.global)}</p>
           ${integer(run?.through_ts) && state === "running" ? `<small>正在处理 ${esc(date(run.through_ts))} 起的历史</small>` : ""}
           ${state === "error" ? "<small>本批已回滚，主控将从上次进度重试。</small>" : ""}
+          ${state === "not_applicable" ? "<small>明细保留期不长于降采样起点，当前无可处理范围。以下累计保持不变。</small>" : ""}
           <dl class="data-counts"><div><dt>累计原始行</dt><dd>${count(run?.raw_rows)}</dd></div>
             <div><dt>累计汇总行</dt><dd>${count(run?.rollup_rows)}</dd></div>
             <div><dt>累计逻辑节省</dt><dd>${esc(bytes(run?.saved_bytes))}</dd></div></dl></details>`;

@@ -249,9 +249,10 @@ class ProcessService(unittest.TestCase):
 
     def test_process_model_and_saved_evidence(self):
         snap=snapshot([process(comm='squid',flags=['proxy_tool'])])
-        with patch('audit.services.inspection.for_analysis',return_value=snap) as inspect, patch(
+        with patch('audit.services.inspection.require_for_analysis', return_value=json.dumps(snap)) as inspect, patch(
                 'audit.services.request',return_value={'choices':[{'message':{'content':'## 风险等级：中'}}]}) as request:
             self.service.analyze(self.data)
+        self.assertEqual(inspect.call_count, 2)
         self.assertEqual(inspect.call_args.args[1:],(1,self.target,'example-job'))
         _, body, headers=request.call_args.args
         self.assertIn('进程伪装',body['messages'][0]['content'])
@@ -268,7 +269,7 @@ class ProcessService(unittest.TestCase):
 
     def test_failed_model_still_saves_actual_snapshot(self):
         snap=snapshot([process(comm='sshd')])
-        with patch('audit.services.inspection.for_analysis',return_value=snap), patch(
+        with patch('audit.services.inspection.require_for_analysis', return_value=json.dumps(snap)), patch(
                 'audit.services.request',side_effect=OSError('secret-url')):
             self.service.analyze(self.data)
         with s.connect(self.path) as db:
@@ -279,7 +280,7 @@ class ProcessService(unittest.TestCase):
     def test_slow_model_preserves_snapshot_and_reports_actual_wait_without_retry(self):
         snap = snapshot([process(comm='sshd')])
         self.service.env['AI_TIMEOUT_SECONDS'] = 67
-        with patch('audit.services.inspection.for_analysis', return_value=snap), \
+        with patch('audit.services.inspection.require_for_analysis', return_value=json.dumps(snap)), \
                 patch('audit.services.request', side_effect=TimeoutError('private-provider-error')) as outbound:
             result = self.service.analyze(self.data)
             self.assertEqual((result['status'], result['ai_status'], result['report_id']), ('failed', 'failed', 1))

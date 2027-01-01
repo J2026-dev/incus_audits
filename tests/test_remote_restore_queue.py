@@ -110,6 +110,75 @@ class RestoreQueue(unittest.TestCase):
         self.assertNotIn('artifact', row)
         self.assertNotIn('hash', row)
 
+    def test_success_consumes_readiness_but_replay_keeps_a_new_poll(self):
+        self.ready()
+        job = self.enqueue()
+        self.assertEqual(self.ready()['job']['id'], job['id'])
+        data = dict(id=job['id'], status='succeeded', error=None, uuid=str(uuid4()))
+        self.write(restore.claim, self.other, dict(ready=True, project='other-project', pool='safe'))
+
+        def workers():
+            with s.connect(self.path) as db:
+                return {row['node']: row['seen'] for row in db.execute('SELECT node,seen FROM remote_restore_workers')}
+
+        before = workers()
+        self.assertEqual(self.write(restore.result, self.token, data), {'ok': True})
+        self.assertEqual(workers(), {2: before[2]})
+        with s.connect(self.path) as db:
+            self.assertEqual(restore.options(db, {'id': 1}), dict(ready=False, project=None, pool=None, busy=False))
+        with self.assertRaises(ValueError):
+            self.enqueue(new_name='another', confirm='recovery/another')
+        self.ts += 1
+        self.assertIsNone(self.ready()['job'])
+        self.assertEqual(self.write(restore.result, self.token, data), {'ok': True})
+        self.assertEqual(workers(), {1: self.ts, 2: before[2]})
+        self.assertEqual(self.enqueue(new_name='another', confirm='recovery/another')['status'], 'pending')
+
+    def test_failed_result_does_not_consume_readiness(self):
+        self.ready()
+        job = self.enqueue()
+        self.ready()
+        data = dict(id=job['id'], status='failed', error='preflight', uuid=None)
+        self.assertEqual(self.write(restore.result, self.token, data), {'ok': True})
+        self.assertEqual(self.enqueue(new_name='another', confirm='recovery/another')['status'], 'pending')
+
+    def test_result_during_rollback_cannot_finish_before_claim(self):
+        self.ready()
+        job = self.enqueue()
+        self.ready()
+        claimed = self.ts
+        self.ts -= 1
+        data = dict(id=job['id'], status='succeeded', error=None, uuid=str(uuid4()))
+        self.assertEqual(self.write(restore.result, self.token, data), {'ok': True})
+        self.ts = claimed + 5
+        self.assertEqual(self.write(restore.result, self.token, data), {'ok': True})
+        row = self.rows()[job['id']]
+        self.assertEqual((row['finished'], row['claimed']), (claimed, claimed))
+
+    def test_timeout_deadline_survives_delayed_maintenance_and_local_review(self):
+        job = self.seed_job('claimed')
+        maintained_first = self.seed_job('claimed', node=2)
+        deadline = self.rows()[job]['claimed'] + backup.RESULT_SECONDS
+        self.ts = deadline - 1
+        self.assertEqual(self.history(node=1)['rows'][0]['status'], 'claimed')
+        self.ts = deadline
+        projected = self.history(node=1)['rows'][0]
+        self.assertEqual((projected['status'], projected['finished']), ('uncertain', deadline))
+        data = dict(id=job, status='succeeded', error=None, uuid=str(uuid4()))
+        with self.assertRaises(ValueError):
+            self.write(restore.result, self.token, data)
+        # Review one overdue claim before maintenance and one after it.
+        self.ts += 45
+        self.review()
+        self.assertEqual(self.rows()[job]['finished'], deadline)
+        self.write(restore.maintain, self.ts)
+        self.assertEqual(self.rows()[maintained_first]['finished'], deadline)
+        self.review(self.other)
+        self.assertEqual(self.rows()[maintained_first]['finished'], deadline)
+        self.assertEqual(self.rows()[job]['finished'], projected['finished'])
+        with self.assertRaises(ValueError):
+            self.write(restore.result, self.token, data)
+
     def test_retained_source_and_project_change_preflight(self):
         self.ready()
         with self.assertRaises(ValueError):
@@ -143,6 +212,48 @@ class RestoreQueue(unittest.TestCase):
         self.assertEqual(self.history()['rows'][0]['status'], 'uncertain')
         with self.assertRaises(ValueError):
             self.write(restore.result, self.token, dict(id=job2['id'], status='succeeded', error=None, uuid=str(uuid4())))
+
+    def test_claim_expiring_during_artifact_validation_is_not_delivered(self):
+        self.ready()
+        job = self.enqueue()
+        deadline = job['created'] + backup.START_SECONDS
+        self.ts = deadline - 2
+        self.report()  # Fresh inventory; start the claim one second before expiry.
+        validate = backup._artifact
+
+        def at_deadline(value):
+            self.ts = deadline
+            return validate(value)
+
+        with patch.object(backup, '_artifact', side_effect=at_deadline) as validation:
+            self.assertIsNone(self.ready()['job'])
+        validation.assert_called_once_with(self.artifact)
+        row = self.rows()[job['id']]
+        self.assertEqual((row['status'], row['claimed'], row['finished'], row['error']),
+                         ('expired', None, deadline, 'not_claimed'))
+
+    def test_claim_rollback_during_artifact_validation_leaves_job_for_next_poll(self):
+        self.ready()
+        job = self.enqueue()
+        self.ts += 5
+        validate = backup._artifact
+
+        def rollback(value):
+            self.ts -= 1  # Inside the TTL, but before this claim started.
+            return validate(value)
+
+        with patch.object(backup, '_artifact', side_effect=rollback):
+            self.assertIsNone(self.ready()['job'])
+        row = self.rows()[job['id']]
+        self.assertEqual((row['status'], row['claimed']), ('pending', None))
+
+        def forward(value):
+            self.ts += 1
+            return validate(value)
+
+        with patch.object(backup, '_artifact', side_effect=forward):
+            self.assertEqual(self.ready()['job']['id'], job['id'])
+        self.assertEqual(self.rows()[job['id']]['claimed'], self.ts)
 
     def test_target_race_and_backup_exclusion(self):
         self.ready()

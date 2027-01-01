@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from audit import administrators as admins, backup_schedules as plans, database, operations, remote_backup as backup, store as s
+from audit import administrators as admins, backup_schedules as plans, database, notify, operations
+from audit import remote_backup as backup, store as s
 
 
 def utc(year=2026, month=1, day=5, hour=0, minute=0, second=0):
@@ -306,6 +307,98 @@ class BackupSchedules(unittest.TestCase):
         self.advance(self.ts + 300)
         self.assertIsNone(self.ready())
         self.assertEqual(self.sql('SELECT status FROM remote_backup_jobs')[0]['status'], 'expired')
+
+    def test_claim_resamples_wall_clock_after_preflight(self):
+        plan = self.create(enabled=True, window_minutes=1)
+        slot = plan['next_at']
+        self.advance(slot)
+        self.assertEqual(self.tick()['queued'], 1)
+        self.advance(slot + 58)
+        snapshot = backup._snapshot
+
+        def at_last_second(*args):
+            self.ts += 1
+            return snapshot(*args)
+
+        with patch.object(backup, '_snapshot', side_effect=at_last_second):
+            self.assertIsNotNone(self.ready())
+        self.assertEqual(self.sql('SELECT claimed FROM remote_backup_jobs'), [{'claimed': slot + 59}])
+
+    def test_claim_cannot_cross_scheduled_window_while_preflighting(self):
+        self.write(s.put, notify.BACKUP_ENABLED, 1)
+        plan = self.create(enabled=True, window_minutes=1)
+        slot = plan['next_at']
+        self.advance(slot + 59)
+        self.assertEqual(self.tick()['queued'], 1)
+        snapshot = backup._snapshot
+
+        def at_deadline(*args):
+            self.ts = slot + 60
+            return snapshot(*args)
+
+        with patch.object(backup, '_snapshot', side_effect=at_deadline):
+            self.assertIsNone(self.ready())
+        self.assertEqual(self.latest()['reason'], 'window_closed')
+        self.assertEqual(self.sql('SELECT status,claimed,finished,error FROM remote_backup_jobs'),
+                         [dict(status='expired', claimed=None, finished=slot + 60, error='not_claimed')])
+        self.write(backup.maintain, self.ts)
+        self.assertEqual(self.sql('SELECT kind FROM outbox'), [{'kind': 'tg_backup:expired'}])
+
+    def test_claim_rejects_in_window_rollback_during_preflight(self):
+        self.queued()
+        slot = self.ts
+        self.advance(slot + 5)
+        snapshot = backup._snapshot
+
+        def rollback(*args):
+            self.ts -= 1  # Still within the original window, but behind the preflight clock.
+            return snapshot(*args)
+
+        with patch.object(backup, '_snapshot', side_effect=rollback):
+            self.assertIsNone(self.ready())
+        self.assertEqual(self.latest()['reason'], 'clock_rollback')
+        self.advance(slot + 6)
+        self.assertIsNone(self.ready())
+        self.assertEqual(self.latest()['reason'], 'clock_rollback')
+
+    def test_window_expiry_matches_in_both_maintenance_orders_and_notifies_once(self):
+        plan = self.create(enabled=True, window_minutes=1)
+        self.write(s.put, notify.BACKUP_ENABLED, 1)
+        for i, maintenance_first in enumerate((True, False), 1):
+            with self.subTest(maintenance_first=maintenance_first):
+                slot = plan['next_at'] + (i - 1) * 86400
+                self.advance(slot)
+                self.assertEqual(self.tick()['queued'], 1)
+                job_id = self.latest()['job']['id']
+                self.advance(slot + 76)
+                projected = self.latest()
+                self.assertEqual((projected['outcome'], projected['reason']), ('cancelled', 'window_closed'))
+                self.assertEqual(self.sql('SELECT status FROM remote_backup_jobs WHERE id=?', (job_id,)),
+                                 [{'status': 'pending'}])  # Read-only projection.
+                first, second = (backup.maintain, plans.tick) if maintenance_first else (plans.tick, backup.maintain)
+                self.write(first, self.ts)
+                self.write(second, self.ts)
+                self.assertIsNone(self.ready())
+                self.write(first, self.ts)
+                self.assertEqual(self.latest(), projected)
+                self.assertEqual(self.sql('SELECT status,finished,error FROM remote_backup_jobs WHERE id=?', (job_id,)),
+                                 [dict(status='expired', finished=slot + 60, error='not_claimed')])
+                self.assertEqual(self.sql('SELECT outcome,reason FROM backup_schedule_slots WHERE job=?', (job_id,)),
+                                 [dict(outcome='cancelled', reason='window_closed')])
+                notices = self.sql('SELECT ts,kind FROM outbox ORDER BY id')
+                self.assertEqual(len(notices), i)
+                self.assertEqual(notices[-1], dict(ts=slot + 60, kind='tg_backup:expired'))
+
+    def test_expiry_passes_preserve_a_prior_slot_cancellation_reason(self):
+        plan = self.queued()
+        self.write(s.put, notify.BACKUP_ENABLED, 1)
+        self.revoke()
+        self.advance(plan['next_at'] + plan['window_minutes'] * 60)
+        self.write(backup.maintain, self.ts)
+        self.tick()
+        self.assertEqual(self.latest()['reason'], 'owner_revoked')
+        self.assertEqual(self.latest()['job']['status'], 'failed')
+        self.assertEqual(self.sql('SELECT * FROM outbox'), [])
 
     def test_clock_crossing_window_during_enqueue_rolls_back_job_and_log(self):
         plan = self.create(enabled=True, window_minutes=1)

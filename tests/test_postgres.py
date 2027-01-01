@@ -29,12 +29,12 @@ from backup_status import TIMELINE_PHASES
 
 
 EPHEMERAL = ('pairing', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations',
-             'backup_latest', 'maintenance_holds', 'remote_backup_workers', 'remote_backup_jobs',
+             'backup_latest', 'maintenance_holds', 'maintenance_boundaries', 'remote_backup_workers', 'remote_backup_jobs',
              'remote_restore_workers', 'remote_restore_jobs', 'backup_schedules', 'backup_schedule_slots',
              'remote_archive_workers', 'remote_archive_jobs', 'remote_archive_catalog',
              'data_inventory_state', 'data_retention_runs', 'tg_capacity_breaches', 'downsample_runs', 'audit_receipts')
 TABLES = ('pairing', 'nodes', 'host_snapshot', 'host_samples', 'pool_samples', 'pool_series', 'samples', 'hourly', 'events',
-          'backup_latest', 'maintenance_holds', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases', 'abuse_admissions', 'tg_capacity_breaches', 'remote_backup_workers', 'remote_backup_jobs', 'remote_restore_workers', 'remote_restore_jobs', 'backup_schedule_slots', 'backup_schedules', 'administrators', 'operations',
+          'backup_latest', 'maintenance_holds', 'maintenance_boundaries', 'instance_meta', 'reports', 'logs', 'kv', 'outbox', 'commands', 'inspection_jobs', 'abuse_observations', 'abuse_policies', 'abuse_cases', 'abuse_admissions', 'tg_capacity_breaches', 'remote_backup_workers', 'remote_backup_jobs', 'remote_restore_workers', 'remote_restore_jobs', 'backup_schedule_slots', 'backup_schedules', 'administrators', 'operations',
           'remote_archive_jobs', 'remote_archive_workers', 'remote_archive_catalog',
           'data_inventory_state', 'node_retention', 'data_retention_runs', 'downsample_runs', 'downsample_policy', 'history_rollups',
           'audit_receipts')
@@ -170,7 +170,8 @@ class PostgreSQLBackupUnit(unittest.TestCase):
             self.assertIn(flag, args)
         cleanup = deploy_args('psql', 'public.commands')
         self.assertIn('ON_ERROR_STOP=1', cleanup)
-        for table in ('abuse_observations', 'backup_latest', 'maintenance_holds', 'remote_backup_workers',
+        for table in ('abuse_observations', 'backup_latest', 'maintenance_holds', 'maintenance_boundaries',
+                      'remote_backup_workers',
                       'remote_backup_jobs', 'remote_archive_jobs', 'remote_archive_workers', 'remote_archive_catalog',
                       'data_inventory_state', 'data_retention_runs', 'tg_capacity_breaches', 'audit_receipts'):
             self.assertIn(f'public.{table}', cleanup[cleanup.index('-c') + 1])
@@ -1459,7 +1460,11 @@ class PostgreSQL(unittest.TestCase):
             pending_inspection = inspection.enqueue(db, inspection_request)
             policy = abuse.default_policy() | {'enabled': True}
             abuse.configure(db,dict(id=1,policy=policy,confirm='node'))
-            maintenance.configure(db,dict(node=1,target=None,uuid=None,minutes=10,reason='temporary'))
+            scope = dict(node=1,target=None,uuid=None,reason='temporary')
+            maintenance.configure(db, dict(scope, minutes=10))
+            maintenance.configure(db, dict(scope, minutes=0))
+            self.assertEqual(maintenance.observation_boundaries(db, 1, self.ts), {maintenance.NODE_SCOPE: self.ts})
+            maintenance.configure(db, dict(scope, minutes=10))
             # Seed legacy/inconsistent rows after the hold purges matching evidence.
             db.execute('INSERT INTO abuse_observations(node,uuid,target,sampled,tcp) VALUES(?,?,?,?,?)',
                        (1,self.instance['uuid'],'p/ct',self.ts,900))
@@ -1517,7 +1522,7 @@ class PostgreSQL(unittest.TestCase):
                 db.execute('DROP TABLE abuse_observations')
                 db.execute('DROP TABLE abuse_policies')
                 db.execute('DROP TABLE abuse_cases')
-                db.execute('DROP TABLE maintenance_holds')
+                db.execute('DROP TABLE maintenance_holds,maintenance_boundaries')
                 db.execute('DROP TABLE backup_latest')
                 db.execute('DROP TABLE remote_backup_jobs,remote_backup_workers')
                 db.execute('DROP TABLE remote_restore_jobs,remote_restore_workers,backup_schedule_slots,backup_schedules')
@@ -1584,7 +1589,7 @@ class PostgreSQL(unittest.TestCase):
                             self.assertEqual({r[0] for r in db.execute('SELECT id FROM abuse_admissions')}, expected_budget)
                             self.assertEqual({r[0] for r in db.execute('SELECT id FROM abuse_cases')},
                                              {case_id} if kind == 'pre_budget' else set())
-                            for table in ('inspection_jobs', 'audit_receipts', 'abuse_observations', 'backup_latest', 'maintenance_holds',
+                            for table in ('inspection_jobs', 'audit_receipts', 'abuse_observations', 'backup_latest', 'maintenance_holds', 'maintenance_boundaries',
                                           'remote_backup_workers', 'remote_backup_jobs', 'remote_restore_workers',
                                           'remote_restore_jobs', 'backup_schedules', 'backup_schedule_slots',
                                           'data_inventory_state', 'data_retention_runs'):

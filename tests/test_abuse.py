@@ -164,6 +164,22 @@ class AutomaticAbuse(unittest.TestCase):
         self.assertEqual(later['uuid'], b['uuid'])
         self.assertEqual(self.budget()['daily'], 2)
 
+    def test_delayed_reconciliation_uses_verified_expiry_not_current_time(self):
+        self.save(self.short_tcp_policy())
+        self.push(tcp=900)
+        task = self.push(tcp=900)['command']
+        # No controller tick or heartbeat until well past both budget windows.
+        self.clock = task['expires'] + abuse.NODE_DAILY_WINDOW + 1
+        with s.connect(self.path, True) as db:
+            control.expire(db, self.clock)
+            abuse.reconcile(db, self.clock)
+        case = self.cases()[0]
+        self.assertEqual((case['status'], case['finished']), ('expired', task['expires']))
+        budget = self.budget()
+        self.assertEqual((budget['outstanding'], budget['recent'], budget['daily']), (0, 0, 0))
+        with s.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM outbox WHERE kind='abuse:1'").fetchone()[0], 1)
+
     def test_budget_daily_cap_is_per_node_and_ages_out(self):
         self.save(self.short_tcp_policy())
         first = None

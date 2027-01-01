@@ -153,7 +153,7 @@ class RelayHTTPS(unittest.TestCase):
         data = dict(id=self.node, target=target, level='process', inspection=fixture.UUID, background=True)
         with patch.dict(os.environ, self.trust), serve_relay(self.tls, stream, truncated, delay, timeout) as relay, \
                 patch('audit.services.evidence', return_value=('management-node', {'current': {'tcp': 144}})), \
-                patch('audit.services.inspection.for_analysis', return_value=snapshot):
+                patch('audit.services.inspection.require_for_analysis', return_value=json.dumps(snapshot)):
             self.api.services.env = dict(AI_BASE_URL=f'https://127.0.0.1:{relay.server_port}/v1',
                                          AI_API_KEY=KEY, AI_MODEL='local-model', AI_SYSTEM_PROMPT=PROMPT,
                                          AI_STREAM=stream, AI_TIMEOUT_SECONDS=timeout, AI_ENABLED=True)

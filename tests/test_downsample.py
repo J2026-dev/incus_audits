@@ -175,6 +175,31 @@ class Downsample(unittest.TestCase):
             row, = ds.listing(db, {})['runs']
             self.assertEqual((row['status'], row['raw_rows'], row['rollup_rows']), ('idle', 72, 4))
 
+    def test_retention_shortening_projects_inapplicable_and_preserves_totals(self):
+        observations(self.path, self.now)
+        with s.connect(self.path, True) as db:
+            # Split old observations across two UTC hours so the first pass is incomplete.
+            db.execute("UPDATE samples SET ts=ts-3600 WHERE ts<?", (self.now-10800+450,))
+            save(db, RULE)
+            self.assertEqual(ds.process_page(db, 1, self.now), 'running')
+            running, = ds.listing(db, {})['runs']
+            self.assertIsNotNone(running['through_ts'])
+            s.configure(db, {'raw_hours': 2})
+        self.now += 86400
+        ds.maintain(self.path, self.now)
+        with s.connect(self.path, True) as db:
+            late, = ds.listing(db, {})['runs']
+            self.assertEqual(late, dict(running, status='not_applicable', through_ts=None))
+            s.configure(db, {'raw_hours': 48})
+            pending, = ds.listing(db, {})['runs']
+            self.assertEqual(pending, dict(running, status='pending', through_ts=None))
+            for _ in range(4):
+                if ds.process_page(db, 1, self.now) != 'running':
+                    break
+            resumed, = ds.listing(db, {})['runs']
+            self.assertEqual(resumed['status'], 'idle')
+            self.assertGreater(resumed['raw_rows'], running['raw_rows'])
+
     def test_page_cursor_restart_and_uuid_epoch_isolation(self):
         instance = observations(self.path, self.now)
         with s.connect(self.path, True) as db:

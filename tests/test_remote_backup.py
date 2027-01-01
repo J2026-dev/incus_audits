@@ -190,6 +190,65 @@ class RemoteBackups(unittest.TestCase):
             self.claim()
         self.assertIsNone(self.claim(token=new))
 
+    def test_manual_claim_resamples_its_five_minute_deadline(self):
+        self.claim()
+        job = self.enqueue()
+        deadline = job['created'] + backup.START_SECONDS
+        self.ts = deadline - 2
+        self.report(self.instance)
+        snapshot = backup._snapshot
+
+        def at_deadline(*args):
+            self.ts = deadline
+            return snapshot(*args)
+
+        with patch.object(backup, '_snapshot', side_effect=at_deadline):
+            self.assertIsNone(self.claim())
+        self.assertEqual(self.node()['instances'][0]['remote_backup'],
+                         job | dict(status='expired', finished=deadline, error='not_claimed'))
+
+    def test_timeout_projection_and_persistence_use_the_same_claim_deadline(self):
+        self.update(s.put, notify.BACKUP_ENABLED, 1)
+        self.claim()
+        self.enqueue()
+        job = self.claim()
+        deadline = self.ts + backup.RESULT_SECONDS
+        query = dict(node=1, target=None, uuid=None, status='', hours=168, before=None, limit=1)
+
+        def history():
+            with s.connect(self.path) as db:
+                return backup.listing(db, query)['rows'][0]
+
+        self.ts = deadline - 1
+        self.assertEqual(history()['status'], 'claimed')
+        self.ts = deadline
+        projected = history()
+        self.assertEqual((projected['status'], projected['finished']), ('uncertain', deadline))
+        with self.assertRaises(ValueError):
+            self.result(job)
+        self.ts = deadline + 45
+        self.update(backup.maintain, self.ts)
+        self.update(backup.maintain, self.ts)
+        self.assertEqual(history(), projected)
+        with self.assertRaises(ValueError):
+            self.result(job)
+        row, = self.notices()
+        self.assertEqual((row['kind'], row['ts']), ('tg_backup:uncertain', deadline))
+
+    def test_result_during_rollback_has_nonnegative_duration_and_stable_replay(self):
+        self.update(s.put, notify.BACKUP_ENABLED, 1)
+        self.claim()
+        self.enqueue()
+        job = self.claim()
+        claimed = self.ts
+        self.ts -= 10
+        self.assertEqual(self.result(job), {'ok': True})
+        self.ts = claimed + 5
+        self.assertEqual(self.result(job), {'ok': True})
+        self.assertEqual(self.node()['instances'][0]['remote_backup']['finished'], claimed)
+        row, = self.notices()
+        self.assertEqual((row['kind'], row['ts']), ('tg_backup:succeeded', claimed))
+
     def test_control_and_backup_refuse_concurrent_work(self):
         self.claim()
         self.enqueue()

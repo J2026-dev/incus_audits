@@ -299,7 +299,8 @@ def coverage_diagnostics(db, data):
     if not s.online(node, ts) or not ts - limit <= sampled <= ts + 30:
         return unavailable('stale_report')
     last_policy = db.execute('SELECT last_sampled FROM abuse_policies WHERE node=?', (ident,)).fetchone()[0]
-    generation = max(since, node['coverage_since'] or since)
+    boundary = maintenance.observation_after(maintenance.observation_boundaries(db, ident, ts), target, uuid)
+    generation = max(since, node['coverage_since'] or since, boundary)
     if last_policy != sampled or sampled <= generation:
         return unavailable('policy_sample_unavailable')
 
@@ -554,6 +555,35 @@ def could_trigger(policy, row, values):
     return False
 
 
+def rebuilding_peer(policy, row, history, sampled, boundary, interval):
+    """An abnormal peer with evidence reset by maintenance is veto-only.
+
+    Require an actual threshold hit now; simply receiving traffic or a normal
+    measurement after maintenance must not block another instance's decision.
+    Once there are enough clean samples to judge a rule, use the ordinary
+    evidence path, not this missing-history precaution.
+    """
+    if not boundary:
+        return False
+    for key, rule in policy['rules'].items():
+        cutoff = sampled - rule['window_minutes'] * 60
+        if not rule['enabled'] or boundary <= cutoff:
+            continue
+        if key == 'traffic':
+            rx, tx = row.get('rx_bytes'), row.get('tx_bytes')
+            hit = rx is not None and tx is not None and abs(rx - tx) > rule['threshold_gb'] * 1_000_000_000
+            required = 2
+        else:
+            value = row.get(METRIC_KEYS[key])
+            hit = value is not None and (value >= rule['threshold'] if key == 'new_tcp' else value > rule['threshold'])
+            required = rule['observations'] + 1
+        if hit:
+            eligible = [r for r in history if r['sampled'] > max(cutoff, boundary)]
+            if len(coverage_suffix(eligible, key, max(cutoff, boundary), interval)) < required:
+                return True
+    return False
+
+
 def on_report(db, node, rows, sampled, ts, *, deliver):
     """Collect evidence and return (valid retry context, first-delivery IDs)."""
     held = maintenance.enforce(db, node['id'], ts)
@@ -570,6 +600,7 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
     previous = max((v for v in (previous, node['sampled']) if v is not None), default=None)
     max_window = max(rule['window_minutes'] for rule in policy['rules'].values() if rule['enabled'])
     cutoff = max(since, sampled - max_window * 60)
+    boundaries = maintenance.observation_boundaries(db, ident, ts)
     db.execute('DELETE FROM abuse_observations WHERE node=? AND sampled<=?', (ident, cutoff))
     counts = Counter(r.get('uuid') for r in rows if r.get('uuid'))
     candidates = [r for r in rows if r.get('auto_ban_capable') is True and r.get('ban') is False
@@ -586,14 +617,17 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
     held_potential = coverage_potential = 0
     for row in candidates:
         uuid, target = row['uuid'], control.target_of(row)
-        values = observation(row, previous, sampled, since)
-        if all(v is None for v in values[1:]):
-            continue
+        boundary = maintenance.observation_after(boundaries, target, uuid)
+        values = observation(row, previous, sampled, max(since, boundary))
         if maintenance.is_held(held, target, uuid):
             # No evidence or decisions for this instance. Conservatively count
             # a possible qualifying peer so a hold cannot bypass the shared-
             # anomaly guard for another instance in this same report.
             if deliver and could_trigger(policy, row, values):
+                held_potential += 1
+            continue
+        if sampled <= boundary or all(v is None for v in values[1:]):
+            if deliver and rebuilding_peer(policy, row, [], sampled, boundary, node['interval']):
                 held_potential += 1
             continue
         db.execute('INSERT INTO abuse_observations(node,uuid,target,sampled,span,rx,tx,new_tcp,tcp,src,dst,cadence,prior_sampled) '
@@ -602,17 +636,21 @@ def on_report(db, node, rows, sampled, ts, *, deliver):
         if not deliver:
             continue
         # Skip expensive scans when none of the current values could trigger.
-        if not could_trigger(policy, row, values):
+        if not could_trigger(policy, row, values) and not (boundary and rebuilding_peer(
+                policy, row, [], sampled, boundary, node['interval'])):
             continue
         history = db.execute('SELECT sampled,span,rx,tx,new_tcp,tcp,src,dst,cadence,prior_sampled FROM abuse_observations '
                              'WHERE node=? AND uuid=? AND target=? AND sampled>? ORDER BY sampled',
-                             (ident, uuid, target, cutoff)).fetchall()
+                             (ident, uuid, target, max(cutoff, boundary))).fetchall()
         baseline = {r['rule'] for r in evaluate(policy, history, sampled, interval=None)}
         if not baseline:
+            if rebuilding_peer(policy, row, history, sampled, boundary, node['interval']):
+                held_potential += 1
             continue
         # The stricter suffix can discard balancing traffic; an absolute
         # difference on that suffix alone must not create a new rule hit.
-        covered = evaluate(policy, history, sampled, interval=node['interval'], coverage_since=node['coverage_since'])
+        covered = evaluate(policy, history, sampled, interval=node['interval'],
+                           coverage_since=max(node['coverage_since'] or 0, boundary))
         reasons = [r for r in covered if r['rule'] in baseline]
         if not reasons:
             # Tightening the gate must not turn a shared anomaly into a
@@ -772,7 +810,8 @@ def reconcile(db, ts, node=None):
     where = "a.status IN ('pending','sent')" + (' AND a.node=?' if node is not None else '')
     args = (node,) if node is not None else ()
     rows = db.execute('SELECT a.*,c.status AS command_status,c.error AS command_error,c.delivered AS command_delivered,'
-                      'n.name AS node_name FROM abuse_cases a LEFT JOIN commands c ON c.id=a.id '
+                      'c.finished AS command_finished,n.name AS node_name FROM abuse_cases a LEFT JOIN commands c '
+                      "ON c.id=a.id AND c.node=a.node AND c.target=a.target AND c.uuid=a.uuid AND c.action='auto_ban' "
                       'LEFT JOIN nodes n ON n.id=a.node WHERE ' + where, args).fetchall()
     for case in rows:
         command_status = case['command_status']
@@ -786,9 +825,15 @@ def reconcile(db, ts, node=None):
             status, error = 'expired', case['command_error'] or 'expired'
         else:
             status, error = 'cancelled', case['command_error'] or 'cancelled'
+        finished = case['command_finished']
+        # A verified terminal command may have ended days before maintenance
+        # runs. Do not restart its budget from the reconciliation timestamp.
+        if (command_status not in ('succeeded', 'failed', 'expired', 'cancelled') or
+                finished is None or finished < case['created']):
+            finished = ts
         db.execute('UPDATE abuse_cases SET status=?,error=?,finished=?,dispatch_allowed=0,ai_status=CASE '
                    "WHEN ai_status='disabled' THEN 'disabled' ELSE 'unavailable' END WHERE id=?",
-                   (status,error,ts,case['id']))
+                   (status,error,finished,case['id']))
         if status == 'expired' and case['command_delivered'] is not None:
             notify(db,case,case['node_name'] or '未知节点',status,case['snapshot'],error)
 

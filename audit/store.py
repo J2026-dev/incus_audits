@@ -38,7 +38,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS commands_pending_uuid ON commands(node,uuid) W
 CREATE TABLE IF NOT EXISTS inspection_jobs(id TEXT PRIMARY KEY NOT NULL,node INTEGER NOT NULL,
  target TEXT NOT NULL,uuid TEXT NOT NULL,status TEXT NOT NULL,error TEXT,evidence TEXT,
  created INTEGER NOT NULL,expires INTEGER NOT NULL,delivered INTEGER,finished INTEGER,
- attempts INTEGER NOT NULL DEFAULT 0);
+ attempts INTEGER NOT NULL DEFAULT 0,incarnation TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS inspection_pending_node ON inspection_jobs(node) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS inspection_node_status ON inspection_jobs(node,status);
 CREATE INDEX IF NOT EXISTS inspection_expiry ON inspection_jobs(expires) WHERE status='pending';
@@ -99,6 +99,7 @@ def init(path):
         # Upgrade existing installations and restored pre-policy snapshots in place.
         for table, column, dtype in [('nodes', 'host_epoch', 'TEXT'), ('nodes', 'pool_sampled', 'BIGINT'), ('events', 'end_reason', 'TEXT'), ('outbox', 'kind', 'TEXT'),
                                      ('reports', 'node', 'BIGINT'), ('reports', 'evidence', 'TEXT'),
+                                     ('inspection_jobs', 'incarnation', 'TEXT'),
                                      ('events', 'uuid', 'TEXT'),
                                      ('events', 'node_revision', 'TEXT'),
                                      ('samples', 'host_epoch', 'TEXT'), ('events', 'host_epoch', 'TEXT'),
@@ -276,7 +277,7 @@ def update_node(db, data):
         maintenance.clear_node(db, ident)
         backup_projection.clear(db, ident)
         instance_meta.maintain(db)
-        db.execute('UPDATE events SET ended=? WHERE node=? AND ended IS NULL', (now(), ident))
+        db.execute("UPDATE events SET ended=?,end_reason='node_revoked' WHERE node=? AND ended IS NULL", (now(), ident))
         log(db, '撤销节点 · ' + row[0])
 
 
@@ -692,13 +693,31 @@ def acknowledge(db, ident, source='Web'):
 
 
 def expire_outbox(db, ts):
-    # Ordinary alert transitions become stale quickly. Terminal auto-action
-    # results remain deliverable for a day and retain their original time.
-    removed = db.execute('DELETE FROM outbox WHERE (kind NOT LIKE ? AND ts<?) OR (kind LIKE ? AND ts<?)',
-                         ('abuse:%', ts - 900, 'abuse:%', ts - 86400)).rowcount
+    from .notify import DIGEST_GRACE
+
+    def count(key, removed):
+        if removed:
+            old = db.execute('SELECT value FROM kv WHERE key=?', (key,)).fetchone()
+            put(db, key, min(2**53 - 1, (old[0] if old else 0) + removed))
+
+    # Reconcile deliberate suppression before delivery timeouts, including
+    # during Bot backoff. Explicit release calls this while mute is still
+    # active; natural expiry retains the exclusive wall-clock boundary.
+    row = db.execute("SELECT value FROM kv WHERE key='mute'").fetchone()
+    cutoff = row[0] if row else 0
+    if cutoff > ts:
+        count('tg_suppressed_count', db.execute('DELETE FROM outbox').rowcount)
+        return 0
+    if cutoff:
+        count('tg_suppressed_count', db.execute('DELETE FROM outbox WHERE ts<?', (cutoff,)).rowcount)
+
+    # Terminal auto-action results remain deliverable for a day. Scheduled
+    # digests, unlike ordinary alerts, have a strict (exclusive) grace limit.
+    removed = db.execute("""DELETE FROM outbox WHERE (kind NOT LIKE ? AND ts<?) OR (kind LIKE ? AND ts<?)
+                         OR (kind IN ('tg_digest_daily','tg_digest_weekly') AND ts<=?)""",
+                         ('abuse:%', ts - 900, 'abuse:%', ts - 86400, ts - DIGEST_GRACE)).rowcount
+    count('tg_expired_count', removed)
     if removed:
-        old = db.execute('SELECT value FROM kv WHERE key=?', ('tg_expired_count',)).fetchone()
-        put(db, 'tg_expired_count', min(2**53 - 1, (old[0] if old else 0) + removed))
         log(db, f'Telegram · {removed} 条通知超时未发送（可在风险/处置历史核查）')
     return removed
 
@@ -773,12 +792,13 @@ def dashboard(db):
     remote_backup.enrich(db, nodes, ts)
     counts = db.execute('SELECT count(*) AS active, count(*)-count(ack) AS unacked FROM events WHERE ended IS NULL').fetchone()
     outbox = db.execute('SELECT count(*) AS pending,min(ts) AS oldest FROM outbox').fetchone()
+    hour = ts - ts % 3600
     return dict(nodes=nodes, node_order_revision=node_order_revision(nodes), ts=ts, settings=settings(db), tg_queue=dict(pending=outbox['pending'], oldest=outbox['oldest']),
                 pending=records(db, 'SELECT name,expires FROM pairing WHERE expires>? ORDER BY expires DESC LIMIT 100', (ts,)),
                 trend=records(db, '''SELECT hour,CAST(sum(peak) AS BIGINT) peak,CAST(sum(rx) AS BIGINT) rx,CAST(sum(tx) AS BIGINT) tx FROM hourly
-                                      WHERE hour>=? GROUP BY hour ORDER BY hour''', (ts-ts%3600-167*3600,)),
+                                      WHERE hour>=? AND hour<=? GROUP BY hour ORDER BY hour''', (hour - 167 * 3600, hour)),
                 events=records(db, 'SELECT id,node,host,target,kind,severity,detail,first,last,hits,ack,ended,'
-                                   'end_reason,uuid,node_revision FROM events ORDER BY '
+                                   'end_reason,uuid,node_revision,host_epoch FROM events ORDER BY '
                                    '(ended IS NULL AND ack IS NULL) DESC,ended IS NULL DESC,last DESC LIMIT 500'),
                 active=counts['active'], unacked=counts['unacked'],
                 reports=records(db, 'SELECT id,ts,host,target,level,body,node,(evidence IS NOT NULL) AS has_evidence '
@@ -787,28 +807,53 @@ def dashboard(db):
 
 
 def network(db, data):
-    """Aggregate one instance on demand, never reporting missing measurements as zero."""
-    ident, target = number(data['id']), text(data['target'], 257)
+    """Aggregate network history with separate live and historical event selectors."""
     hours = number(data['hours'])
     require(hours in (1, 24, 168, 336))
+    target = text(data['target'], 257)
+    snapshot = {}
+    event_last = None
+    if 'event' in data:
+        # The event selector deliberately does not take a live `id` selector.
+        # A stale dashboard (including reuse of a deleted event ID) must still
+        # agree with the stored node, target, UUID and host generation.
+        require(data.keys() == {'event', 'node', 'target', 'uuid', 'host_epoch', 'hours'},
+                '风险事件网络历史身份字段不完整')
+        event_id, ident = number(data['event'], 1), number(data['node'], 1)
+        history_uuid, epoch = control.identity(data['uuid']), control.identity(data['host_epoch'])
+        require(history_uuid and epoch, '风险事件缺少可用的实例 UUID 或宿主机代际')
+        event = db.execute('SELECT node,target,uuid,host_epoch,last FROM events WHERE id=?', (event_id,)).fetchone()
+        require(event and (event['node'], event['target'], event['uuid'], event['host_epoch']) ==
+                (ident, target, history_uuid, epoch), '风险事件已不存在或历史身份不匹配，请刷新后重试')
+        event_last = number(event['last'])
+        identity_selected = True  # Never infer a UUID, even when all event samples are gone.
+    else:
+        require(not ({'node', 'uuid', 'host_epoch'} & data.keys()), '风险事件网络历史身份字段不完整')
+        ident = number(data['id'])
+        node = db.execute('SELECT snapshot,host_epoch FROM nodes WHERE id=?', (ident,)).fetchone()
+        require(node, '节点已撤销')
+        snapshot = next((r for r in json.loads(node[0]) if control.target_of(r) == target), {})
+        epoch = node['host_epoch']
+        history_uuid = snapshot.get('uuid')
+        identity_selected = bool(snapshot)
+
     from . import rollups
-    node = db.execute('SELECT snapshot,host_epoch FROM nodes WHERE id=?', (ident,)).fetchone()
-    require(node, '节点已撤销')
-    snapshot = next((r for r in json.loads(node[0]) if r['project'] + '/' + r['name'] == target), {})
-    epoch = node['host_epoch']
     start, end, retention = rollups.instance_window(db, ident, hours * 3600, now())
+    retained_from = end - retention * 3600
+    if event_last is not None:
+        # Include the last incident observation, but never read beyond today's retention.
+        end = min(end, event_last + 1)
+        start = max(retained_from, end - hours * 3600)
     base = {1: 60, 24: 900, 168: 3600, 336: 7200}[hours]
-    rows = rollups.instance_rows(db, ident, epoch, target, start, end, newest=True)
+    rows = rollups.instance_rows(db, ident, epoch, target, start, end, newest=True) if start < end else ()
     buckets, peaks = {}, {'src': {}, 'dst': {}}
     stats = {'src': {}, 'dst': {}}
     limited = {'src': False, 'dst': False}
     recorded = partial = False
     packed_count = packed_step = 0
-    # For an existing instance, only serve history belonging to its UUID.
-    # A removed target follows the latest observation (last_ts), not the
-    # latest fragment start: older policy changes can leave nested summaries.
-    history_uuid = snapshot.get('uuid')
-    identity_selected = bool(snapshot)
+    # Only a name-only lookup for a removed target follows the latest
+    # observation (last_ts), not the latest fragment start: older policy
+    # changes can leave nested summaries.
     for row in rows:
         m = json.loads(row['metrics'])
         if not identity_selected:
@@ -848,12 +893,15 @@ def network(db, data):
                     sample['first'] = min(sample['first'], first)
                     sample['last'] = max(sample['last'], last)
     if not identity_selected:
-        require(rollups.archived_target(db, ident, epoch, target, end - retention * 3600, start), '实例不存在')
+        require(rollups.archived_target(db, ident, epoch, target, retained_from, start), '实例不存在')
     step = max(base, packed_step)  # Supported UTC steps divide the next larger step.
-    return dict(rows=rollups.network_chart(buckets, base, step), step=step, retention=retention,
-                rollup_samples=packed_count, rollup_step=packed_step, partial_rollup=partial,
-                instance_ips=snapshot.get('ips') or [],
-                current={k: snapshot[k] for k in peaks if k in snapshot},
-                counts={k: snapshot.get(k + '_count') for k in peaks},
-                peers=peaks if recorded else None, peer_stats=stats,
-                limited=any(limited.values()), limited_by_side=limited)
+    result = dict(rows=rollups.network_chart(buckets, base, step), step=step, retention=retention,
+                  rollup_samples=packed_count, rollup_step=packed_step, partial_rollup=partial,
+                  instance_ips=snapshot.get('ips') or [],
+                  current={k: snapshot[k] for k in peaks if k in snapshot},
+                  counts={k: snapshot.get(k + '_count') for k in peaks},
+                  peers=peaks if recorded else None, peer_stats=stats,
+                  limited=any(limited.values()), limited_by_side=limited)
+    if event_last is not None:
+        result['event_end'] = end - 1  # Actual inclusive anchor; an active event may have advanced since the dashboard.
+    return result

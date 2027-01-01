@@ -5,7 +5,7 @@ let session = 0;
 export function onUnauthorized(fn) {
   unauthorized = fn;
 }
-export async function api(name, data) {
+export async function api(name, data, {signal} = {}) {
   const requestSession = session;
   const init =
     data === undefined
@@ -15,7 +15,9 @@ export async function api(name, data) {
           headers: { "X-Audit": "1", "Content-Type": "application/json" },
           body: JSON.stringify(data),
         };
+  if (signal) init.signal = signal;
   const response = await fetch(base + name, init);
+  if (signal?.aborted) throw signal.reason;
   if (response.status === 401 && name !== "login" && requestSession === session) {
     ++session;
     unauthorized();
@@ -31,6 +33,7 @@ export async function api(name, data) {
   }
   if (!isJSON) throw Error("主控 API 不可用，请检查反向代理");
   const json = await response.json();
+  if (signal?.aborted) throw signal.reason;
   if (name === "login" || name === "logout") ++session;
   else if (requestSession !== session) throw Error("此请求所属的会话已结束。");
   return json;

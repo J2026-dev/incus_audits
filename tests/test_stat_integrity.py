@@ -243,6 +243,33 @@ class StoreIntegrity(unittest.TestCase):
             self.assertNotIn('speed', b)
             self.assertNotIn('cpu', b)
 
+    def test_dashboard_does_not_show_next_bucket_before_utc_hour(self):
+        bound = self.clock
+        self.clock -= 10
+        self.push(advance=0, rx_bytes=10, tx_bytes=20, tcp=2)
+        self.push(advance=7, sampled=bound+2, rx_bytes=200, tx_bytes=100, tcp=9)
+        with s.connect(self.path) as db:
+            before = s.dashboard(db)['trend']
+            self.assertEqual(before, [dict(hour=bound-3600, peak=2, rx=10, tx=20)])
+            self.assertEqual(db.execute('SELECT count(*) FROM hourly').fetchone()[0], 2)
+        self.clock = bound
+        with s.connect(self.path) as db:
+            at_boundary = s.dashboard(db)['trend']
+            self.assertEqual(at_boundary, before + [dict(hour=bound, peak=9, rx=200, tx=100)])
+
+    def test_revoke_closes_incident_without_calling_it_recovered(self):
+        self.push(tcp=3000)
+        with s.connect(self.path, True) as db:
+            active = next(e for e in s.dashboard(db)['events'] if e['kind'] == 'tcp')
+            self.assertIsNone(active['ended'])
+            self.clock += 5
+            s.update_node(db, dict(id=1, confirm='test'))
+            dash = s.dashboard(db)
+            event = next(e for e in dash['events'] if e['id'] == active['id'])
+            self.assertEqual((event['ended'], event['end_reason'], event['last']),
+                             (self.clock, 'node_revoked', active['last']))
+            self.assertEqual((dash['active'], dash['unacked']), (0, 0))
+
     def test_late_or_duplicate_sample_cannot_increment_history_or_abuse_hits(self):
         self.policy('new_tcp', observations=2)
         metrics = dict(rx_bytes=10, tx_bytes=20, sample_span=15, new_tcp=600)

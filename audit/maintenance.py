@@ -12,6 +12,9 @@ CREATE TABLE IF NOT EXISTS maintenance_holds(node INTEGER NOT NULL,epoch TEXT NO
  target TEXT NOT NULL,uuid TEXT NOT NULL,source TEXT NOT NULL,reason TEXT NOT NULL,
  created INTEGER NOT NULL,until_ts INTEGER NOT NULL, PRIMARY KEY(node,epoch,target,uuid,source));
 CREATE INDEX IF NOT EXISTS maintenance_holds_expiry ON maintenance_holds(until_ts);
+CREATE TABLE IF NOT EXISTS maintenance_boundaries(node INTEGER NOT NULL,epoch TEXT NOT NULL,
+ target TEXT NOT NULL,uuid TEXT NOT NULL,ended BIGINT NOT NULL, PRIMARY KEY(node,epoch,target,uuid));
+CREATE INDEX IF NOT EXISTS maintenance_boundaries_expiry ON maintenance_boundaries(ended);
 '''
 
 
@@ -33,6 +36,24 @@ def _active(db, ts, node=None):
 def active_scopes(db, node, ts):
     """Scope keys only; do not pass administrator text into decision/dispatch data."""
     return {(r['target'], r['uuid']) for r in _active(db, ts, node)}
+
+
+def observation_boundaries(db, node, ts):
+    """Use the same cutoff before and after periodic hold cleanup."""
+    rows = db.execute('SELECT h.target,h.uuid,MAX(h.ended) AS ended FROM ('
+                      'SELECT node,epoch,target,uuid,ended FROM maintenance_boundaries WHERE node=? '
+                      'UNION ALL SELECT node,epoch,target,uuid,until_ts FROM maintenance_holds '
+                      'WHERE node=? AND until_ts<=?) h JOIN nodes n ON n.id=h.node AND n.host_epoch=h.epoch '
+                      'GROUP BY h.target,h.uuid', (node, node, ts))
+    return {(r['target'], r['uuid']): r['ended'] for r in rows}
+
+
+def observation_after(boundaries, target, uuid):
+    return max(boundaries.get(NODE_SCOPE, 0), boundaries.get((target, uuid), 0))
+
+
+_KEEP_LATEST = (' ON CONFLICT(node,epoch,target,uuid) DO UPDATE SET ended=excluded.ended '
+                'WHERE maintenance_boundaries.ended<excluded.ended')
 
 
 def is_held(scopes, target, uuid):
@@ -113,6 +134,10 @@ def configure(db, data):
         _save(db, ident, epoch, key, 'admin', reason, ts, ts + minutes * 60)
     elif epoch:
         enforce(db, ident, ts)
+        db.execute("INSERT INTO maintenance_boundaries(node,epoch,target,uuid,ended) "
+                   "SELECT node,epoch,target,uuid,CASE WHEN until_ts<? THEN until_ts ELSE ? END "
+                   "FROM maintenance_holds WHERE node=? AND epoch=? AND target=? AND uuid=? AND source='admin'"
+                   + _KEEP_LATEST, (ts, ts, ident, epoch, *key))
         db.execute("DELETE FROM maintenance_holds WHERE node=? AND epoch=? AND target=? AND uuid=? AND source='admin'",
                    (ident, epoch, *key))
     # Keep free text in the admin-only hold record, not in shared logs/cases.
@@ -132,9 +157,21 @@ def after_unban(db, task, epoch, ts):
 
 def clear_node(db, node):
     db.execute('DELETE FROM maintenance_holds WHERE node=?', (node,))
+    db.execute('DELETE FROM maintenance_boundaries WHERE node=?', (node,))
 
 
 def maintain(db, ts):
+    from . import abuse
+    # A cutoff is no longer relevant once it cannot intersect a retained
+    # decision window (including maximum accepted heartbeat delay).
+    cutoff = ts - abuse.MAX_WINDOW * 60 - 120
+    db.execute('INSERT INTO maintenance_boundaries(node,epoch,target,uuid,ended) '
+               'SELECT m.node,m.epoch,m.target,m.uuid,MAX(m.until_ts) FROM maintenance_holds m '
+               'JOIN nodes n ON n.id=m.node AND n.host_epoch=m.epoch WHERE m.until_ts>? AND m.until_ts<=? '
+               'GROUP BY m.node,m.epoch,m.target,m.uuid' + _KEEP_LATEST, (cutoff, ts))
+    db.execute('DELETE FROM maintenance_boundaries WHERE ended<=? OR NOT EXISTS ('
+               'SELECT 1 FROM nodes n WHERE n.id=maintenance_boundaries.node AND n.host_epoch=maintenance_boundaries.epoch)',
+               (cutoff,))
     db.execute('DELETE FROM maintenance_holds WHERE until_ts<=? OR NOT EXISTS ('
                'SELECT 1 FROM nodes n WHERE n.id=maintenance_holds.node AND n.host_epoch=maintenance_holds.epoch)', (ts,))
 

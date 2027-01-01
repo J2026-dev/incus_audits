@@ -56,7 +56,8 @@ class DeploymentContract(unittest.TestCase):
         self.assertEqual(service['TimeoutStartSec'], '20min')
         self.assertEqual(service['StandardOutput'], 'null')
         self.assertEqual(service['StandardError'], 'null')
-        self.assertEqual(service['ExecStart'], '/usr/bin/python3 -B /opt/incus-audits/agent_update.py run')
+        self.assertEqual(service['ExecStart'], '/usr/bin/python3 -IB /usr/local/lib/incus-audits/agent-update.py run')
+        self.assertNotIn('WorkingDirectory', service)
         timer = unit('timer')['Timer']
         self.assertEqual(dict(timer), dict(OnBootSec='15min', OnUnitActiveSec='6h',
                                          RandomizedDelaySec='30min', Persistent='false',
@@ -67,10 +68,17 @@ class DeploymentContract(unittest.TestCase):
         self.assertIn('remote_backup_worker.py agent_restore.py remote_restore_worker.py agent_update.py "$base/"', INSTALLER)
         self.assertIn('storage-meta,remote-backup,remote-restore,agent-update', INSTALLER)
         self.assertIn("$confirm == 'ENABLE AGENT AUTO UPDATE'", INSTALLER)
-        self.assertIn('agent_update.py enable --authorized-install --maintenance-lock-fd 9', INSTALLER)
+        self.assertIn('\"$update_helper\" enable --authorized-install --maintenance-lock-fd 9', INSTALLER)
         self.assertNotIn('agent-auto-update.json', INSTALLER)
         self.assertNotIn('enable --now incus-audits-agent-update', INSTALLER)
-        self.assertNotIn('--authorized-install', WRAPPER[WRAPPER.index('    agent-update-status|'):])
+        dispatch = WRAPPER[:WRAPPER.index('cd /opt/incus-audits')]
+        self.assertIn('agent-update-recover', dispatch)
+        self.assertIn('exec python3 -IB', dispatch)
+        self.assertNotIn('--authorized-install', dispatch)
+        self.assertLess(INSTALLER.index('        check_unattended_environment\n'),
+                        INSTALLER.index('begin-install --maintenance-lock-fd 9'))
+        self.assertLess(INSTALLER.index('begin-install --maintenance-lock-fd 9'),
+                        INSTALLER.index('install -d -m 700 "$conf"'))
 
     def test_agent_version_and_standalone_dependency_set(self):
         # This host bundle must stay importable without the controller package.
@@ -124,9 +132,11 @@ class IsolatedInstall(unittest.TestCase):
         self.addCleanup(self.sock.close)
         self.private('agent-socket.env', f'IA_INCUS_SOCKET={self.root}/incus.sock\n')
         self.shortcut = self.bin / 'iaudit'
+        self.helper = self.root / 'stable' / 'agent-update.py'
+        self.helper.parent.mkdir()
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
                         IA_TEST_LOG=str(self.log), IA_TEST_CONF=str(self.conf),
-                        IA_REAL_PYTHON=sys.executable)
+                        IA_REAL_PYTHON=sys.executable, IA_TEST_HELPER=str(self.helper))
         # Copy only the installer's explicit local inputs. agent_update is a CLI
         # substitute so this suite does not depend on or execute the updater.
         for name in ('install.sh', '.dockerignore', 'backup_status.py', 'agent.py', 'agent_inspection.py',
@@ -145,13 +155,13 @@ class IsolatedInstall(unittest.TestCase):
         shutil.copyfile(ROOT / 'deploy/agent.Dockerfile', self.base / 'deploy/agent.Dockerfile')
         (self.source / 'deploy/install.sh').write_text(self.rewrite(INSTALLER), encoding='utf-8')
         wrapper = self.rewrite(WRAPPER)
-        for path in (self.source / 'deploy/iaudit', self.base / 'deploy/iaudit'):
+        for path in (self.source / 'deploy/iaudit', self.base / 'deploy/iaudit', self.shortcut):
             path.write_text(wrapper, encoding='utf-8')
             path.chmod(0o755)
         (self.source / 'agent_update.py').write_text('''import fcntl, json, os, sys
 from pathlib import Path
 conf = Path(os.environ['IA_TEST_CONF'])
-if sys.argv[1] != 'status':
+if '--maintenance-lock-fd' in sys.argv:
     assert os.path.samestat(os.fstat(9), (conf / 'backup-maintenance.lock').stat())
     fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
     # A separate open must contend: management retained the locked description.
@@ -162,17 +172,24 @@ if sys.argv[1] != 'status':
             pass
         else:
             raise AssertionError('wrapper lock not held')
+elif sys.argv[1] != 'status':
+    lock = (conf / 'backup-maintenance.lock').open('a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit(1)
 with open(os.environ['IA_TEST_LOG'], 'a') as log:
     log.write('updater ' + ' '.join(sys.argv[1:]) + '\\n')
 print(json.dumps({'state': 'disabled', 'revision': None, 'checked_at': None}))
 ''', encoding='utf-8')
         shutil.copyfile(self.source / 'agent_update.py', self.base / 'agent_update.py')
+        shutil.copyfile(self.source / 'agent_update.py', self.helper)
         (self.source / 'deploy/prerequisites.sh').write_text('''python_ready() { [[ ${IA_MISSING:-} != python ]]; }
 ca_ready() { [[ ${IA_MISSING:-} != ca ]]; }
 flock_ready() { command -v flock >/dev/null; }
 compose_ready() { [[ ${IA_MISSING:-} != compose ]]; }
-prepare_environment() { echo FORBIDDEN-PREPARE >> "$IA_TEST_LOG"; exit 90; }
-detect_incus_socket() { echo FORBIDDEN-DETECT >> "$IA_TEST_LOG"; exit 91; }
+prepare_environment() { [[ ${IA_TEST_MANUAL:-} != yes ]] || return 0; echo FORBIDDEN-PREPARE >> "$IA_TEST_LOG"; exit 90; }
+detect_incus_socket() { if [[ ${IA_TEST_MANUAL:-} == yes ]]; then export IA_INCUS_SOCKET=$(sed -n 's/^IA_INCUS_SOCKET=//p' "$IA_TEST_CONF/agent-socket.env"); return 0; fi; echo FORBIDDEN-DETECT >> "$IA_TEST_LOG"; exit 91; }
 ''', encoding='utf-8')
         self.stub('systemctl', '''printf 'systemctl %s\\n' "$*" >> "$IA_TEST_LOG"
 case $1 in is-enabled|is-active) [[ ${IA_DISABLED:-} != yes ]];; *) exit 0;; esac
@@ -184,7 +201,12 @@ inspect) echo "${IA_CONTAINER_STATE:-true unless-stopped}";;
 *) exit 0;;
 esac
 ''')
-        self.stub('python3', 'exec "$IA_REAL_PYTHON" "$@"\n')
+        self.stub('python3', '''if [[ $* == '-B agent.py --probe' ]]; then
+    echo '{"inventory":[],"count":0,"running":0,"readable":0}'
+else
+    exec "$IA_REAL_PYTHON" "$@"
+fi
+''')
         for command in ('apt-get', 'curl', 'wget'):
             self.stub(command, 'echo FORBIDDEN >> "$IA_TEST_LOG"; exit 92\n')
         self.stub('git', '''printf 'git %s\\n' "$*" >> "$IA_TEST_LOG"
@@ -204,7 +226,8 @@ esac
     def rewrite(self, text):
         for old, new in (('/opt/incus-audits-src', str(self.source)), ('/opt/incus-audits', str(self.base)),
                          ('/etc/incus-audits', str(self.conf)), ('/etc/systemd/system', str(self.units)),
-                         ('/run/systemd/system', str(self.units)), ('/usr/local/bin/iaudit', str(self.shortcut))):
+                         ('/run/systemd/system', str(self.units)), ('/usr/local/bin/iaudit', str(self.shortcut)),
+                         ('/usr/local/lib/incus-audits/agent-update.py', str(self.helper))):
             text = text.replace(old, new)
         return text
 
@@ -233,7 +256,7 @@ esac
         return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=20)
 
     def wrapper(self, *args, stdin=''):
-        return subprocess.run(['bash', str(self.base / 'deploy/iaudit'), *args], env=self.env,
+        return subprocess.run(['bash', str(self.shortcut), *args], env=self.env,
                               input=stdin, capture_output=True, text=True, timeout=20)
 
     def assert_preserved(self):
@@ -247,7 +270,7 @@ esac
         self.assert_preserved()
         self.assertIn('systemctl restart incus-audits-agent.service', self.events())
         self.assertNotIn('systemctl enable', self.events())
-        self.assertNotIn('updater ', self.events())
+        self.assertIn('updater begin-install --maintenance-lock-fd 9', self.events())
         self.assertTrue((self.base / 'agent_update.py').is_file())
         self.assertTrue((self.units / 'incus-audits-agent-update.timer').is_file())
 
@@ -283,7 +306,7 @@ chmod 600 "$IA_TEST_CONF/remote-restore-pending.json"
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertFalse((self.conf / 'agent-auto-update.json').exists())
         self.assertNotIn('systemctl enable', self.events())
-        self.assertNotIn('updater ', self.events())
+        self.assertIn('updater begin-install --maintenance-lock-fd 9', self.events())
 
     def test_missing_environment_and_disabled_service_fail_before_copy(self):
         for env in ({'IA_MISSING': 'python'}, {'IA_MISSING': 'ca'}, {'IA_DISABLED': 'yes'}):
@@ -291,6 +314,8 @@ chmod 600 "$IA_TEST_CONF/remote-restore-pending.json"
                 result = self.install(extra_env=env)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('无人值守升级检查失败', result.stderr)
+                self.assertNotIn('updater begin-install', self.events())
+                self.assertNotIn('--force-recreate', self.events())
                 self.assertFalse((self.base / 'deploy/install.sh').exists())
                 self.assert_preserved()
 
@@ -309,6 +334,8 @@ chmod 600 "$IA_TEST_CONF/remote-restore-pending.json"
                 result = self.install('docker', extra_env=env)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('无人值守升级检查失败', result.stderr)
+                self.assertNotIn('updater begin-install', self.events())
+                self.assertNotIn('--force-recreate', self.events())
                 self.assertFalse((self.base / 'deploy/install.sh').exists())
                 self.assertNotIn('systemctl enable', self.events())
                 self.assertNotIn('systemctl start', self.events())
@@ -327,7 +354,7 @@ chmod 600 "$IA_TEST_CONF/remote-restore-pending.json"
                 master, slave = os.openpty()
                 try:
                     launcher = ('set -euo pipefail; exec 9>>"$IA_TEST_CONF/backup-maintenance.lock"; '
-                                'flock -n 9; cd "$1"; role=agent; upgrade=$2;\n' + prompt)
+                                'flock -n 9; cd "$1"; role=agent; upgrade=$2; update_helper=$IA_TEST_HELPER;\n' + prompt)
                     proc = subprocess.Popen(['bash', '-c', launcher, 'test-consent', str(self.base), upgrade],
                                             env=self.env, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
                     os.write(master, answer.encode())
@@ -374,17 +401,23 @@ chmod 600 "$IA_TEST_CONF/remote-restore-pending.json"
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((self.base / 'deploy/install.sh').exists())
 
-    def test_wrapper_management_inherits_lock_without_bypassing_consent(self):
-        for operation in ('status', 'enable', 'disable'):
+    def test_wrapper_management_uses_stable_helper_without_bypassing_consent(self):
+        for operation in ('status', 'enable', 'disable', 'recover'):
             result = self.wrapper('agent-update-' + operation)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout)['state'], 'disabled')
-            suffix = '' if operation == 'status' else ' --maintenance-lock-fd 9'
-            self.assertIn('updater ' + operation + suffix + '\n', self.events())
+            self.assertIn('updater ' + operation + '\n', self.events())
         self.assertNotIn('--authorized-install', self.events())
         result = self.wrapper('menu', stdin='27\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('27 自动更新状态', result.stdout)
+
+    def test_status_and_recovery_wrapper_work_without_runtime(self):
+        self.base.rename(self.root / 'failed-runtime')
+        for operation in ('status', 'recover'):
+            result = self.wrapper('agent-update-' + operation)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('updater ' + operation + '\n', self.events())
 
     def test_wrapper_rejects_extra_and_internal_arguments(self):
         for args in (('agent-update-enable', '--authorized-install'), ('agent-update-disable', 'extra'),
@@ -415,18 +448,26 @@ chmod 600 "$IA_TEST_CONF/remote-restore-pending.json"
         self.assertNotIn('stop incus-audits-remote-backup.service', self.events())
         self.assertTrue((self.conf / 'backup-maintenance.lock').exists())
 
-    def test_only_verified_git_revision_replaces_marker(self):
+    def test_only_verified_manual_git_revision_replaces_marker(self):
         (self.source / '.git').mkdir()
-        result = self.install()
+        args = ['--upgrade', 'native']
+        env = {'IA_TEST_MANUAL': 'yes'}
+        result = self.install(inherit=False, args=args, extra_env=env)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual((self.conf / 'installed-revision').read_text(), 'b' * 40 + '\n')
         self.assertEqual((self.conf / 'installed-revision').stat().st_mode & 0o777, 0o600)
-        for env in ({'IA_GIT_REV': 'invalid'}, {'IA_GIT_ORIGIN': 'https://untrusted.invalid/repo'},
-                    {'IA_GIT_DIRTY': ' M agent.py'}, {'IA_GIT_FAIL': 'yes'}):
-            with self.subTest(env=env):
-                result = self.install(extra_env=env)
+        for override in ({'IA_GIT_REV': 'invalid'}, {'IA_GIT_ORIGIN': 'https://untrusted.invalid/repo'},
+                         {'IA_GIT_DIRTY': ' M agent.py'}, {'IA_GIT_FAIL': 'yes'}):
+            with self.subTest(env=override):
+                self.private('installed-revision', 'b' * 40 + '\n')
+                result = self.install(inherit=False, args=args, extra_env=env | override)
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-                self.assertEqual((self.conf / 'installed-revision').read_text(), 'b' * 40 + '\n')
+                self.assertEqual((self.conf / 'installed-revision').read_text(), 'unknown\n')
+        (self.source / '.git').rmdir()
+        self.private('installed-revision', 'b' * 40 + '\n')
+        result = self.install(inherit=False, args=args, extra_env=env)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual((self.conf / 'installed-revision').read_text(), 'unknown\n')
 
 
 if __name__ == '__main__':

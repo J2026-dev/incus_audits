@@ -4,6 +4,7 @@ import re
 import unicodedata
 
 LIMIT = 4096
+DIGEST_GRACE = 900
 POOL_CAPACITY = 'tg_pool_capacity'
 BACKUP_RESULT = 'tg_backup:'
 BACKUP_ENABLED = 'tg_backup_results'
@@ -63,14 +64,17 @@ def help_text(tone='cat'):
                     '/unmute — 恢复推送\n/help 或 /start — 命令帮助')
 
 
-def digest(days, start, now, events, nodes, actions, queue, expired, retention, tone):
+def count_text(value):
+    return str(value) if type(value) is int and 0 <= value < 2**53 else '未记录'
+
+
+def digest(days, start, now, events, nodes, actions, queue, expired, retention, tone, *, suppressed=None):
     def outcomes(counts):
         labels = (('succeeded', '确认成功'), ('failed', '失败回执'),
                   ('uncertain', '结果未确认'), ('not_run', '未下发已取消/过期'))
         return ' · '.join(f'{label} {counts.get(key, 0)}' for key, label in labels)
 
     auto = actions['auto']
-    expired = '未记录' if expired is None else expired
     lines = [voice('风险与运维摘要（只读）', tone),
              f'近 {days} 天：[{timestamp(start)}，{timestamp(now)})（起点含，终点不含）',
              f"窗口内风险事件：开始 {events['started']} · 结束 {events['ended']}（结束不等于恢复）",
@@ -79,7 +83,8 @@ def digest(days, start, now, events, nodes, actions, queue, expired, retention, 
              f" · 心跳缺失/异常 {nodes['missing']}",
              f"窗口内自动封禁：安全抑制 {auto.get('suppressed', 0)}（未执行） · {outcomes(auto)}",
              f"窗口内手动封禁/解封：{outcomes(actions['manual'])}",
-             f'当前通知队列：待发送 {queue} · 累计过期未送达 {expired}（非窗口统计）',
+             f'当前通知队列：待发送 {queue} · 累计过期未送达 {count_text(expired)}'
+             f' · 累计静音清理 {count_text(suppressed)}（非窗口统计）',
              '事件和处置按留存记录计数，不是通知送达量；0 表示无匹配记录，未记录不等于 0。',
              '安全抑制按决策记录时间，其余处置按结果记录时间。',
              '风险提示与处置结果均非违规结论；失败或结果未确认时请核对实际状态。']

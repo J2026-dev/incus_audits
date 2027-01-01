@@ -119,14 +119,24 @@ def _invalid(db, plan, ts):
     return None
 
 
+def _cancel_job(db, job, reason, ts):
+    changed = db.execute("UPDATE remote_backup_jobs SET status='failed',finished=?,error='preflight' "
+                         "WHERE id=? AND status='pending' AND claimed IS NULL", (ts, job)).rowcount
+    if changed:
+        db.execute("UPDATE backup_schedule_slots SET outcome='cancelled',reason=? WHERE job=?", (reason, job))
+    return changed
+
+
 def _cancel_pending(db, plan, reason, ts):
     rows = db.execute("SELECT j.id FROM remote_backup_jobs j JOIN backup_schedule_slots b ON b.job=j.id "
                       "WHERE b.plan=? AND j.status='pending' AND j.claimed IS NULL", (plan,)).fetchall()
-    for row in rows:
-        db.execute("UPDATE remote_backup_jobs SET status='failed',finished=?,error='preflight' "
-                   "WHERE id=? AND status='pending' AND claimed IS NULL", (ts, row['id']))
-        db.execute("UPDATE backup_schedule_slots SET outcome='cancelled',reason=? WHERE job=?", (reason, row['id']))
-    return len(rows)
+    return sum(_cancel_job(db, row['id'], reason, ts) for row in rows)
+
+
+def cancel_rollback(db, job, ts):
+    """Only a schedule consumes its slot on rollback; manual jobs keep their TTL."""
+    if db.execute('SELECT 1 FROM backup_schedule_slots WHERE job=?', (job,)).fetchone():
+        _cancel_job(db, job, 'clock_rollback', ts)
 
 
 def _disable(db, plan, reason, ts):
@@ -138,7 +148,9 @@ def _disable(db, plan, reason, ts):
 def reconcile(db, ts):
     """Revoke stale authority/pending tasks, never dispatch; also run before claim."""
     ts = _time(ts)
-    disabled = cancelled = 0
+    disabled = 0
+    # Use the same terminal transition and outbox path as backup maintenance.
+    cancelled = remote_backup._expire_pending(db, ts, scheduled_only=True)
     for plan in db.execute('SELECT * FROM backup_schedules ORDER BY id').fetchall():
         reason = _invalid(db, plan, ts) if plan['enabled'] else (plan['disabled_reason'] or 'disabled')
         if reason:
@@ -148,20 +160,12 @@ def reconcile(db, ts):
             else:
                 cancelled += _cancel_pending(db, plan['id'], reason, ts)
             continue
-        # Windows are half open. A clock rollback must not make a future-created
-        # task claimable, even if its normal pending TTL has not elapsed.
-        jobs = db.execute("SELECT j.id,j.created,b.slot FROM remote_backup_jobs j "
+        # Expiry was handled above; a future-created task must also be revoked.
+        jobs = db.execute("SELECT j.id FROM remote_backup_jobs j "
                           "JOIN backup_schedule_slots b ON b.job=j.id WHERE b.plan=? "
-                          "AND j.status='pending' AND j.claimed IS NULL", (plan['id'],)).fetchall()
-        for job in jobs:
-            reason = ('clock_rollback' if ts < max(job['created'], job['slot']) else
-                      'window_closed' if ts >= job['slot'] + plan['window_minutes'] * 60 else None)
-            if reason:
-                db.execute("UPDATE remote_backup_jobs SET status='failed',finished=?,error='preflight' WHERE id=?",
-                           (ts, job['id']))
-                db.execute("UPDATE backup_schedule_slots SET outcome='cancelled',reason=? WHERE job=?",
-                           (reason, job['id']))
-                cancelled += 1
+                          "AND j.status='pending' AND j.claimed IS NULL AND (j.created>? OR b.slot>?)",
+                          (plan['id'], ts, ts)).fetchall()
+        cancelled += sum(_cancel_job(db, job['id'], 'clock_rollback', ts) for job in jobs)
     return dict(disabled=disabled, cancelled=cancelled)
 
 
@@ -206,6 +210,8 @@ def _public(db, plan, ts):
             job = db.execute('SELECT * FROM remote_backup_jobs WHERE id=?', (latest['job'],)).fetchone()
             result['job'] = (remote_backup._summary(job, ts) if job else
                              dict(id=latest['job'], status='unavailable'))
+            if result['outcome'] == 'queued' and result['reason'] is None and result['job']['status'] == 'expired':
+                result.update(outcome='cancelled', reason='window_closed')
     next_at = plan['next_at'] if enabled else None
     row = dict(id=plan['id'], node=plan['node'], target=plan['target'], uuid=plan['uuid'],
                 owner=owner['username'] if owner else None, enabled=enabled, disabled_reason=invalid,

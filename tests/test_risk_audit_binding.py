@@ -353,6 +353,8 @@ class Analyze(BindingFixture):
         with patch('audit.services.model_review') as model:
             for count in (1, 2):
                 for keys in itertools.combinations(sorted(risk_audit.FIELDS), count):
+                    if set(keys) == {'uuid', 'node_revision'}:
+                        continue  # This is the complete ordinary metric binding, not a risk request.
                     with self.subTest(fields=keys), self.assertRaises(ValueError):
                         self.service.analyze(base | {key: self.payload[key] for key in keys})
             model.assert_not_called()

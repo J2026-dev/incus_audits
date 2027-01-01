@@ -124,8 +124,13 @@ def forecast(observations, latest):
         return None
 
     def days_to(pct):
-        estimate = max(0, (Fraction(total * pct, 100) - used) / daily)
-        return round(float(estimate), 3) if estimate <= FORECAST_HORIZON else None
+        remaining = Fraction(total * pct, 100) - used
+        if remaining <= 0:
+            return 0
+        estimate = remaining / daily
+        # Zero means the latest measured usage reached the threshold. Keep
+        # tiny but positive estimates positive after rounding for display.
+        return max(0.001, round(float(estimate), 3)) if estimate <= FORECAST_HORIZON else None
 
     return dict(bytes_per_day=max(1, round(daily)), samples=len(points), span_seconds=span,
                 days_to_90=days_to(90), days_to_full=days_to(100))

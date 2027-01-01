@@ -9,6 +9,9 @@ onUnauthorized(() => {
   const username = state?.administrator?.username;
   const wasSignedIn = !!state;
   ++seq;
+  dashboardRequest?.controller.abort();
+  dashboardRequest = null;
+  dashboardError = "";
   state = null;
   dashboardReady = false;
   dataViews.dispose();
@@ -82,21 +85,19 @@ const mobile = {
 };
 const levels = { process: "进程快照", snapshot: "指标快照（旧版）", hour: "1 小时趋势", day: "24 小时复核" };
 const reportLevel = level => level === "auto_abuse" ? "自动滥用处置" : levels[level] || level;
-const fields = {
-  quota_pct: "套餐占用率 (%)",
-  cpu: "CPU 单核使用率 (%)",
-  memory_pct: "内存使用率 (%)",
-  processes: "进程数 (个)",
-  disk: "系统盘使用率 (%)",
-  tcp: "已建立 TCP 连接 (个)",
-  subnet_scan: "同 /24 定向端口风险 (不同 IP 数)",
-  src_count: "不同来源 IP (个)",
-  dst_count: "不同去向 IP (个)",
-  mbps: "上下行合计 (Mbps)",
-  raw_hours: "实例与宿主机历史保留，含汇总 (1–336 小时)",
-  trend_days: "趋势保留 (7–365 天)",
-  event_days: "事件与报告 (1–365 天)",
-  backup_hours: "自动备份 (小时，0 关闭)",
+// Keep these ranges in sync with audit/store.py RULES (checked by the UI regression test).
+const systemFields = {
+  quota_pct: ["套餐占用率 (%)", 1, 100],
+  cpu: ["CPU 单核使用率 (%)", 1, 100000],
+  memory_pct: ["内存使用率 (%)", 1, 100],
+  processes: ["进程数 (个)", 1, 1000000],
+  disk: ["系统盘使用率 (%)", 1, 100],
+  tcp: ["已建立 TCP 连接 (个)", 1, 10000000],
+  subnet_scan: ["同 /24 定向端口风险 (不同 IP 数)", 1, 256],
+  src_count: ["不同来源 IP (个)", 1, 10000000],
+  dst_count: ["不同去向 IP (个)", 1, 10000000],
+  mbps: ["上下行合计 (Mbps)", 1, 1000000],
+  backup_hours: ["自动备份 (小时，0 关闭)", 0, 720],
 };
 const unit = (n, s = "") =>
   n == null ? "—" : Number(n.toFixed(2)).toLocaleString() + s;
@@ -191,6 +192,7 @@ let selected,
 const node = () => state.nodes.find((n) => n.id === selected) || state.nodes[0];
 const modal = $("dialog");
 let detailBackdropDown = false;
+let dashboardRequest = null, dashboardView = 0, dashboardError = "";
 const hostHistoryWindows = {1:"1 小时", 6:"6 小时", 24:"24 小时", 72:"3 天", 168:"7 天", 336:"14 天"};
 let hostHistoryOpen = false, hostHistoryHours = 24, hostHistoryRequest = null;
 let poolHistorySelection = null, poolHistoryHours = 24, poolHistoryRequest = null;
@@ -225,6 +227,7 @@ function toast(msg) {
   timer = setTimeout(() => ($("#toast").hidden = true), 3800);
 }
 function show(content, {readOnly = false} = {}) {
+  ++dashboardView;
   detailBackdropDown = false;
   modal.toggleAttribute("data-backdrop-dismiss", readOnly);
   $("#modal").innerHTML = content + '<p class="error" role="alert" hidden></p>';
@@ -267,12 +270,18 @@ async function postNodeAction(f, route, payload, revision = f.nodeRevision) {
   const message = conflict.status === 409 ? "节点状态已变更或操作发生冲突，本次请求未执行。" : conflict.message;
   throw Object.assign(Error(message + "请刷新并检查最新状态，再重新打开表单确认。", {cause: conflict}), {status: conflict.status});
 }
-async function refresh() {
+async function refresh({automatic = false} = {}) {
+  // Interval ticks never supersede in-flight work. Explicit refreshes may do so.
+  if (modal.open || (automatic && dashboardRequest)) return;
   const id = ++seq;
-  const oldPage = page;
+  dashboardRequest?.controller.abort();
+  const request = dashboardRequest = {controller: new AbortController(), view: dashboardView};
+  // Release the polling slot even if a connection hangs without returning a response.
+  const timeout = setTimeout(() => request.controller.abort(Error("主控响应超时。")), 30000);
+  const current = () => id === seq && request.view === dashboardView && !modal.open;
   try {
-    const next = await api("dashboard");
-    if (id !== seq || modal.open || (state && oldPage !== page)) return;
+    const next = await api("dashboard", undefined, {signal: request.controller.signal});
+    if (!current()) return;
     state = next;
     dashboardReady = true;
     $("#login").hidden = true;
@@ -284,7 +293,7 @@ async function refresh() {
     const currentTable = $("#instances");
     if (scroll && currentTable) [currentTable.scrollLeft, currentTable.scrollTop] = scroll;
   } catch (e) {
-    if (id !== seq) return;
+    if (!current()) return;
     if (state) {
       dashboardReady = false;
       document.querySelectorAll("[data-action=riskAudit]").forEach(b => { b.disabled = true; b.title = "主控连接中断，请刷新后重试。"; b.setAttribute("aria-disabled", "true"); });
@@ -293,19 +302,33 @@ async function refresh() {
       if ($("[data-abuse-health]")) $("[data-abuse-health]").textContent = "待核实";
       const poolPanel = $("#pool-history-result");
       if (poolPanel && poolHistoryRequest?.status === "ready") poolPanel.innerHTML = poolHistoryResult();
-      $("#health").textContent = e.status === 403 ? "主控拒绝访问" : "主控连接中断";
-      $("#stamp").textContent = "数据已过期";
+      dashboardError = e.status === 403 ? "主控拒绝访问" : "主控连接中断";
+      renderDashboardFreshness();
     } else if ($("#login").hidden) {
       $("#login").hidden = false;
       $("#error").textContent = e.message;
     }
+  } finally {
+    clearTimeout(timeout);
+    if (dashboardRequest === request) dashboardRequest = null;
   }
+}
+function renderDashboardFreshness() {
+  if (!dashboardReady) {
+    $("#stamp").textContent = "数据已过期";
+    $("#health").textContent = dashboardError || "主控状态未更新";
+    return;
+  }
+  dashboardError = "";
+  $("#stamp").textContent = (state.demo ? "模拟数据 · " : "") + "更新于 " + date(state.ts).split(" ").pop();
+  $("#health").innerHTML = '<span class="dot">审计服务正常</span>';
 }
 const canVisit = key => key === "backups" ? hasPermission("backup") :
   !["audit", "data"].includes(key) || hasPermission(key);
 function render() {
   syncInstancePreferences();
   if (!canVisit(page)) {
+    ++dashboardView;
     page = "overview";
     history.replaceState(null, "", "#overview");
   }
@@ -329,11 +352,7 @@ function render() {
       ),
     )
     .join("");
-  $("#stamp").textContent =
-    (state.demo ? "模拟数据 · " : "") +
-    "更新于 " +
-    date(state.ts).split(" ").pop();
-  $("#health").innerHTML = '<span class="dot">审计服务正常</span>';
+  renderDashboardFreshness();
   $("#policy").textContent =
     `历史 ${state.settings.raw_hours}h · 趋势 ${state.settings.trend_days}d · v${state.version}`;
   // Dashboard polling recreates markup, not the selected history request.
@@ -356,6 +375,7 @@ function render() {
 function go(key, {refreshOnPause = true} = {}) {
   if (!Object.hasOwn(pages, key)) return;
   if (!canVisit(key)) throw permissionDenied();
+  if (page !== key) ++dashboardView;
   page = key;
   location.hash = key;
   render();
@@ -382,9 +402,9 @@ function chart() {
       Math.min(940, window.innerWidth * (window.innerWidth < 730 ? 0.81 : 0.5)),
     ),
     h = window.innerWidth < 730 ? 190 : 240;
-  const start = new Date(state.ts * 1000);
-  start.setMinutes(0, 0, 0);
-  if (days) start.setHours(0);
+  const currentHour = Math.floor(state.ts / 3600) * 3600;
+  const start = new Date((days ? state.ts : currentHour) * 1000);
+  if (days) start.setHours(0, 0, 0, 0);
   const bins = Array.from({ length: n }, (_, i) => {
     let d = new Date(start);
     if (days) d.setDate(d.getDate() + i - n + 1);
@@ -393,12 +413,14 @@ function chart() {
       ts: +d / 1000,
       label: days
         ? `${d.getMonth() + 1}/${d.getDate()}`
-        : `${String(d.getHours()).padStart(2, "0")}:00`,
+        : `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`,
       peak: null,
       total: null,
     };
   });
   for (const r of state.trend) {
+    // Guard the current bucket even when an older backend returns future data.
+    if (!Number.isSafeInteger(r.hour) || r.hour > currentHour) continue;
     const b = bins.findLast((b) => b.ts <= r.hour);
     if (!b) continue;
     if (r.peak != null) b.peak = Math.max(b.peak || 0, r.peak);
@@ -460,7 +482,7 @@ function overview() {
   return `<div class="cards">${stat("nodes", "已接入节点", all, `${count} 在线 · ${all - count} 离线或等待`)}${stat("box", "在线节点实例", rows.length, `${running.length} 运行中 · ${rows.length - running.length} 其他`)}${stat("traffic", rateComplete ? "当前总速率" : "已测实例速率", `${rx == null || tx == null ? "—" : unit(rx + tx)} <span>Mbps</span>`, `↓ ${unit(rx)} · ↑ ${unit(tx)} · 覆盖 ${validRates.length}/${running.length}${rateComplete ? "" : "（非全量）"}`)}${stat("alert", "未恢复风险", state.active, `待处理 ${state.unacked} · 已确认 ${state.active - state.unacked}`)}</div>
   <div class="grid"><section class="card"><div class="row">${head("连接峰值与时段流量")}<div class="spacer"></div><div class="segments">${[24, 7].map((i) => btn(i === 24 ? "24 小时" : "7 天", "period", i, i === period ? "active" : "")).join("")}</div></div>${chart()}<small>各节点小时峰值之和 · 流量按有效采样累计，缺失期间可能低估。</small></section>
   <section class="card">${head("节点健康度")}<div class="donut"><svg viewBox="0 0 120 120" fill="none" stroke-width="8"><circle stroke="var(--soft)" cx="60" cy="60" r="52"/><circle stroke="#3482ff" cx="60" cy="60" r="52" pathLength="100" stroke-dasharray="${ratio || 0} 100"/></svg><div><strong>${unit(ratio, "%")}</strong><small>在线率</small></div></div><div class="line row muted"><span class="dot">在线节点</span><div class="spacer"></div>${count}</div><div class="line row muted"><span class="dot off">离线或等待</span><div class="spacer"></div>${all - count}</div></section></div>
-  <section class="card"><div class="row">${head("最近接入节点")}<div class="spacer"></div>${btn("查看全部 " + icon("arrow", 15), "page", "nodes", "link")}</div><div class="list">${
+  <section class="card"><div class="row">${head("节点概览")}<div class="spacer"></div>${btn("查看全部 " + icon("arrow", 15), "page", "nodes", "link")}</div><div class="list">${
     state.nodes
       .slice(0, 5)
       .map(
@@ -1296,19 +1318,25 @@ function historyTable(result) {
     <td>${scanDescription(b.subnet_scan)}${b.subnet_scan?.destinations ? `<small>仅 SYN ${unit(b.subnet_scan.syn_only)} · 已建立 ${unit(b.subnet_scan.established)}</small>` : ""}<small>${b.subnet_scan_samples == null ? "" : `${unit(b.subnet_scan_samples)} 次有效采样`}</small></td><td>${b.samples}</td></tr>`).join("");
   return `<div class="scroll history"><table><thead><tr><th>时间</th><th>区间流量 / 峰速</th><th>资源峰值</th><th>TCP 低 / 峰</th><th>IP 低 / 峰</th><th>同网段观察峰值</th><th>样本</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
-function historySection() {
+function historySection(eventBound = false) {
+  const recent = eventBound ? "" : "最近 ";
   return `<div class="row"><b>网络历史与峰值</b><div class="spacer"></div>
-      <select id="history-range" aria-label="网络历史范围"><option value="1">最近 60 分钟</option><option value="24">最近 24 小时</option><option value="168">最近 7 天</option><option value="336">最近 14 天</option></select></div>
+      <select id="history-range" aria-label="网络历史范围"><option value="1">${recent}60 分钟</option><option value="24">${recent}24 小时</option><option value="168">${recent}7 天</option><option value="336">${recent}14 天</option></select></div>
       <div id="network"></div>`;
 }
 function eventHistory(id) {
-  const event = state.events.find((item) => item.id === id);
-  const n = state.nodes.find((item) => item.id === event.node);
-  if (!n) return toast("节点已撤销");
-  const [project, name] = event.target.split("/");
-  showDetail(event.target, `事件 #${id} · ${date(event.first)} · ${event.detail}`, historySection(), {readOnly: true});
+  const event = state?.events?.find((item) => item.id === id);
+  if (!event || !Number.isSafeInteger(id) || id <= 0) return toast("风险事件已不存在，请刷新后重试。");
+  if (!event.target) return toast("宿主机事件没有对应的容器网络历史。");
+  const validIdentity = value => typeof value === "string" &&
+    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value) && value !== "00000000-0000-0000-0000-000000000000";
+  if (!Number.isSafeInteger(event.node) || event.node <= 0 || !validIdentity(event.uuid) || !validIdentity(event.host_epoch))
+    return toast("历史事件缺少实例 UUID 或宿主机代际，无法安全查询其网络历史。");
+  const selection = Object.freeze({event:id, node:event.node, target:event.target, uuid:event.uuid, host_epoch:event.host_epoch});
+  showDetail(event.target, `事件 #${id} · ${date(event.first)} · ${event.detail}`,
+    `<small>以事件最近记录为窗口终点（含该秒），只显示当前保留期内的历史采样，不使用当前快照。</small>${historySection(true)}`, {readOnly: true});
   $("#history-range").value = "24";
-  profile(n, {project, name}, true);
+  loadNetworkHistory(selection);
 }
 function showDetail(title, subtitle, body, options) {
   show(`<div class="detail-heading"><h2>${esc(title)}</h2><small>${esc(subtitle)}</small></div>
@@ -1436,9 +1464,7 @@ function peerPanel(data, prefs) {
   side.onchange = mode.onchange = search.oninput = renderPeers;
   renderPeers();
 }
-function profile(n, r, archived = false) {
-  const panel = $("#network"), range = $("#history-range");
-  const prefs = {side:"src", mode:archived ? "period" : "now", query:""};
+function profile(n, r) {
   const rate = value => value == null ? "—" : bytes(value) + "/s";
   const metrics = {
     "当前总速率":rate(sumPair(r.rx_rate, r.tx_rate)), "下行速率":rate(r.rx_rate), "上行速率":rate(r.tx_rate), CPU:unit(r.cpu,"%"),
@@ -1446,19 +1472,26 @@ function profile(n, r, archived = false) {
     进程:unit(r.processes), "TCP 非监听":unit(r.tcp_total), "UDP 套接字":unit(r.udp), ESTABLISHED:unit(r.tcp),
     "新增 TCP（本次采样）":unit(r.new_tcp), TIME_WAIT:unit(r.time_wait), SYN:unit(r.syn), "来源 IP":unit(r.src_count), "去向 IP":unit(r.dst_count),
   };
-  if (!archived) $("#net-metrics").innerHTML = Object.entries(metrics).map(([k,v]) => `<div><small>${k}</small><b>${v}</b></div>`).join("");
+  $("#net-metrics").innerHTML = Object.entries(metrics).map(([k,v]) => `<div><small>${k}</small><b>${v}</b></div>`).join("");
+  loadNetworkHistory({id:n.id, target:target(r)}, n, r);
+}
+function loadNetworkHistory(selection, n, r) {
+  const panel = $("#network"), range = $("#history-range");
+  const archived = "event" in selection;
+  const prefs = {side:"src", mode:archived ? "period" : "now", query:""};
   let sequence = 0;
   async function load() {
     const request = ++sequence;
     panel.innerHTML = "<small>正在读取采样…</small>";
     try {
-      const data = await api("network", { id:n.id, target:target(r), hours:+range.value });
+      const data = await api("network", {...selection, hours:+range.value});
       if (request !== sequence || !panel.isConnected) return;
-      panel.innerHTML = `<small>每 ${data.step / 60} 分钟一行 · 历史保留 ${data.retention} 小时（含原始采样和汇总） · * 部分采样缺少流量增量</small>
-        ${historyRollupNotice(data, true)}
+      panel.innerHTML = `${archived ? `<small>窗口截至 ${esc(date(data.event_end))}</small>` : ""}<small>每 ${data.step / 60} 分钟一行 · 历史保留 ${data.retention} 小时（含原始采样和汇总） · * 部分采样缺少流量增量</small>
+        ${historyRollupNotice(archived ? {...data, partial_rollup:false} : data, true)}
+        ${archived && data.partial_rollup === true ? "<small><strong>部分汇总已略过：</strong>汇总片段跨越窗口起点或终点，无法单独统计窗口内的采样。</small>" : ""}
         ${historyTable(data)}
-        ${instanceAddressPanel(data)}
-        <div class="row"><b>连接分布</b><div class="spacer"></div><select aria-label="统计窗口" id="peer-range" ${archived ? "disabled" : ""}><option value="now">${n.online ? "当前快照" : "离线快照"}</option><option value="period">所选历史时段</option></select></div>
+        ${archived ? "" : instanceAddressPanel(data)}
+        <div class="row"><b>连接分布</b><div class="spacer"></div><select aria-label="统计窗口" id="peer-range" ${archived ? "disabled" : ""}>${archived ? "" : `<option value="now">${n.online ? "当前快照" : "离线快照"}</option>`}<option value="period">所选历史时段</option></select></div>
         <div class="row"><select aria-label="连接方向" id="peer-side"><option value="src">来源 IP</option><option value="dst">去向 IP</option></select><input id="peer-filter" aria-label="筛选对端" placeholder="IP、地区、ASN、运营商或 CDN"></div>
         <div id="peer-list"></div><small>按本地 TCP 监听端口推断方向，可能受 NAT、端口复用影响。峰值和观察次数按上方所选时段计算，同一地址每次采样最多计一次观察。</small>
         <small id="geo-info"></small>
@@ -1966,7 +1999,7 @@ function abuseSafety(c) {
   const safety = c.safety || {};
   const causes = Array.isArray(safety.causes) && safety.causes.length ? safety.causes : c.error ? [c.error] : [];
   const reasons = causes.map(cause => Object.hasOwn(abuseSafetyCauses, cause) ? abuseSafetyCauses[cause] : "其他安全门槛");
-  return `<div class="abuse-safety"><b>未执行 · 安全门槛</b><small>${reasons.length ? esc(reasons.join("；")) : "未记录具体门槛"}${Number.isFinite(safety.qualified_instances) ? ` · 满足连续覆盖 ${unit(safety.qualified_instances)} 个` : ""}${Number.isFinite(safety.coverage_potential) && safety.coverage_potential > 0 ? ` · 旧口径疑似但缺覆盖 ${unit(safety.coverage_potential)} 个（只用于抑制）` : ""}</small><small>未下发自动封禁或取证任务；不代表没有风险。</small></div>`;
+  return `<div class="abuse-safety"><b>未执行 · 安全门槛</b><small>${reasons.length ? esc(reasons.join("；")) : "未记录具体门槛"}${Number.isFinite(safety.qualified_instances) ? ` · 满足连续覆盖 ${unit(safety.qualified_instances)} 个` : ""}${Number.isFinite(safety.held_potential) && safety.held_potential > 0 ? ` · 维护中或恢复观察中的异常 ${unit(safety.held_potential)} 个（只用于抑制）` : ""}${Number.isFinite(safety.coverage_potential) && safety.coverage_potential > 0 ? ` · 旧口径疑似但缺覆盖 ${unit(safety.coverage_potential)} 个（只用于抑制）` : ""}</small><small>未下发自动封禁或取证任务；不代表没有风险。</small></div>`;
 }
 function abuseCase(c) {
   const canAudit = hasPermission("audit");
@@ -2164,11 +2197,21 @@ function agents() {
     ${commandBox("sudo iaudit uninstall-agent", "remove-command")}<small>重新绑定和卸载命令需要 Agent 0.3.0 及以上版本。旧版请先更新。</small></section>` : ""}`;
 }
 
+const eventClosures = new Map([
+  ["disabled", ["告警已停用", "停用于"]],
+  ["identity_changed", ["身份变化 · 未证实恢复", "身份变化结束于"]],
+  ["node_revoked", ["节点已撤销 · 未证实恢复", "撤销结束于"]],
+]);
+
+function eventPhase(e) {
+  return e.ended ? (eventClosures.has(e.end_reason) ? e.end_reason : "closed") : e.ack ? "acked" : "active";
+}
+
 function matchingEvents() {
   const q = eventQuery.trim().toLowerCase();
   return (state.events || []).filter(e => (!severity || e.severity === severity) && (!eventKind || e.kind === eventKind) &&
     (!eventNode || String(e.node) === eventNode) && (!q || [e.id,e.target,e.host,e.detail,alertKinds[e.kind]].join(" ").toLowerCase().includes(q)) &&
-    (!phase || phase === (e.end_reason === "disabled" ? "disabled" : e.end_reason === "identity_changed" ? "identity_changed" : e.ended ? "closed" : e.ack ? "acked" : "active")));
+    (!phase || phase === eventPhase(e)));
 }
 // Events are historical evidence. Never resolve an old target name to a new UUID.
 // Nullable identity fields on legacy events deliberately disable this shortcut.
@@ -2225,9 +2268,12 @@ async function openRiskAudit(id) {
   }
 }
 function eventRows(rows) {
-  return rows.map(e => `<article class="risk-row"><div class="risk-top">${tag(e.severity,e.severity === "高风险" ? "red" : "warn")}<b>${esc(alertKinds[e.kind] || e.kind)}</b><span class="spacer"></span><small>#${esc(e.id)}</small></div>
+  return rows.map(e => {
+    const [closedLabel, closedAt] = eventClosures.get(e.end_reason) ?? ["已恢复", "恢复于"];
+    return `<article class="risk-row"><div class="risk-top">${tag(e.severity,e.severity === "高风险" ? "red" : "warn")}<b>${esc(alertKinds[e.kind] || e.kind)}</b><span class="spacer"></span><small>#${esc(e.id)}</small></div>
     <div class="risk-target"><strong>${esc(e.host)}</strong><span>${esc(e.target || "宿主机")}</span></div><p>${esc(e.detail)}</p>
-    <div class="risk-foot"><small>首次 ${date(e.first)} · 最近 ${date(e.last)} · 累计 ${unit(e.hits)} 次${e.ended ? (e.end_reason === "disabled" ? " · 停用于 " : e.end_reason === "identity_changed" ? " · 身份变化结束于 " : " · 恢复于 ") + date(e.ended) : ""}</small><div class="risk-actions">${riskAuditButton(e)}${e.target ? btn("网络历史","history",e.id) : ""}${e.ended ? tag(e.end_reason === "disabled" ? "告警已停用" : e.end_reason === "identity_changed" ? "身份变化 · 未证实恢复" : "已恢复","gray") : e.ack ? tag("已确认") : btn("确认事件","ack",e.id)}</div></div></article>`).join("") || empty("没有符合条件的风险事件");
+    <div class="risk-foot"><small>首次 ${date(e.first)} · 最近 ${date(e.last)} · 累计 ${unit(e.hits)} 次${e.ended ? ` · ${closedAt} ${date(e.ended)}` : ""}</small><div class="risk-actions">${riskAuditButton(e)}${e.target ? btn("网络历史","history",e.id) : ""}${e.ended ? tag(closedLabel,"gray") : e.ack ? tag("已确认") : btn("确认事件","ack",e.id)}</div></div></article>`;
+  }).join("") || empty("没有符合条件的风险事件");
 }
 function events() {
   const rows = matchingEvents(), nodes = {"":"全部节点"};
@@ -2235,7 +2281,7 @@ function events() {
   for (const n of state.nodes || []) nodes[n.id] = n.name;
   return title(`待处理 ${state.unacked} 条 · 显示最近 500 条，待处理优先。确认后移除红点，继续监控至恢复。`, btn("告警设置", "policyPage")) +
     `<section class="card"><div class="instance-kpis"><div><small>全部未恢复</small><strong>${unit(state.active)}</strong></div><div><small>待处理</small><strong>${unit(state.unacked)}</strong></div><div><small>当前筛选</small><strong id="event-count">${rows.length}</strong></div></div>
-    <div class="toolbar risk-filters"><input id="event-search" aria-label="搜索事件" placeholder="搜索编号、实例或证据" value="${esc(eventQuery)}"><select id="event-node" aria-label="节点">${options(nodes,eventNode)}</select><select id="severity" aria-label="风险等级">${options({ "": "全部等级", 中风险: "中风险", 高风险: "高风险" }, severity)}</select><select id="event-kind" aria-label="风险事件">${options({"": "全部风险事件", ...alertKinds}, eventKind)}</select><select id="phase" aria-label="处理状态">${options({ "": "全部状态", active: "待处理", acked: "已确认", closed: "已恢复", identity_changed: "实例身份变化", disabled: "已停用" }, phase)}</select></div><div id="event-list">${eventRows(rows)}</div></section>`;
+    <div class="toolbar risk-filters"><input id="event-search" aria-label="搜索事件" placeholder="搜索编号、实例或证据" value="${esc(eventQuery)}"><select id="event-node" aria-label="节点">${options(nodes,eventNode)}</select><select id="severity" aria-label="风险等级">${options({ "": "全部等级", 中风险: "中风险", 高风险: "高风险" }, severity)}</select><select id="event-kind" aria-label="风险事件">${options({"": "全部风险事件", ...alertKinds}, eventKind)}</select><select id="phase" aria-label="处理状态">${options({ "": "全部状态", active: "待处理", acked: "已确认", closed: "已恢复", identity_changed: "实例身份变化", node_revoked: "节点已撤销", disabled: "已停用" }, phase)}</select></div><div id="event-list">${eventRows(rows)}</div></section>`;
 }
 function inspectionReason(n, r, dashboard = state) {
   if (!hasPermission("audit", dashboard)) return "需要 AI 审计与进程证据权限。";
@@ -2247,11 +2293,21 @@ function inspectionReason(n, r, dashboard = state) {
     return "实例 UUID 缺失、无效或不唯一，无法安全取证。";
   return "";
 }
+function metricAuditIdentityReason(n, r) {
+  if (typeof n.revision !== "string" || !n.revision) return "主控未提供节点版本，不能安全提交指标审计。";
+  if (typeof r.uuid !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(r.uuid) ||
+      r.uuid === "00000000-0000-0000-0000-000000000000" || n.instances.filter(x => x.uuid === r.uuid).length !== 1 ||
+      n.instances.filter(x => target(x) === target(r)).length !== 1)
+    return "实例身份缺失、无效或不唯一，不能安全提交指标审计。";
+  return "";
+}
 function targets() {
-  return state.nodes.flatMap(n => n.online ? n.instances.filter(r => r.status === "Running").map(r => ({
+  // Snapshot the identity shown in each option. A later dashboard must not
+  // replace that identity (or resolve the same name to a different UUID).
+  return Object.freeze(state.nodes.flatMap(n => n.online ? n.instances.filter(r => r.status === "Running").map(r => Object.freeze({
     id: n.id, target: target(r), uuid: r.uuid, revision: n.revision,
-    label: n.name + " · " + target(r), reason: inspectionReason(n, r),
-  })) : []);
+    label: n.name + " · " + target(r), reason: inspectionReason(n, r), metricReason: metricAuditIdentityReason(n, r),
+  })) : []));
 }
 const processPrivacy = "进程审计仅向配置的模型发送进程名、可执行文件 basename、PID、已脱敏的端口与连接统计和规则标记；不发送原始参数、路径、IP、环境变量或业务文件。";
 function review(i, riskBinding = null) {
@@ -2266,9 +2322,12 @@ function review(i, riskBinding = null) {
     toast("暂无正在运行的在线容器");
     return;
   }
-  const pre = riskBinding ? 0 : i === "" ? Math.max(0, list.findIndex(t => !t.reason)) : list.findIndex(t => t.id === node().id && t.target === target(node().instances[i]));
+  const source = !riskBinding && i !== "" ? node() : null, instance = source?.instances[i];
+  const pre = riskBinding ? 0 : i === "" ? Math.max(0, list.findIndex(t => !t.reason)) : list.findIndex(t =>
+    instance && t.id === source.id && t.target === target(instance) && t.uuid === instance.uuid);
+  if (pre < 0) throw Error("所选实例当前不可审计，请刷新后重新选择审计对象。");
   const presets = Array.isArray(state.audit_presets) && state.audit_presets.length ? state.audit_presets : [{id:"comprehensive",label:"综合审计",description:"全面复核常见风险。"}];
-  show(head("新建审计") + `<form id="review">${riskBinding ? `<p class="note">来自风险事件 #${esc(riskBinding.event)} · ${esc(riskBinding.target)}。仅审计该身份的当前容器，不重演历史现场；请选择范围和提示词并确认。</p>` : ""}<label>审计对象<select name="index">${options(list.map(x => x.label), String(Math.max(0, pre)))}</select></label>
+  show(head("新建审计") + `<form id="review">${riskBinding ? `<p class="note">来自风险事件 #${esc(riskBinding.event)} · ${esc(riskBinding.target)}。仅审计该身份的当前容器，不重演历史现场；请选择范围和提示词并确认。</p>` : ""}<label>审计对象<select name="index">${options(list.map(x => x.label), String(pre))}</select></label>
     <label>分析范围<select name="level">${options(levels, "process")}</select></label>
     <label>审计重点 / 提示词<select name="preset">${options(Object.fromEntries(presets.map(p => [p.id,p.label])), "comprehensive")}</select></label>
     <div class="audit-focus"><b id="preset-title"></b><small id="preset-description"></small><details><summary>查看本次预设提示词</summary><p id="preset-prompt"></p></details></div>
@@ -2282,16 +2341,17 @@ function review(i, riskBinding = null) {
   const update = () => {
     const t = list[+f.elements.index.value], process = f.elements.level.value === "process";
     const eventReason = riskBinding ? riskAuditReason(state.events?.find(e => e.id === riskBinding.event)) : "";
-    const reason = eventReason || (!dashboardReady ? "主控状态未更新，请刷新后重试。" : t.reason);
+    const reason = eventReason || (!dashboardReady ? "主控状态未更新，请刷新后重试。" :
+      process ? t.reason : riskBinding ? "" : t.metricReason);
     const preset = presets.find(p => p.id === f.elements.preset.value) || presets[0];
     f.querySelector("#preset-title").textContent = preset.label;
     f.querySelector("#preset-description").textContent = preset.description;
     f.querySelector("#preset-prompt").textContent = preset.prompt || preset.description;
     const info = f.querySelector("#review-capability"), b = f.querySelector('button[type="submit"]');
-    info.innerHTML = eventReason ? esc(eventReason) : process ? reason ? `${esc(reason)}<br>请在被控本机执行 <code>sudo iaudit update</code> 更新 Agent，再按需执行 <code>sudo iaudit inspection-enable</code> 授权并等待上报。也可手动选择指标快照；不会自动降级。` : "支持进程取证 · 将先采集一次新快照，成功后才提交 AI 审计。" : "指标审计复用现有采样，不发起进程取证。";
-    info.classList.toggle("inspection-unavailable", process && !!reason);
+    info.innerHTML = eventReason ? esc(eventReason) : process ? reason ? `${esc(reason)}<br>请在被控本机执行 <code>sudo iaudit update</code> 更新 Agent，再按需执行 <code>sudo iaudit inspection-enable</code> 授权并等待上报。也可手动选择指标快照；不会自动降级。` : "支持进程取证 · 将先采集一次新快照，成功后才提交 AI 审计。" : reason ? esc(reason) : "指标审计仅使用所选实例的现有采样，不发起进程取证。";
+    info.classList.toggle("inspection-unavailable", !!reason);
     f.querySelector("#review-privacy").textContent = process ? processPrivacy : "仅向已配置的模型发送数值指标与统计摘要，不发送名称、IP、文件或命令。";
-    if (b) { b.disabled = !!eventReason || process && !!reason; b.textContent = process ? "采集并生成报告" : "生成报告"; }
+    if (b) { b.disabled = !!reason; b.textContent = process ? "采集并生成报告" : "生成报告"; }
     f.querySelector(".inspection-progress").hidden = true;
     $("#modal .error").hidden = true;
   };
@@ -2402,6 +2462,10 @@ async function submitReview(f) {
       if (!riskFresh) return;
       payload.event = riskBinding.event;
       payload.uuid = riskBinding.uuid;
+    } else if (level !== "process") {
+      if (!dashboardReady || t.metricReason) throw Error(t.metricReason || "主控状态未更新，请刷新后重试。");
+      payload.uuid = t.uuid;
+      payload.node_revision = t.revision;
     }
     if (state.audit_presets?.length) payload.preset = f.elements.preset.value;
     if (level === "process") {
@@ -3205,14 +3269,27 @@ function manageStorage() {
   form.requestSubmit();
 }
 function systemSettings(c) {
-  return policyPanel(c) + `<section class="card">${head("告警阈值与备份设置")}<form id="config"><div class="fields">${Object.entries(fields).filter(([k]) => !["raw_hours", "trend_days", "event_days"].includes(k))
-    .map(([k, v]) => `<label>${v}<input type="number" required name="${k}" value="${c[k]}" min="${k === "backup_hours" ? 0 : 1}" ${k === "subnet_scan" ? 'max="256"' : ""}></label>`).join("")}
+  return policyPanel(c) + `<section class="card">${head("告警阈值与备份设置")}<form id="config" novalidate><div class="fields">${Object.entries(systemFields)
+    .map(([k, [label, min, max]]) => `<label>${label}<input type="number" required name="${k}" value="${esc(c[k])}" min="${min}" max="${max}" step="1"></label>`).join("")}
     </div><div class="row line"><p>套餐占用取可识别的 CPU、单网卡上下行配额占用中的最大值。</p><div class="spacer"></div><button class="primary">保存设置</button></div></form></section>`;
+}
+function settingsPayload(formId, draft) {
+  const rules = formId === "config" ? Object.entries(systemFields) :
+    Object.entries(alertKinds).map(([key, label]) => ["alert_" + key, [label, 0, 2]]);
+  return Object.fromEntries(rules.map(([key, [label, min, max]]) => {
+    const raw = draft[key], value = Number(raw);
+    if (typeof raw !== "string" || !raw.trim() || !Number.isSafeInteger(value) || value < min || value > max)
+      throw Error(`${label}：请输入 ${min}–${max} 之间的整数。`);
+    return [key, value];
+  }));
+}
+function telegramCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? unit(value) : "未记录";
 }
 function integrationSettings(c) {
   return `<section class="card ai-card"><div class="ai-card-header row"><h2>OpenAI 兼容审计</h2><div class="spacer"></div><span class="ai-card-status badge gray">读取中</span>${icon("audit", 21)}</div><div id="ai-config"></div></section>
     <section class="card">${head("外部服务")}<div class="list">${Object.entries(integrations).map(([id, info]) =>
-      `<div class="line row service-row"><div><b>${info.title}</b><small>${info.summary}</small>${id === "tg" ? `<small>待发送 ${unit(state.tg_queue?.pending)} · 累计过期未送达 ${unit(c.tg_expired_count || 0)}${state.tg_queue?.oldest ? " · 最早 " + date(state.tg_queue.oldest) : ""}</small>` : ""}</div><div class="spacer"></div>${tag(state.services[id] ? "已配置" : "未配置", state.services[id] ? "" : "gray")}${btn(state.services[id] ? "编辑" : "配置", "integration", id)}</div>`
+      `<div class="line row service-row"><div><b>${info.title}</b><small>${info.summary}</small>${id === "tg" ? `<small>待发送 ${unit(state.tg_queue?.pending)} · 累计过期未送达 ${telegramCount(c.tg_expired_count)} · 累计静音清理 ${telegramCount(c.tg_suppressed_count)}${state.tg_queue?.oldest ? " · 最早 " + date(state.tg_queue.oldest) : ""}</small>` : ""}</div><div class="spacer"></div>${tag(state.services[id] ? "已配置" : "未配置", state.services[id] ? "" : "gray")}${btn(state.services[id] ? "编辑" : "配置", "integration", id)}</div>`
     ).join("")}</div></section>
     ${telegramSettings(c)}`;
 }
@@ -3471,7 +3548,7 @@ modal.onclose = () => {
   if ($("#review")?.auditPending && state) toast("已停止查询。" + auditPendingHint());
   const staleForm = $("#modal form[inert]");
   $("#modal").replaceChildren();
-  if (state && (staleForm || page === "agents" || page === "nodes")) refresh();
+  if (state && dashboardRequest?.view !== dashboardView && (staleForm || page === "agents" || page === "nodes")) refresh();
 };
 document.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-action]");
@@ -3739,7 +3816,11 @@ document.addEventListener("submit", async (e) => {
   if (formId === "review") return submitReview(f);
   if (formId === "container-control-form") return submitControl(f, b, d.confirm);
   if (formId === "abuse-policy-form") return submitAbusePolicy(f);
-  if (b.disabled) return;
+  const inModal = modal.contains(f);
+  const formActive = () => f.isConnected && (!inModal || modal.open);
+  if (!b || b.disabled || !formActive()) return;
+  let submitError = inModal ? $("#modal .error") : f.querySelector("[data-submit-error]");
+  if (submitError) submitError.hidden = true;
   b.disabled = true;
   b.textContent = "处理中…";
   try {
@@ -3758,6 +3839,7 @@ document.addEventListener("submit", async (e) => {
         const res = rebound
           ? await postNodeAction(f, "rebind", {id: +d.id, confirm: d.confirm})
           : await api("pair", d);
+        if (!formActive()) return;
         show(`<h2>${esc(rebound ? d.confirm : d.name)} · 配对码已生成</h2>
           <p>10 分钟内仅可使用一次。${rebound ? "在已安装 Agent 的原被控执行下方命令；若为重装系统，请使用完整安装命令。" : "在被控端以 root 执行安装命令。"}</p>
           ${commandBox(rebound ? "sudo iaudit rebind" : agentCommand(), "pair-install")}
@@ -3773,10 +3855,7 @@ document.addEventListener("submit", async (e) => {
         break;
       case "policies":
       case "config":
-        await api(
-          "settings",
-          Object.fromEntries(Object.entries(d).map(([k, v]) => [k, +v])),
-        );
+        await api("settings", settingsPayload(formId, d));
         break;
       case "interval":
         await postNodeAction(f, "node", { id: +d.id, interval: +d.interval });
@@ -3788,12 +3867,27 @@ document.addEventListener("submit", async (e) => {
         await api("purge", {...f.preview, confirm:d.confirm});
         break;
     }
-    modal.close();
+    if (!formActive()) return;
+    if (inModal) modal.close();
+    const view = dashboardView;
     await refresh();
-    if (formId !== "sign") toast("操作完成");
+    if (formId !== "sign" && state && view === dashboardView && !modal.open) toast("操作完成");
   } catch (err) {
+    if (!formActive()) return;
     if (formId === "sign") $("#error").textContent = err.message;
-    else if ((modal.open || formId === "telegram-notifications") && f.isConnected) failure(err);
+    else if (inModal) failure(err);
+    else {
+      if (!submitError) {
+        submitError = document.createElement("p");
+        submitError.className = "error";
+        submitError.setAttribute("role", "alert");
+        submitError.setAttribute("data-submit-error", "");
+        f.append(submitError);
+      }
+      submitError.textContent = "本次未保存：" + err.message;
+      submitError.hidden = false;
+      if (!modal.open) submitError.scrollIntoView({block:"nearest"});
+    }
   } finally {
     b.disabled = false;
     b.textContent = old;
@@ -3868,5 +3962,5 @@ setInterval(() => {
     !document.activeElement.matches("input,select") &&
     !window.getSelection().toString()
   )
-    refresh();
+    refresh({automatic: true});
 }, 5000);

@@ -126,16 +126,23 @@ setup=$(curl -fsSL https://raw.githubusercontent.com/J2026-dev/incus_audits/main
 仅限被控宿主机，原生和 Docker 模式均由宿主机 systemd 定时执行；不自动更新主控。首次安装可选择启用，回车保持关闭，普通升级不会自动授权。已有被控先手动升级到包含此功能的版本，再在本机执行：
 
 ```bash
-sudo iaudit agent-update-status   # 查看授权与最近检查状态
+sudo iaudit agent-update-status   # 查看授权系列、安装提交与最近检查状态
 sudo iaudit agent-update-enable   # 交互输入 ENABLE AGENT AUTO UPDATE 确认
 sudo iaudit agent-update-disable  # 关闭后续定时检查
+sudo iaudit agent-update-recover  # 仅恢复中断的文件回退，不启动服务
 ```
 
 启用即信任官方 `J2026-dev/incus_audits` 仓库 `main` 分支的未来代码以 **root** 执行；没有独立发布签名，提交 ID 不是签名验证，也不按 GitHub release tag 选择候选。仅接受固定官方来源的快进提交及兼容安装器，限制在启用时的同一主/次版本系列（本版为 `1.0.x`），不自动跨系列或降级。定时器开机后约 15 分钟、此后约每 6 小时检查，另有最多 30 分钟随机延迟，不承诺即时更新。
 
 **从 `0.12.x` 升到 `1.0.0` 必须手动升级。** 先备份主控并核查未结束任务，在可信新版源码目录按原角色执行 `sudo bash install.sh --upgrade controller`、`--upgrade native` 或 `--upgrade docker`。安装保留原有选择，不会将旧 `0.12` 自动更新授权改成 `1.0`；核对本机 probe 和主控收到的新版本认证心跳后，需要自动更新的被控须由 root 再次执行 `sudo iaudit agent-update-enable`，显式授权未来 `1.0.x` root 代码。不要放宽 major.minor 检查或手工改授权文件；失败/不确定状态先核查再重新授权。完整顺序见 [发布说明](docs/RELEASE_1.0.0.md)。
 
-Agent 已停止、原生服务未启用、本机手动/自动处置授权开启或备份维护锁忙时跳过，不擅自启动服务或撤销权限。安装失败会尝试回退；`in_progress`、`needs_review`、`update_failed` 或 `rollback_failed` 会阻止后续自动升级，须先手动核验安装、配置与运行状态，再重新执行启用命令授权。关闭命令也需取得维护锁，不用于中断正在执行的升级或备份。升级后的本地 `probe` 只检查采集可见性，不保证端到端心跳已恢复；还须在主控核对最近认证上报。新环境原生/Docker 实机升级及失败恢复验收仍单独待办。
+**旧更新器 API v1 不能自动迁移到 API v2，即使版本系列相同。** 请从可信源码按原模式手动升级一次，安装运行目录之外的宿主恢复入口。普通升级不改变现有授权或定时器开关。`agent-update-status` 的 `authorization` 区分 `authorized`、`not_authorized` 和 `unknown`；已授权时 `authorized_series` 显示如 `1.0`。手动安装无可验证提交的离线包后，`installed_revision` 为 `null`（未知），不会按旧提交报告 `current` 或自动升级；如需继续自动更新，请先从干净、可信的官方 `main` 本地检出重新安装并核验。
+
+Agent 已停止、原生服务未启用、本机手动/自动处置授权开启或备份维护锁忙时跳过，不擅自启动服务或撤销权限。安装器在写入前拒绝预检（如 Docker 重启策略不是 `unless-stopped`）时记录 `deferred_preflight`，不回退、不重建容器。开始写入后失败会尝试回退；`in_progress`、`needs_review`、`update_failed` 或 `rollback_failed` 会阻止后续自动升级。
+
+若回退中的文件移动中断，下一次定时检查或 `sudo iaudit agent-update-recover` 可以继续已记录的文件回退，即使 `/opt/incus-audits` 暂不存在。若快捷命令不可用，可从该目录之外执行 `sudo /usr/bin/python3 -IB /usr/local/lib/incus-audits/agent-update.py recover`，将 `recover` 改为 `status` 查看状态。恢复不会重跑安装器、重启 systemd 服务或重建 Docker 容器；`needs_review` 表示仍需人工核实配置、单元和运行状态。若中断发生于安装或服务动作中，恢复也不会猜测其执行结果。旧 API v1 已中断的回退没有可续跑的阶段记录，需要人工核查原有备份。
+
+核实后如仍需自动更新，再执行启用命令授权。关闭命令也需取得维护锁，不用于中断正在执行的升级或备份。升级后的本地 `probe` 只检查采集可见性，不保证端到端心跳已恢复；还须在主控核对最近认证上报。新环境原生/Docker 实机升级及失败恢复验收仍单独待办。
 
 ## 进程快照与 AI 证据（v0.6.0）
 
@@ -235,7 +242,7 @@ sudo iaudit auto-ban-enable  # 再单独授权自动快照+封禁，输入 ENABL
 | `iaudit start` / `stop` / `restart` | 启动、停止、重启本项目，不删除数据卷 |
 | `iaudit probe` | 主控检查数据库、内部 API 和公网 HTTPS；Cloudflare 模式先做本机回源 TLS/HTTP 检查，详见上文检查边界。被控检查实例与套接字可见性 |
 | `iaudit update` | 从上述 root 管理的源码目录快进更新并重建，主控先做本地备份。离线安装可用新版源码执行 `sudo bash install.sh --upgrade controller`（或 `native` / `docker`） |
-| `iaudit agent-update-status` / `agent-update-enable` / `agent-update-disable` | 仅被控宿主机：查看状态 / 显式授权 / 关闭自动更新，默认关闭；信任及失败核验边界见上文 |
+| `iaudit agent-update-status` / `agent-update-enable` / `agent-update-disable` / `agent-update-recover` | 仅被控宿主机：查看授权系列和状态 / 显式授权 / 关闭自动更新 / 继续中断的文件回退（不启动服务） |
 | `sudo iaudit passwd [用户名]` | 用主控宿主机 root 权限重置指定管理员，不需要旧密码或网页登录。API 容器及数据库须在运行；不重启服务，只有该账号的旧会话失效。不指定用户名时操作 `incus`。回车可生成 16 位随机密码（只显示一次） |
 | `iaudit config` | 主控再次进入配置向导，可改域名、入口模式、回源/对外端口及导入证书，自动选择入口覆盖文件；已配对 Agent 自行迁移。空输入保留，`d` 禁用并删除所选集成配置（AI 的开关及提示词也移除，不同于网页停用保留配置）。重建 API 和前端时需重新登录 |
 | `iaudit backup` / `iaudit dav` | 主控手动生成本地备份 / 上传 WebDAV |

@@ -3,7 +3,7 @@ import math
 import re
 import sqlite3
 
-from . import store as s
+from . import notify, store as s
 
 
 NODE_LIMIT = 200
@@ -175,8 +175,8 @@ def _notifications(queue, cfg, configured, lock, now):
             details.append('最早入队时间缺失。' if oldest is None else
                            f'最早入队时间在未来：{oldest}。' if oldest > now else
                            f'最早入队距今 {now - oldest} 秒。')
-    expired = _number(cfg.get('tg_expired_count'))
-    details.append('累计过期未送达：未记录。' if expired is None else f'累计过期未送达：{expired}。')
+    details.append(f"累计过期未送达：{notify.count_text(cfg.get('tg_expired_count'))}。")
+    details.append(f"累计静音清理：{notify.count_text(cfg.get('tg_suppressed_count'))}。")
     mute = _number(cfg.get('mute'))
     if mute is None:
         details.append('静音截止时间未记录。')
@@ -274,7 +274,8 @@ def snapshot(db, *, services, geo, uptime_seconds=None):
     total = _number(total_row[0]) if total_row is not None else None
     rows = reader.rows('SELECT id,name,seen,sampled,interval FROM nodes ORDER BY id LIMIT 200')
     nodes = [_node(row, now) for row in rows] if rows is not None else []
-    settings = reader.rows("SELECT key,value FROM kv WHERE key IN ('mute','tg_expired_count','backup_ts','attempt','backup_hours')")
+    settings = reader.rows("SELECT key,value FROM kv WHERE key IN "
+                           "('mute','tg_expired_count','tg_suppressed_count','backup_ts','attempt','backup_hours')")
     cfg = {row['key']: row['value'] for row in settings} if settings is not None else {}
     queue = reader.one('SELECT count(*) AS pending,min(ts) AS oldest FROM outbox')
     try:

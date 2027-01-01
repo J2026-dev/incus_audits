@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from audit import control, inspection, operations as ops, remote_backup, remote_restore, remote_archive, backup_schedules, store
@@ -147,6 +148,47 @@ class OperationsTest(unittest.TestCase):
         latest = {item['job']: item for item in self.list_at(after)}
         self.assertEqual([(latest[j]['status'], latest[j]['finished']) for j in (command, inspect, backup)],
                          [('succeeded', self.ts), ('failed', self.ts), ('expired', self.ts + 1)])
+
+    def test_aged_backup_claim_keeps_its_actual_deadline_after_pruning(self):
+        with connect(self.path, True) as db:
+            backup = self.job(db, 'remote_backup_jobs', 'backup/request', status='claimed', delivered=self.ts)
+        deadline = self.ts + remote_backup.RESULT_SECONDS
+        after = deadline + remote_backup.HISTORY_SECONDS + 1
+        expected = ('uncertain', deadline)
+        before = next(item for item in self.list_at(after) if item['job'] == backup)
+        self.assertEqual((before['status'], before['finished']), expected)
+        with connect(self.path, True) as db:
+            remote_backup.maintain(db, after)
+            self.assertIsNone(db.execute('SELECT id FROM remote_backup_jobs').fetchone())
+        remaining = next(item for item in self.list_at(after) if item['job'] == backup)
+        self.assertEqual((remaining['status'], remaining['finished']), expected)
+
+    def test_heartbeat_cleanup_preserves_inspection_results_at_retention_boundary(self):
+        with connect(self.path, True) as db:
+            success = self.job(db, 'inspection_jobs', 'inspection', status='succeeded', finished=self.ts)
+            cancelled = self.job(db, 'inspection_jobs', 'inspection', status='succeeded', finished=self.ts)
+            expires = self.ts + 1
+            pending = self.job(db, 'inspection_jobs', 'inspection', expires=expires)
+            boundary = self.ts + inspection.RETENTION
+            inspection.maintain(db, boundary - 1)
+            self.assertEqual(db.execute('SELECT count(*) FROM inspection_jobs').fetchone()[0], 3)
+            self.assertEqual(db.execute('SELECT count(*) FROM operations WHERE job_status IS NOT NULL').fetchone()[0], 0)
+            # This job can still lose its evidence before TTL deletes it.
+            db.execute("UPDATE inspection_jobs SET status='cancelled',evidence=NULL WHERE id=?", (cancelled,))
+            # Heartbeat opportunistic pruning can run first, even on another node.
+            with patch.object(store, 'now', return_value=boundary):
+                inspection.dispatch(db, 99, [], deliver=False)
+            self.assertEqual(db.execute('SELECT id FROM inspection_jobs').fetchone()[0], pending)
+            self.assertEqual(db.execute('SELECT count(*) FROM inspection_jobs').fetchone()[0], 1)
+            ops.maintain(db, boundary)
+        entries = {item['job']: (item['status'], item['finished']) for item in self.list_at(boundary)}
+        self.assertEqual(entries, {success: ('succeeded', self.ts), cancelled: ('cancelled', self.ts),
+                                   pending: ('expired', expires)})
+        with connect(self.path, True) as db:
+            inspection.maintain(db, boundary + 1)
+            self.assertIsNone(db.execute('SELECT id FROM inspection_jobs').fetchone())
+        self.assertEqual({item['job']: (item['status'], item['finished']) for item in self.list_at(boundary + 1)}, entries)
+        self.assertNotIn('private process evidence', json.dumps(self.list_at(boundary + 1)))
 
     def test_restore_or_clear_without_snapshot_does_not_replay_or_assume_success(self):
         with connect(self.path, True) as db:

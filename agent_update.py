@@ -9,6 +9,7 @@ import argparse
 import ast
 from contextlib import contextmanager
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -22,10 +23,7 @@ import tarfile
 import tempfile
 import time
 
-import agent
-from agent_backup_cli import control_disabled
-
-AUTO_UPDATE_API = 1
+AUTO_UPDATE_API = 2
 BASE = Path('/opt/incus-audits')
 CONF = Path('/etc/incus-audits')
 SOURCE = Path('/opt/incus-audits-src')
@@ -48,8 +46,11 @@ SHA = re.compile(r'[0-9a-f]{40}')
 IMAGE = re.compile(r'sha256:[0-9a-f]{64}')
 STATUSES = frozenset(('enabled', 'disabled', 'current', 'updated', 'in_progress', 'needs_review',
                       'deferred_busy', 'deferred_control', 'deferred_stopped', 'deferred_version',
-                      'source_unavailable', 'update_failed', 'rollback_failed'))
+                      'deferred_preflight', 'unknown_installed_revision', 'source_unavailable',
+                      'update_failed', 'rollback_failed'))
 BLOCKED = frozenset(('in_progress', 'needs_review', 'update_failed', 'rollback_failed'))
+PHASES = frozenset(('prepared', 'installing', 'restoring_files', 'restoring_service'))
+HEX_DIGEST = re.compile(r'[0-9a-f]{64}')
 CONSENT = 'ENABLE AGENT AUTO UPDATE'
 MAX_TREE = 64 * 1024 * 1024
 MAX_SOURCE = 32 * 1024 * 1024
@@ -112,17 +113,28 @@ def write_private(path, value):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
-        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        _sync(path.parent, directory=True)
     finally:
         Path(name).unlink(missing_ok=True)
 
 
+def _sync(path, *, directory=False):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if directory else 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _unique_object(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError('duplicate_json_key')
+    return result
+
+
 def _json(path):
-    return json.loads(_read(path, 4096), object_pairs_hook=agent.unique_json_object)
+    return json.loads(_read(path, 4096), object_pairs_hook=_unique_object)
 
 
 def read_config():
@@ -143,22 +155,35 @@ def read_state():
     if not path.exists() and not path.is_symlink():
         return None
     value = _json(path)
-    if (type(value) is not dict or value.keys() != {'version', 'status', 'checked_at', 'from_revision', 'to_revision'} or
-            type(value['version']) is not int or value['version'] != 1 or
+    common = {'version', 'status', 'checked_at', 'from_revision', 'to_revision'}
+    if (type(value) is not dict or type(value.get('version')) is not int or value['version'] not in (1, 2) or
+            value.keys() != (common if value['version'] == 1 else common | {'phase', 'config_digest'}) or
             type(value['status']) is not str or value['status'] not in STATUSES or
             type(value['checked_at']) is not int or not 0 <= value['checked_at'] <= 2**63 - 1 or
             any(value[key] is not None and (type(value[key]) is not str or not SHA.fullmatch(value[key]))
                 for key in ('from_revision', 'to_revision'))):
         raise UpdateError('invalid_update_state')
+    if value['version'] == 2 and (
+            value['status'] != 'in_progress' or not all(value[k] for k in ('from_revision', 'to_revision')) or
+            type(value['phase']) is not str or value['phase'] not in PHASES or
+            type(value['config_digest']) is not str or not HEX_DIGEST.fullmatch(value['config_digest'])):
+        raise UpdateError('invalid_update_state')
     return value
 
 
-def record(status, old=None, new=None):
+def record(status, old=None, new=None, *, phase=None, config_digest=None):
     if status not in STATUSES:
         raise UpdateError('invalid_update_state')
     value = dict(version=1, status=status, checked_at=int(time.time()), from_revision=old, to_revision=new)
+    if phase is not None:
+        value.update(version=2, phase=phase, config_digest=config_digest)
     write_private(CONF / 'agent-auto-update-state.json', json.dumps(value, separators=(',', ':')).encode())
     return value
+
+
+def set_phase(state, phase):
+    return record('in_progress', state['from_revision'], state['to_revision'],
+                  phase=phase, config_digest=state['config_digest'])
 
 
 def version_from_source(source):
@@ -218,11 +243,14 @@ def _exec(args, *, cwd=None, timeout=60, pass_fds=(), output=False, output_file=
                 os.killpg(proc.pid, signal.SIGTERM)
                 proc.wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                proc.wait(timeout=5)
+                pass
+            # The shell can exit on TERM while a descendant still has the
+            # inherited maintenance lock and is modifying the installation.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=5)
             raise
         if proc.returncode:
             raise UpdateError('command_failed')
@@ -329,7 +357,10 @@ def _mode():
 
 
 def installed_revision():
-    revision = _read(CONF / 'installed-revision', 64).decode().strip()
+    try:
+        revision = _read(CONF / 'installed-revision', 64).decode().strip()
+    except FileNotFoundError:
+        revision = ''
     if not SHA.fullmatch(revision):
         raise UpdateError('unknown_installed_revision')
     return revision
@@ -376,7 +407,7 @@ def configuration_digest():
             digest.update(str(stat.S_IMODE(path.stat().st_mode)).encode() + b'\0' + value)
         else:
             digest.update(b'missing')
-    return digest.digest()
+    return digest.hexdigest()
 
 
 def service_state(mode):
@@ -404,7 +435,9 @@ def _copy_file(source, destination):
     try:
         shutil.copyfile(source, name)
         os.chmod(name, stat.S_IMODE(source.stat().st_mode))
+        _sync(name)
         os.replace(name, destination)
+        _sync(destination.parent, directory=True)
     finally:
         Path(name).unlink(missing_ok=True)
 
@@ -427,6 +460,13 @@ def snapshot():
         if path.exists() or path.is_symlink():
             _safe(path)
             shutil.copy2(path, units / name)
+    # The journal must never refer to a snapshot that is only in page cache.
+    for folder, _, files in os.walk(rollback, topdown=False):
+        for name in files:
+            _sync(Path(folder) / name)
+        _sync(folder, directory=True)
+    _sync(STATE_DIR, directory=True)
+    _sync(STATE_DIR.parent, directory=True)
     return rollback
 
 
@@ -438,14 +478,35 @@ def ensure_atomic_rollback(rollback):
         raise UpdateError('atomic_rollback_unavailable')
 
 
-def rollback_installation(rollback, mode, running):
-    # This executor remains loaded in the old Python process. It never imports
-    # code or runs scripts from the candidate it is undoing.
-    secure_tree(rollback, max_bytes=2 * MAX_TREE)
-    _safe(BASE, directory=True)
-    failed = rollback / 'failed-runtime'
-    os.replace(BASE, failed)
-    os.replace(rollback / 'runtime', BASE)
+def _directory_present(path):
+    if path.exists() or path.is_symlink():
+        _safe(path, directory=True)
+        return True
+    return False
+
+
+def restore_files(rollback):
+    # A durable restoring_files phase plus these three directory layouts
+    # distinguish both sides of each atomic rename, even when BASE is absent.
+    _safe(rollback, directory=True, private=True)
+    staged, failed = rollback / 'runtime', rollback / 'failed-runtime'
+    layout = tuple(map(_directory_present, (BASE, staged, failed)))
+    _safe(rollback / 'iaudit')
+    secure_tree(rollback / 'units')
+    if layout[1]:
+        secure_tree(staged)
+    if layout == (True, True, False):
+        os.replace(BASE, failed)
+        layout = (False, True, True)
+    if layout == (False, True, True):
+        _sync(BASE.parent, directory=True)
+        _sync(rollback, directory=True)
+        os.replace(staged, BASE)
+        layout = (True, False, True)
+    if layout != (True, False, True):
+        raise UpdateError('unknown_rollback_layout')
+    _sync(BASE.parent, directory=True)
+    _sync(rollback, directory=True)
     _copy_file(rollback / 'iaudit', WRAPPER)
     for name in UNIT_NAMES:
         old, target = rollback / 'units' / name, UNITS / name
@@ -454,6 +515,10 @@ def rollback_installation(rollback, mode, running):
         elif target.exists() or target.is_symlink():
             _safe(target)
             target.unlink()
+            _sync(UNITS, directory=True)
+
+
+def restore_service(rollback, mode, running, inspection):
     _exec(['systemctl', 'daemon-reload'])
     if mode == 'native':
         _exec(['systemctl', 'restart', AGENT_UNIT])
@@ -465,8 +530,7 @@ def rollback_installation(rollback, mode, running):
         dc = ['docker', 'compose', '-f', str(BASE / 'compose.agent.yaml')]
         if (CONF / 'agent-dns.yaml').exists():
             dc += ['-f', str(CONF / 'agent-dns.yaml')]
-        pair = agent.read_private_sampler_json(CONF / 'sampler' / 'agent.json', agent.PAIR_CONFIG_LIMIT)
-        if pair.get('allow_inspection') is True:
+        if inspection:
             dc += ['-f', str(BASE / 'compose.agent.inspection.yaml')]
         _exec([*dc, '-f', str(override), 'up', '-d', '--no-build', '--pull', 'never',
                '--force-recreate', '--wait', '--wait-timeout', '60'], cwd=BASE, timeout=90)
@@ -484,32 +548,75 @@ def _supported(candidate, series):
               any(isinstance(target, ast.Name) and target.id == 'AUTO_UPDATE_API' for target in node.targets) and
               isinstance(node.value, ast.Constant)]
     return (len(marker) == 1 and type(marker[0]) is int and marker[0] == AUTO_UPDATE_API and
-            '--unattended-update' in (candidate / 'deploy' / 'install.sh').read_text(encoding='utf-8'))
+            'begin-install --maintenance-lock-fd 9' in
+            (candidate / 'deploy' / 'install.sh').read_text(encoding='utf-8'))
 
 
-def run_once():
-    config = read_config()
-    if not config or config['enabled'] is not True:
-        return 0
+def _run_installed(config):
+    # The stable entry point deliberately imports no replaceable code until
+    # the lock and journal confirm there is no interrupted transaction.
+    secure_tree(BASE)
+    spec = importlib.util.spec_from_file_location('_installed_agent_update', BASE / 'agent_update.py')
+    worker = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(BASE))
+    try:
+        spec.loader.exec_module(worker)
+        if worker.AUTO_UPDATE_API != AUTO_UPDATE_API:
+            raise UpdateError('unsupported_installed_updater')
+        return worker._run_locked(config)
+    finally:
+        sys.path.pop(0)
+
+
+def begin_install():
+    # Invoked by the installer after all read-only checks and before its
+    # first mutation. Under inherited FD 9, this is a durable handshake.
     state = read_state()
-    if state and state['status'] in BLOCKED - {'in_progress'}:
-        return 1
+    if not state or state.get('phase') != 'prepared':
+        raise UpdateError('update_not_prepared')
+    set_phase(state, 'installing')
+    write_private(CONF / 'installed-revision', b'unknown\n')
+
+
+def _interrupted(state):
+    old, new = state['from_revision'], state['to_revision']
+    phase = state.get('phase')
+    if phase == 'restoring_files':
+        # These file actions can be resumed. Do not replay an installer,
+        # daemon reload, restart or Docker recreation in a later process.
+        restore_files(STATE_DIR / 'rollback')
+        write_private(CONF / 'installed-revision', (old + '\n').encode())
+        if configuration_digest() != state['config_digest']:
+            record('rollback_failed', old, new)
+            return 1
+    elif phase == 'installing' or phase is None:
+        # Legacy or interrupted installation: on-disk revision is uncertain.
+        write_private(CONF / 'installed-revision', b'unknown\n')
+    record('needs_review', old, new)
+    return 0
+
+
+def run_once(worker=None):
     try:
         with maintenance_lock():
-            # A local disable/re-authorize may have won the lock after our
-            # initial read. Never execute using stale opt-in or recovery state.
-            config = read_config()
             state = read_state()
-            if not config or not config['enabled']:
-                return 0
             if state and state['status'] in BLOCKED:
                 if state['status'] == 'in_progress':
-                    record('needs_review', state['from_revision'], state['to_revision'])
+                    _interrupted(state)
                 return 1
-            return _run_locked(config)
+            config = read_config()
+            if not config or not config['enabled']:
+                return 0
+            return (worker or _run_locked)(config)
     except Busy:
         # Do not write through the lock owner or invoke installer/systemctl.
         return 0
+
+
+def _agent_dependencies():
+    import agent
+    from agent_backup_cli import control_disabled
+    return agent, control_disabled
 
 
 def _run_locked(config):
@@ -520,6 +627,7 @@ def _run_locked(config):
     if fuse.exists() or fuse.is_symlink():
         record('deferred_busy')
         return 0
+    agent, control_disabled = _agent_dependencies()
     pair = agent.read_private_sampler_json(CONF / 'sampler' / 'agent.json', agent.PAIR_CONFIG_LIMIT)
     agent.pairing_fingerprint(pair)
     if not control_disabled(CONF / 'sampler' / 'agent.json'):
@@ -534,7 +642,13 @@ def _run_locked(config):
     except (UpdateError, OSError, subprocess.SubprocessError):
         record('deferred_stopped')
         return 0
-    old = installed_revision()
+    try:
+        old = installed_revision()
+    except UpdateError as exc:
+        if str(exc) != 'unknown_installed_revision':
+            raise
+        record('unknown_installed_revision')
+        return 0
     try:
         new = source_candidate(old)
     except (UpdateError, OSError, ValueError, UnicodeError, subprocess.SubprocessError):
@@ -556,37 +670,59 @@ def _run_locked(config):
         before = configuration_digest()
         backup = snapshot()
         ensure_atomic_rollback(backup)
-        # Durable before the first installer mutation. A crash/kill must not
-        # silently turn into an automatic second attempt next timer tick.
-        record('in_progress', old, new)
+        record('in_progress', old, new, phase='prepared', config_digest=before)
         try:
             _exec(['bash', str(candidate / 'deploy' / 'install.sh'), '--upgrade', mode,
                    '--maintenance-lock-fd', '9', '--unattended-update'],
                   cwd=candidate, timeout=900, pass_fds=(9,))
+        except (Exception, KeyboardInterrupt):
+            state = read_state()
+            if state and state.get('phase') == 'prepared':
+                record('deferred_preflight', old, new)
+                return 0
+        else:
+            state = read_state()
+            if state and state.get('phase') == 'installing':
+                try:
+                    if configuration_digest() != before:
+                        raise UpdateError('configuration_changed')
+                    if mode == 'native' and service_state(mode) != running:
+                        raise UpdateError('service_enablement_changed')
+                    service_state(mode)
+                    _exec([str(WRAPPER), 'probe'], timeout=90)
+                    write_private(CONF / 'installed-revision', (new + '\n').encode())
+                except (Exception, KeyboardInterrupt):
+                    pass
+                else:
+                    record('updated', old, new)
+                    return 0
+        if not state or state.get('phase') != 'installing':
+            # A success without the handshake is a protocol violation.
+            write_private(CONF / 'installed-revision', b'unknown\n')
+            record('needs_review', old, new)
+            return 1
+        state = set_phase(state, 'restoring_files')
+        # If interrupted here (or if a file move/copy fails), keep the phase
+        # and the snapshot for the stable entry point to resume.
+        restore_files(backup)
+        write_private(CONF / 'installed-revision', (old + '\n').encode())
+        set_phase(state, 'restoring_service')
+        try:
             if configuration_digest() != before:
                 raise UpdateError('configuration_changed')
-            if mode == 'native' and service_state(mode) != running:
-                raise UpdateError('service_enablement_changed')
-            service_state(mode)
-            _exec([str(WRAPPER), 'probe'], timeout=90)
-            write_private(CONF / 'installed-revision', (new + '\n').encode())
-            record('updated', old, new)
+            restore_service(backup, mode, running, pair.get('allow_inspection') is True)
+            record('update_failed', old, new)
         except (Exception, KeyboardInterrupt):
-            try:
-                rollback_installation(backup, mode, running)
-                if configuration_digest() != before:
-                    raise UpdateError('configuration_changed')
-                write_private(CONF / 'installed-revision', (old + '\n').encode())
-                record('update_failed', old, new)
-            except (Exception, KeyboardInterrupt):
-                record('rollback_failed', old, new)
-            return 1
-    return 0
+            record('rollback_failed', old, new)
+        return 1
 
 
 def enable(*, authorized_install=False):
     _mode()
     installed_revision()
+    state = read_state()
+    if state and state['status'] == 'in_progress':
+        raise UpdateError('recovery_required')
     if _read(CONF / 'source', 128).decode().strip() != str(SOURCE):
         raise UpdateError('official_source_required')
     if not authorized_install:
@@ -614,18 +750,57 @@ def disable():
     if config:
         config['enabled'] = False
         write_private(CONF / 'agent-auto-update.json', json.dumps(config, separators=(',', ':')).encode())
-    record('disabled')
+    state = read_state()
+    if not state or state['status'] not in BLOCKED:
+        record('disabled')
     _exec(['systemctl', 'disable', '--now', TIMER])  # Never stop an in-flight worker.
+
+
+def status():
+    try:
+        state, state_error = read_state(), False
+    except (OSError, ValueError, UpdateError):
+        state, state_error = None, True
+    try:
+        config = read_config()
+    except (OSError, ValueError, UpdateError):
+        config, authorization = None, 'unknown'
+    else:
+        authorization = 'authorized' if config and config['enabled'] else 'not_authorized'
+    revision = None
+    if not state_error and (not state or state.get('phase') not in ('installing', 'restoring_files')):
+        try:
+            revision = installed_revision()
+        except (OSError, ValueError, UpdateError):
+            pass
+    if state and state['status'] in ('current', 'updated') and revision != state['to_revision']:
+        # A later manual install invalidated that result.
+        state = None
+    if state and 'config_digest' in state:
+        state.pop('config_digest')  # Never print a fingerprint of private config.
+    return dict(enabled=bool(config and config['enabled']), authorization=authorization,
+                authorized_series=config['series'] if authorization == 'authorized' else None,
+                installed_revision=revision, state=state, state_error=state_error)
+
+
+def check_manual_install():
+    state = read_state()
+    if state and state.get('phase') == 'restoring_files':
+        raise UpdateError('file_recovery_required')
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('status', 'enable', 'disable', 'run'))
+    parser.add_argument('command', choices=('status', 'enable', 'disable', 'run', 'recover',
+                                            'begin-install', 'check-manual-install'))
     parser.add_argument('--maintenance-lock-fd', type=int)
     parser.add_argument('--authorized-install', action='store_true')
     args = parser.parse_args(argv)
+    internal = args.command in ('begin-install', 'check-manual-install')
     if (args.maintenance_lock_fd is not None and
-            (args.maintenance_lock_fd != 9 or args.command not in ('enable', 'disable')) or
+            (args.maintenance_lock_fd != 9 or args.command not in ('enable', 'disable', 'begin-install',
+                                                                  'check-manual-install')) or
+            internal and args.maintenance_lock_fd != 9 or
             args.authorized_install and (args.command != 'enable' or args.maintenance_lock_fd != 9)):
         parser.error('invalid internal authorization arguments')
     if sys.platform != 'linux' or not hasattr(os, 'geteuid') or os.geteuid() != 0:
@@ -636,16 +811,25 @@ def main(argv=None):
     try:
         _safe(CONF, directory=True, private=True)
         if args.command == 'status':
-            config, state = read_config(), read_state()
-            print(json.dumps(dict(enabled=bool(config and config['enabled']), state=state), ensure_ascii=True))
+            print(json.dumps(status(), ensure_ascii=True))
         elif args.command == 'run':
-            return run_once()
+            return run_once(_run_installed)
         else:
             with maintenance_lock(args.maintenance_lock_fd):
+                if args.command != 'check-manual-install':
+                    _mode()
                 if args.command == 'enable':
                     enable(authorized_install=args.authorized_install)
-                else:
+                elif args.command == 'disable':
                     disable()
+                elif args.command == 'recover':
+                    state = read_state()
+                    if state and state['status'] == 'in_progress':
+                        return _interrupted(state)
+                elif args.command == 'begin-install':
+                    begin_install()
+                else:
+                    check_manual_install()
     except (Exception, KeyboardInterrupt):
         print('agent_update_not_confirmed', file=sys.stderr)
         return 1

@@ -138,7 +138,8 @@ async function harness(browser,width=1440) {
         } else if(endpoint==='audit') {
           assert.ok(['process','snapshot','hour','day'].includes(entry.body.level));
           const expected={id:10,target:'default/synthetic',level:entry.body.level,preset:h.expectedPreset||'comprehensive'};
-          if(!h.manual)Object.assign(expected,{event:1,uuid:UUID,node_revision:'revision-qa'});
+          if(!h.manual||entry.body.level!=='process')Object.assign(expected,{uuid:UUID,node_revision:'revision-qa'});
+          if(!h.manual)expected.event=1;
           if(h.dash.audit_background===true)expected.background=true;
           if(entry.body.level==='process')expected.inspection='qa-inspection';
           assert.deepEqual(entry.body,expected);body=h.auditReply||{ok:true};

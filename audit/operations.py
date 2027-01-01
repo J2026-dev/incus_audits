@@ -210,19 +210,29 @@ def preserve_result(db, ts, action, job):
     _preserve(db, ts, table, condition, params)
 
 
+def preserve_inspection_cleanup(db, ts, cutoff):
+    """Called by inspection cleanup, after expiring pending jobs and before deleting rows."""
+    condition = f'j.finished<=? AND j.status IN ({_placeholders(_TERMINAL)})'
+    _preserve(db, ts, 'inspection_jobs', condition, (cutoff, *_TERMINAL))
+
+
+def preserve_backup_cleanup(db, ts, cutoff):
+    """Save terminal backup outcomes after advancing the job deadlines."""
+    condition = f'j.finished<? AND j.status IN ({_placeholders(_TERMINAL)})'
+    _preserve(db, ts, 'remote_backup_jobs', condition, (cutoff, *_TERMINAL))
+
+
 def snapshot_jobs(db, ts):
     """Copy only statuses that normal cleanup is about to discard.
 
-    Run immediately before that cleanup, in the same write transaction. This
-    avoids freezing mutable results early (e.g. inspection success can still
-    be cancelled). No job row or dispatch state is copied or modified.
+    Run immediately before that cleanup, in the same write transaction.
+    Inspection and backup snapshot at deletion in their own maintenance.
+    No job row or dispatch state is copied or modified.
     """
-    from . import control, inspection, remote_backup, remote_archive
+    from . import control, remote_backup, remote_archive
 
     for table, retention, comparison in (
         ('commands', control.RETENTION, '<'),
-        ('inspection_jobs', inspection.RETENTION, '<='),
-        ('remote_backup_jobs', remote_backup.HISTORY_SECONDS, '<'),
         ('remote_restore_jobs', remote_backup.HISTORY_SECONDS, '<'),
         ('remote_archive_jobs', remote_archive.HISTORY_SECONDS, '<'),
     ):

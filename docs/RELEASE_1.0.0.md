@@ -17,7 +17,7 @@
 2. **核对业务和宿主状态。** 核查备份、恢复、控制、待确认/不确定任务及宿主维护锁/恢复 fuse。未核清的恢复先按 [RESTORE](RESTORE.md) 人工核查；不要通过重绑、卸载、禁用保护或重复提交来绕过。若希望升级窗口不运行定时检查，可先在对应被控执行 `sudo iaudit agent-update-disable`。
 3. **先升级主控，API 与前端一起交付。** 在可信新版源码目录手动运行 `sudo bash install.sh --upgrade controller`。核对 PostgreSQL、HTTPS、登录和既有管理员权限、本机 `sudo iaudit probe`、页面与 API 版本；检查仍未升级的旧 Agent 是否继续获得采样周期并被主控接受。自定义代理/CDN 清除旧入口缓存，按 [README](../README.md#前端升级与缓存排查) 校验版本入口、API 与指纹资产的缓存策略。
 4. **按原模式逐台升级被控。** 在可信新版源码目录运行 `sudo bash install.sh --upgrade native` 或 `sudo bash install.sh --upgrade docker`。不重新配对、不借升级开启控制、备份、恢复或停机授权。每台分别检查本机 `sudo iaudit probe` 和主控接受的同一节点新版本认证心跳，再推进下一台；单有 probe 不够。孤立清理另需可信单宿主 Incus 上的新鲜且完整的被接受盘点，集群不声明完整。
-5. **需要自动更新才重新授权。** 本机 root 执行 `sudo iaudit agent-update-enable`，输入 `ENABLE AGENT AUTO UPDATE`，用 `sudo iaudit agent-update-status` 核对启用与 `1.0` 系列。不希望信任未来 root 代码就保持关闭。升级/回退失败或状态不确定时停止推进，核实宿主、授权和主控心跳后再决定是否重新启用。
+5. **需要自动更新才重新授权。** 本机 root 执行 `sudo iaudit agent-update-enable`，输入 `ENABLE AGENT AUTO UPDATE`，用 `sudo iaudit agent-update-status` 核对 `enabled: true` 与 `authorized_series: "1.0"`。不希望信任未来 root 代码就保持关闭。升级/回退失败或状态不确定时停止推进，核实宿主、授权和主控心跳后再决定是否重新启用。
 
 ## 发布前本地检查
 

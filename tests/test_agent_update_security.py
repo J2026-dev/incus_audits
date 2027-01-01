@@ -7,6 +7,8 @@ from contextlib import contextmanager
 import io
 import json
 import os
+import shutil
+import sys
 from pathlib import Path
 import stat
 import subprocess
@@ -15,6 +17,8 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+
+import agent
 
 import agent_update as update
 
@@ -54,8 +58,8 @@ class VersionAndCompatibility(Isolated):
         self.candidate = self.root / 'candidate'
         (self.candidate / 'deploy').mkdir(parents=True)
         (self.candidate / 'agent.py').write_text(NEW_CODE, encoding='utf-8')
-        (self.candidate / 'agent_update.py').write_text('AUTO_UPDATE_API = 1\n', encoding='utf-8')
-        (self.candidate / 'deploy/install.sh').write_text('# --unattended-update\n', encoding='utf-8')
+        (self.candidate / 'agent_update.py').write_text('AUTO_UPDATE_API = 2\n', encoding='utf-8')
+        (self.candidate / 'deploy/install.sh').write_text('# begin-install --maintenance-lock-fd 9\n', encoding='utf-8')
         self.mock(update, '_read', return_value=OLD_CODE.encode())
 
     def test_version_and_api_are_read_without_executing_candidate(self):
@@ -63,7 +67,7 @@ class VersionAndCompatibility(Isolated):
         self.assertEqual(update.version_from_source(source), (0, 12, 1))
         (self.candidate / 'agent.py').write_text(source, encoding='utf-8')
         (self.candidate / 'agent_update.py').write_text(
-            "AUTO_UPDATE_API = 1\nraise RuntimeError('no imports')\n", encoding='utf-8')
+            "AUTO_UPDATE_API = 2\nraise RuntimeError('no imports')\n", encoding='utf-8')
         self.assertTrue(update._supported(self.candidate, '0.12'))
         self.process.assert_not_called()
 
@@ -84,11 +88,11 @@ class VersionAndCompatibility(Isolated):
         self.assertFalse(update._supported(self.candidate, '0.11'))
 
     def test_api_marker_requires_exact_integer_and_installer_support(self):
-        for marker in ('True', '2', "'1'"):
+        for marker in ('True', '1', "'2'"):
             with self.subTest(marker=marker):
                 (self.candidate / 'agent_update.py').write_text(f'AUTO_UPDATE_API = {marker}\n', encoding='utf-8')
                 self.assertFalse(update._supported(self.candidate, '0.12'))
-        (self.candidate / 'agent_update.py').write_text('AUTO_UPDATE_API = 1\n', encoding='utf-8')
+        (self.candidate / 'agent_update.py').write_text('AUTO_UPDATE_API = 2\n', encoding='utf-8')
         (self.candidate / 'deploy/install.sh').write_text('# older installer\n', encoding='utf-8')
         self.assertFalse(update._supported(self.candidate, '0.12'))
 
@@ -367,7 +371,7 @@ class PipelineAcceptance(Isolated):
         self.events, self.writes = [], []
         self.locked = False
         self.on_lock = lambda: None
-        self.installer_error = self.probe_error = None
+        self.preflight_error = self.installer_error = self.probe_error = None
         self.fail_progress_write = False
         (update.BASE / 'deploy').mkdir()
         (update.BASE / 'agent.py').write_text(OLD_CODE, encoding='utf-8')
@@ -378,8 +382,8 @@ class PipelineAcceptance(Isolated):
         self.candidate = self.root / 'candidate'
         (self.candidate / 'deploy').mkdir(parents=True)
         (self.candidate / 'agent.py').write_text(NEW_CODE, encoding='utf-8')
-        (self.candidate / 'agent_update.py').write_text('AUTO_UPDATE_API = 1\n', encoding='utf-8')
-        (self.candidate / 'deploy/install.sh').write_text('# --unattended-update\n', encoding='utf-8')
+        (self.candidate / 'agent_update.py').write_text('AUTO_UPDATE_API = 2\n', encoding='utf-8')
+        (self.candidate / 'deploy/install.sh').write_text('# begin-install --maintenance-lock-fd 9\n', encoding='utf-8')
         self.mock(update, '_safe', side_effect=lambda path, **kw: Path(path))
         self.mock(update, 'read_config', side_effect=lambda: dict(self.config) if self.config else None)
         self.mock(update, 'read_state', side_effect=lambda: dict(self.saved_state) if self.saved_state else None)
@@ -387,16 +391,18 @@ class PipelineAcceptance(Isolated):
         self.lock = self.mock(update, 'maintenance_lock', side_effect=self.lock_context)
         self.mode = self.mock(update, '_mode', return_value='native')
         self.pair = dict(url='https://controller.invalid', token='synthetic-only-token', allow_inspection=False)
-        self.mock(update.agent, 'read_private_sampler_json', return_value=self.pair)
-        self.mock(update.agent, 'pairing_fingerprint', return_value='synthetic-pair')
-        self.control = self.mock(update, 'control_disabled', return_value=True)
+        self.mock(agent, 'read_private_sampler_json', return_value=self.pair)
+        self.mock(agent, 'pairing_fingerprint', return_value='synthetic-pair')
+        self.control = Mock(return_value=True)
+        self.mock(update, '_agent_dependencies', return_value=(agent, self.control))
+        self.mock(update, '_sync')
         self.real_service_state = update.service_state
         self.service = self.mock(update, 'service_state', return_value='enabled')
-        self.mock(update, 'installed_revision', return_value=OLD)
+        self.revision = self.mock(update, 'installed_revision', return_value=OLD)
         self.source = self.mock(update, 'source_candidate', return_value=NEW)
         self.mock(update, '_read', return_value=OLD_CODE.encode())
         self.export = self.mock(update, 'export_candidate', return_value=self.candidate)
-        self.digest = self.mock(update, 'configuration_digest', return_value=b'unchanged')
+        self.digest = self.mock(update, 'configuration_digest', return_value='f' * 64)
         self.execute = self.mock(update, '_exec', side_effect=self.command)
 
     @contextmanager
@@ -424,12 +430,15 @@ class PipelineAcceptance(Isolated):
     def command(self, args, **kwargs):
         self.assertTrue(self.locked, 'commands must remain inside the maintenance lock')
         if args[0] == 'bash':
-            self.assertEqual(self.saved_state['status'], 'in_progress')
+            self.assertEqual(self.saved_state['phase'], 'prepared')
             self.assertEqual(kwargs['pass_fds'], (9,))
             self.assertEqual(args[2:], ['--upgrade', self.mode.return_value,
                                         '--maintenance-lock-fd', '9', '--unattended-update'])
             self.assertEqual(kwargs['cwd'], self.candidate)
             self.assertEqual((update.STATE_DIR / 'rollback/runtime/agent.py').read_text(encoding='utf-8'), OLD_CODE)
+            if self.preflight_error:
+                raise self.preflight_error
+            update.begin_install()
             self.events.append('installer')
             (update.BASE / 'agent.py').write_text(NEW_CODE, encoding='utf-8')
             update.WRAPPER.write_text('candidate wrapper', encoding='utf-8')
@@ -461,7 +470,7 @@ class PipelineAcceptance(Isolated):
             with self.subTest(config=config):
                 self.config = config
                 self.assertEqual(update.run_once(), 0)
-        self.lock.assert_not_called()
+        self.assertEqual(self.lock.call_count, 2)
         self.config = dict(OPT_IN)
 
         @contextmanager
@@ -531,10 +540,8 @@ class PipelineAcceptance(Isolated):
                 self.saved_state = state(status)
                 self.assertEqual(update.run_once(), 1)
                 self.assertEqual(self.saved_state['status'], status)
-        self.lock.assert_not_called()
         self.saved_state = state('in_progress')
         self.assertEqual(update.run_once(), 1)
-        self.lock.assert_called_once_with()
         self.assertEqual(self.saved_state['status'], 'needs_review')
         self.source.assert_not_called()
         self.assert_no_install()
@@ -558,6 +565,89 @@ class PipelineAcceptance(Isolated):
         self.assert_no_install()
         self.assertEqual(update.run_once(), 0)
         self.assertEqual(self.saved_state['status'], 'updated')
+
+    def test_unknown_revision_does_not_fetch_or_claim_current(self):
+        self.revision.side_effect = update.UpdateError('unknown_installed_revision')
+        self.assertEqual(update.run_once(), 0)
+        self.assertEqual(self.saved_state['status'], 'unknown_installed_revision')
+        self.assertIsNone(update.status()['installed_revision'])
+        self.saved_state = state('current')  # Stale pre-offline-install success.
+        self.assertIsNone(update.status()['state'])
+        self.source.assert_not_called()
+        self.assert_no_install()
+
+    def test_rejected_preflight_never_recreates_or_changes_installed_files(self):
+        self.mode.return_value = 'docker'
+        self.service.return_value = OLD_IMAGE
+        self.preflight_error = update.UpdateError('command_failed')
+        self.assertEqual(update.run_once(), 0)
+        self.assertEqual(self.saved_state['status'], 'deferred_preflight')
+        self.assertEqual([call.args[0][0] for call in self.execute.call_args_list], ['bash'])
+        self.assertEqual(self.writes[-1][0].name, 'agent-auto-update-state.json')
+        self.assertNotIn('revision:unknown', self.events)
+        self.assert_old_runtime()
+
+    def test_interruption_before_or_after_either_rename_resumes_files_only(self):
+        self.installer_error = update.UpdateError('synthetic installer failure')
+        original_replace = os.replace
+        for stop in ('before-first', 'between', 'after-second', 'during-unit-copy'):
+            with self.subTest(stop=stop):
+                self.saved_state = None
+                self.execute.reset_mock()
+                self.source.reset_mock()
+                cut = dict(before_first='failed-runtime', between='runtime',
+                           after_second=update.WRAPPER.name, during_unit_copy=update.AGENT_UNIT)[stop.replace('-', '_')]
+
+                def interrupt(source, dest):
+                    if Path(dest).name == cut:
+                        raise OSError('synthetic crash')
+                    return original_replace(source, dest)
+
+                with patch.object(update.os, 'replace', side_effect=interrupt), self.assertRaises(OSError):
+                    update.run_once()
+                self.assertEqual(self.saved_state['phase'], 'restoring_files')
+                self.assertEqual(not update.BASE.exists(), stop == 'between')
+                self.assertIsNone(update.status()['installed_revision'])
+                if stop == 'between':
+                    with self.assertRaisesRegex(update.UpdateError, 'file_recovery_required'):
+                        update.check_manual_install()
+                self.execute.reset_mock()
+                self.source.reset_mock()
+                with patch.object(update, 'read_config', side_effect=AssertionError('no consent needed to recover')):
+                    self.assertEqual(update.run_once(worker=Mock(side_effect=AssertionError('no worker'))), 1)
+                self.assert_old_runtime()
+                self.assertEqual(self.saved_state['status'], 'needs_review')
+                self.assertEqual(update.run_once(), 1)
+                self.execute.assert_not_called()
+                self.source.assert_not_called()
+
+    def test_interrupted_installer_or_service_phase_is_never_replayed(self):
+        for phase in ('prepared', 'installing', 'restoring_service'):
+            with self.subTest(phase=phase):
+                self.writes.clear()
+                self.saved_state = dict(state('in_progress'), version=2, phase=phase,
+                                        config_digest='f' * 64)
+                self.assertEqual(update.run_once(), 1)
+                self.assertEqual(self.saved_state['status'], 'needs_review')
+                self.assertEqual(any(path.name == 'installed-revision' for path, _ in self.writes),
+                                 phase == 'installing')
+        self.assert_no_install()
+        self.source.assert_not_called()
+
+    def test_status_reports_authorized_series_without_exposing_config_fingerprint(self):
+        self.saved_state = dict(state('in_progress'), version=2, phase='installing', config_digest='f' * 64)
+        view = update.status()
+        self.assertEqual((view['enabled'], view['authorization'], view['authorized_series']),
+                         (True, 'authorized', '0.12'))
+        self.assertIsNone(view['installed_revision'])
+        self.assertEqual(view['state']['phase'], 'installing')
+        self.assertNotIn('config_digest', view['state'])
+        self.config['enabled'] = False
+        self.assertEqual(update.status()['authorization'], 'not_authorized')
+        self.assertIsNone(update.status()['authorized_series'])
+        with patch.object(update, 'read_config', side_effect=ValueError):
+            self.assertEqual(update.status()['authorization'], 'unknown')
+            self.assertIsNone(update.status()['authorized_series'])
 
     def test_current_revision_does_not_export_or_install(self):
         self.source.return_value = OLD
@@ -601,7 +691,7 @@ class PipelineAcceptance(Isolated):
         snapshot = self.mock(update, 'snapshot', return_value=backup)
         guard = self.mock(update, 'ensure_atomic_rollback',
                           side_effect=update.UpdateError('atomic_rollback_unavailable'))
-        restore = self.mock(update, 'rollback_installation')
+        restore = self.mock(update, 'restore_files')
         with self.assertRaisesRegex(update.UpdateError, '^atomic_rollback_unavailable$'):
             update.run_once()
         snapshot.assert_called_once_with()
@@ -643,7 +733,7 @@ class PipelineAcceptance(Isolated):
         self.assertNotIn('revision:' + NEW, self.events)
 
     def test_changed_configuration_never_becomes_updated(self):
-        self.digest.side_effect = [b'before', b'changed', b'changed']
+        self.digest.side_effect = ['f' * 64, 'e' * 64, 'e' * 64]
         self.assertEqual(update.run_once(), 1)
         self.assert_old_runtime()
         self.assertEqual(self.saved_state['status'], 'rollback_failed')
@@ -652,9 +742,9 @@ class PipelineAcceptance(Isolated):
 
     def test_rollback_failure_remains_blocked(self):
         self.installer_error = update.UpdateError('synthetic installer failure')
-        restore = self.mock(update, 'rollback_installation', side_effect=OSError('synthetic rollback failure'))
+        restore = self.mock(update, 'restore_service', side_effect=OSError('synthetic rollback failure'))
         self.assertEqual(update.run_once(), 1)
-        restore.assert_called_once_with(update.STATE_DIR / 'rollback', 'native', 'enabled')
+        restore.assert_called_once_with(update.STATE_DIR / 'rollback', 'native', 'enabled', False)
         self.assertEqual(self.saved_state['status'], 'rollback_failed')
         self.execute.reset_mock()
         self.assertEqual(update.run_once(), 1)
@@ -691,6 +781,73 @@ class PipelineAcceptance(Isolated):
                      update.BASE / 'compose.agent.inspection.yaml', override):
             self.assertIn(str(path), compose)
         self.assertFalse(any(command[:2] == ['docker', 'build'] for command in commands))
+
+
+@unittest.skipUnless(sys.platform == 'linux' and getattr(os, 'geteuid', lambda: -1)() == 0,
+                     'requires Linux root for updater ownership and flock checks')
+class DurableRecovery(unittest.TestCase):
+    def test_fresh_helper_resumes_after_process_dies_with_runtime_absent(self):
+        # /tmp is deliberately rejected by the production ancestor checks.
+        # The fixtures use a private temp dir under root's home, never host services.
+        for mode in ('native', 'docker'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir=Path.home()) as temp:
+                root = Path(temp).resolve()
+                helper = root / 'stable-update.py'
+                shutil.copyfile(update.__file__, helper)
+                fixture = r"""
+import importlib.util, os, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location('stable_update', root / 'stable-update.py')
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+m.BASE, m.CONF, m.STATE_DIR = root / 'runtime', root / 'config', root / 'state'
+m.WRAPPER, m.UNITS = root / 'iaudit', root / 'units'
+def no_host_commands(*args, **kwargs):
+    raise AssertionError('recovery must not restart services or load runtime modules')
+m._exec = m._agent_dependencies = m._run_installed = no_host_commands
+mode, command, old, new = sys.argv[2:]
+if command != 'crash':
+    raise SystemExit(m.main([command]))
+os.umask(0o077)
+for path in (m.BASE, m.CONF, m.UNITS):
+    path.mkdir(mode=0o700)
+(m.BASE / 'agent.py').write_text('previous code')
+m.WRAPPER.write_text('previous wrapper')
+(m.UNITS / m.AGENT_UNIT).write_text('previous unit')
+m.write_private(m.CONF / 'mode', (mode + '\n').encode())
+with m.maintenance_lock():
+    backup = m.snapshot()
+    m.ensure_atomic_rollback(backup)
+    m.record('in_progress', old, new, phase='restoring_files', config_digest=m.configuration_digest())
+    (m.BASE / 'agent.py').write_text('unconfirmed code')
+    m.WRAPPER.write_text('unconfirmed wrapper')
+    (m.UNITS / m.AGENT_UNIT).write_text('unconfirmed unit')
+    replace = os.replace
+    def interrupt(source, destination):
+        replace(source, destination)
+        if source == m.BASE:
+            os._exit(93)
+    os.replace = interrupt
+    m.restore_files(backup)
+"""
+                def run(command, code=0):
+                    result = subprocess.run([sys.executable, '-IB', '-c', fixture, str(root), mode,
+                                             command, OLD, NEW], capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    return json.loads(result.stdout) if command == 'status' else None
+
+                run('crash', 93)
+                self.assertFalse((root / 'runtime').exists())
+                self.assertEqual(run('status')['state']['phase'], 'restoring_files')
+                run('recover')
+                run('recover')  # Idempotent even after acquiring a new flock.
+                status = run('status')
+                self.assertEqual(status['state']['status'], 'needs_review')
+                self.assertEqual(status['installed_revision'], OLD)
+                self.assertEqual((root / 'runtime/agent.py').read_text(), 'previous code')
+                self.assertEqual((root / 'iaudit').read_text(), 'previous wrapper')
+                self.assertEqual((root / 'units' / update.AGENT_UNIT).read_text(), 'previous unit')
 
 
 if __name__ == '__main__':

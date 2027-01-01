@@ -46,9 +46,24 @@ def listing(db, data):
     if policies and policies[0]['node'] == 0:
         default = policies.pop(0)
         del default['node']
-    runs = s.records(db, 'SELECT node,updated,status,raw_rows,rollup_rows,saved_bytes,'
-                         'CASE WHEN signature IS NOT NULL THEN through_ts END AS through_ts FROM downsample_runs '
-                         'JOIN nodes ON nodes.id=downsample_runs.node ORDER BY node')
+    runs = []
+    for row in db.execute('''SELECT r.node,r.updated,r.status,r.raw_rows,r.rollup_rows,r.saved_bytes,
+                           r.signature,r.through_ts,n.host_epoch,COALESCE(p.after_hours,?) AS after_hours,
+                           COALESCE(p.bucket_minutes,?) AS bucket_minutes,COALESCE(t.raw_hours,?) AS hours
+                           FROM downsample_runs r JOIN nodes n ON n.id=r.node
+                           LEFT JOIN downsample_policy p ON p.scope_node=n.id
+                           LEFT JOIN node_retention t ON t.node=n.id ORDER BY r.node''',
+                          (default['after_hours'], default['bucket_minutes'], s.settings(db)['raw_hours'])):
+        run = {key: row[key] for key in ('node', 'updated', 'status', 'raw_rows', 'rollup_rows', 'saved_bytes', 'through_ts')}
+        if row['after_hours'] and row['hours'] <= row['after_hours']:
+            run.update(status='not_applicable', through_ts=None)
+        elif not row['after_hours'] or not row['host_epoch']:
+            run.update(status='idle', through_ts=None)
+        elif row['signature'] != _signature(row, row['bucket_minutes'] * 60):
+            if row['status'] == 'running' or row['signature'] is not None:
+                run['status'] = 'pending'
+            run['through_ts'] = None
+        runs.append(run)
     return {'global': default, 'nodes': policies, 'runs': runs, 'cadence_seconds': CADENCE}
 
 
@@ -226,9 +241,13 @@ _ACTIVE = '''SELECT n.id,n.host_epoch,COALESCE(p.after_hours,g.after_hours,0) AS
  WHERE n.host_epoch IS NOT NULL AND COALESCE(p.after_hours,g.after_hours,0)>0'''
 
 
+def _signature(row, step):
+    return f"{row['host_epoch']}:{row['hours']}:{row['after_hours']}:{step}"
+
+
 def _window(row, ts):
     begin, end, step = _bounds(ts, row['hours'], row)
-    signature = f"{row['host_epoch']}:{row['hours']}:{row['after_hours']}:{step}"
+    signature = _signature(row, step)
     page_end = after = None
     if signature == row['signature']:
         begin = max(begin, row['through_ts'])

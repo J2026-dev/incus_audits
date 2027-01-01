@@ -4,6 +4,7 @@ umask 077
 [[ $EUID == 0 ]] || { echo '请使用 sudo 执行安装。' >&2; exit 1; }
 base=/opt/incus-audits
 conf=/etc/incus-audits
+update_helper=/usr/local/lib/incus-audits/agent-update.py
 export IA_CONF="$conf"
 src=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$src"
@@ -151,10 +152,21 @@ if [[ $role == agent ]]; then
         check_unattended_environment
     else
         python_ready || prepare_environment native
+        if [[ -f $update_helper ]]; then
+            python3 -IB "$update_helper" check-manual-install --maintenance-lock-fd 9 || {
+                echo '请先执行 sudo iaudit agent-update-recover，完成中断的文件回退。' >&2; exit 1;
+            }
+        fi
         detect_incus_socket "$conf"
     fi
 fi
-if [[ $unattended == no ]]; then prepare_environment "$mode"; fi
+if [[ $unattended == no ]]; then
+    prepare_environment "$mode"
+else
+    # Do not mark rejected read-only preflight as a mutation. The stable
+    # updater writes the phase durably under the inherited maintenance lock.
+    python3 -IB "$update_helper" begin-install --maintenance-lock-fd 9
+fi
 install -d -m 700 "$conf"
 # Only a fresh install can bootstrap flock in prepare_environment before locking.
 if [[ $role == agent && $agent_locked == no ]]; then lock_agent_install; fi
@@ -166,10 +178,33 @@ if [[ $mode == controller ]]; then
         python3 -B -m deploy.wizard "$conf" migrate
     fi
 fi
+replace_file() {
+    local temporary
+    temporary=$(mktemp "${2%/*}/.ia-install.XXXXXXXX")
+    install -m "$3" -- "$1" "$temporary"
+    sync "$temporary"
+    mv -fT -- "$temporary" "$2"
+    sync "${2%/*}"
+}
+write_revision() {
+    local revision_tmp
+    revision_tmp=$(mktemp "$conf/.installed-revision.XXXXXXXX")
+    printf '%s\n' "$1" > "$revision_tmp"
+    sync "$revision_tmp"
+    mv -fT -- "$revision_tmp" "$conf/installed-revision"
+    sync "$conf"
+}
 installed_revision=''
-# A tar extracted by the update worker has no .git. Leave its existing marker
-# alone: only that worker knows the verified candidate commit after success.
-if [[ $src == /opt/incus-audits-src && ! -L $src && -d $src/.git && ! -L $src/.git &&
+if [[ $role == agent && $unattended == no ]]; then
+    # Invalidate even a known old revision before a manual install changes
+    # runtime bytes. Only a confirmed official checkout can replace unknown.
+    write_revision unknown
+    install -d -m 755 "${update_helper%/*}"
+    replace_file agent_update.py "$update_helper" 644
+    sync "${update_helper%/*}/.."
+fi
+# The worker owns the revision marker for unattended packages.
+if [[ $unattended == no && $src == /opt/incus-audits-src && ! -L $src && -d $src/.git && ! -L $src/.git &&
       $(stat -c %u "$src") == 0 && $(stat -c %u "$src/.git") == 0 ]] &&
    ! find "$src" "$src/.git" -maxdepth 0 -perm /022 | grep -q . &&
    [[ $(git -C "$src" remote get-url origin 2>/dev/null) == https://github.com/J2026-dev/incus_audits.git &&
@@ -216,7 +251,10 @@ if [[ $mode != controller ]]; then
     # Both new installs and upgrades refresh the host units without changing consent or timer state.
     install -m 644 deploy/incus-audits-remote-archive.{service,timer} /etc/systemd/system/
     # Consent and timer enablement belong to agent_update.py, never to upgrade.
-    install -m 644 deploy/incus-audits-agent-update.{service,timer} /etc/systemd/system/
+    for suffix in service timer; do
+        unit_file=incus-audits-agent-update.$suffix
+        replace_file "deploy/$unit_file" "/etc/systemd/system/$unit_file" 644
+    done
     if [[ $mode == native ]]; then
         install -m 644 deploy/incus-audits-agent.service /etc/systemd/system/
         systemctl daemon-reload
@@ -269,8 +307,13 @@ if [[ $mode != controller ]]; then
         echo '保留已配对的主控地址、令牌和本机授权。可用 sudo iaudit control-enable 或 inspection-enable 按需授权。自动封禁默认关闭，需在手动授权后另行执行 sudo iaudit auto-ban-enable。'
     fi
 fi
-printf '%s\n' "$mode" > "$conf/mode"
-install -m 755 deploy/iaudit /usr/local/bin/iaudit
+if [[ $unattended == no ]]; then printf '%s\n' "$mode" > "$conf/mode"; fi
+if [[ $role == agent ]]; then
+    # Preserve a usable wrapper even if a write is interrupted.
+    replace_file deploy/iaudit /usr/local/bin/iaudit 755
+else
+    install -m 755 deploy/iaudit /usr/local/bin/iaudit
+fi
 if [[ $mode == native ]]; then
     if [[ $unattended == no ]]; then systemctl enable incus-audits-agent.service; fi
     systemctl restart incus-audits-agent.service
@@ -299,16 +342,12 @@ elif [[ $unattended == no ]]; then
     echo '网页恢复默认关闭，需独立隔离项目和存储池；请阅读 README 并执行 sudo iaudit remote-restore-enable。'
 fi
 if [[ -n $installed_revision ]]; then
-    # Replace atomically, without following a pre-existing marker symlink.
-    revision_tmp=$(mktemp "$conf/.installed-revision.XXXXXXXX")
-    printf '%s\n' "$installed_revision" > "$revision_tmp"
-    chmod 600 "$revision_tmp"
-    mv -fT -- "$revision_tmp" "$conf/installed-revision"
+    write_revision "$installed_revision"
 fi
 if [[ $role == agent && $upgrade == no && -t 0 && -t 1 ]]; then
     echo 'Agent 自动更新默认关闭。启用即信任官方 GitHub J2026-dev/incus_audits main 分支的未来代码以 root 自动执行。'
     if read -rp '接受以上信任时输入 ENABLE AGENT AUTO UPDATE（回车保持关闭）：' confirm && [[ $confirm == 'ENABLE AGENT AUTO UPDATE' ]]; then
-        if ! python3 -B agent_update.py enable --authorized-install --maintenance-lock-fd 9; then
+        if ! python3 -IB "$update_helper" enable --authorized-install --maintenance-lock-fd 9; then
             echo '自动更新未启用，请在本机执行 sudo iaudit agent-update-enable 重试。' >&2
         fi
     fi

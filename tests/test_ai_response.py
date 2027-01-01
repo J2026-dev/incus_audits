@@ -156,7 +156,7 @@ class HTTP(unittest.TestCase):
         data = dict(id=self.node, target='project/container', level='snapshot')
         with patch('audit.services.request', side_effect=TimeoutError('sensitive-provider-detail')) as outbound, \
                 patch('audit.services.evidence', return_value=('example', {'current': {}})), \
-                patch('audit.services.inspection.for_analysis', return_value=evidence()):
+                patch('audit.services.inspection.require_for_analysis', return_value=json.dumps(evidence())):
             self.request('integrations', 403, test, self.monitor)
             self.request('audit', 403, data, self.monitor)
             outbound.assert_not_called()

@@ -38,8 +38,8 @@ def busy(db, node, ts):
 def _expire(db, ts):
     db.execute("UPDATE remote_restore_jobs SET status='expired',finished=expires,error='not_claimed' "
                "WHERE status='pending' AND expires<=?", (ts,))
-    db.execute("UPDATE remote_restore_jobs SET status='uncertain',finished=?,error='needs_review' "
-               "WHERE status='claimed' AND claimed<=?", (ts, ts - backup.RESULT_SECONDS))
+    db.execute("UPDATE remote_restore_jobs SET status='uncertain',finished=claimed+?,error='needs_review' "
+               "WHERE status='claimed' AND claimed<=?", (backup.RESULT_SECONDS, ts - backup.RESULT_SECONDS))
 
 
 def _summary(row, ts):
@@ -125,13 +125,26 @@ def claim(db, token, data):
                      (ident,)).fetchone()
     if not row:
         return {'job': None}
-    if (row['target'].split('/')[0] != project or row['pool'] != pool or
-            any(control.target_of(item) == row['target'] for item in json.loads(node['snapshot']))):
-        db.execute("UPDATE remote_restore_jobs SET status='failed',finished=?,error='preflight' WHERE id=?", (ts, row['id']))
+    eligible = (row['target'].split('/')[0] == project and row['pool'] == pool and
+                not any(control.target_of(item) == row['target'] for item in json.loads(node['snapshot'])))
+    if eligible:
+        artifact = json.loads(row['artifact'])
+        backup._artifact(artifact)
+    # Inventory and artifact validation may straddle the pending deadline.
+    # A transient rollback doesn't consume this manual request; a later poll can retry.
+    wall = s.now()
+    if wall < max(ts, row['created']):
         return {'job': None}
-    artifact = json.loads(row['artifact'])
-    backup._artifact(artifact)
-    db.execute("UPDATE remote_restore_jobs SET status='claimed',claimed=? WHERE id=?", (ts, row['id']))
+    if wall >= row['expires']:
+        _expire(db, wall)
+        return {'job': None}
+    if not backup._current(node, wall):
+        return {'job': None}
+    if not eligible:
+        db.execute("UPDATE remote_restore_jobs SET status='failed',finished=?,error='preflight' WHERE id=?",
+                   (wall, row['id']))
+        return {'job': None}
+    db.execute("UPDATE remote_restore_jobs SET status='claimed',claimed=? WHERE id=?", (wall, row['id']))
     return {'job': dict(id=row['id'], source_job=row['source_job'], source_uuid=row['source_uuid'],
                         artifact=artifact, target=row['target'])}
 
@@ -151,7 +164,11 @@ def result(db, token, data):
     ts = s.now()
     if row['status'] == 'claimed' and row['claimed'] + backup.RESULT_SECONDS > ts:
         db.execute('UPDATE remote_restore_jobs SET status=?,finished=?,error=?,uuid=? WHERE id=?',
-                   (status, ts, error, uuid, job))
+                   (status, max(ts, row['claimed']), error, uuid, job))
+        if status == 'succeeded':
+            # The isolated project is no longer known empty. Require a new poll
+            # rather than offering another restore on the pre-import readiness.
+            db.execute('DELETE FROM remote_restore_workers WHERE node=?', (node['id'],))
     else:
         s.require((row['status'], row['error'], row['uuid']) == (status, error, uuid))
     return {'ok': True}
@@ -172,8 +189,9 @@ def reconcile(db, token, data):
     node, ts = backup._authenticated_node(db, token), s.now()
     s.require(not backup._rebind_pending(db, node, ts), '节点正在重新绑定，不能确认恢复核查')
     db.execute("UPDATE remote_restore_jobs SET status='uncertain',error='needs_review',"
-               "finished=COALESCE(finished,?),reviewed=COALESCE(reviewed,?) "
-               "WHERE node=? AND status IN ('claimed','uncertain')", (ts, ts, node['id']))
+               "finished=COALESCE(finished,CASE WHEN claimed>? THEN claimed WHEN claimed<=? THEN claimed+? ELSE ? END),"
+               "reviewed=COALESCE(reviewed,?) WHERE node=? AND status IN ('claimed','uncertain')",
+               (ts, ts - backup.RESULT_SECONDS, backup.RESULT_SECONDS, ts, ts, node['id']))
     # A pending task must not become deliverable after releasing the fuse.
     db.execute("UPDATE remote_restore_jobs SET status='failed',error='preflight',"
                "finished=COALESCE(finished,?) WHERE node=? AND status='pending'", (ts, node['id']))

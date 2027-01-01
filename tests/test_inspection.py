@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from audit import control, inspection as i, storage, store as s
 from audit.database import dump_postgres
+from audit.services import Services
 from controller import Controller
 
 
@@ -309,6 +310,97 @@ class Protocol(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.load(task['id'])
 
+    def test_request_binds_incarnation_and_restart_cancels_even_without_delivery(self):
+        original = dict(self.instance, incarnation='a' * 64)
+        restarted = dict(self.instance, incarnation='b' * 64)
+        self.report(original)
+        task = self.enqueue()
+        self.assertEqual(self.jobs()[0]['incarnation'], original['incarnation'])
+        self.assertEqual(self.enqueue(), task)
+        self.report(restarted, response=False)
+        self.assertEqual(self.jobs()[0]['attempts'], 0)
+        self.assertEqual(self.status(task['id'])['error'], 'identity_changed')
+        self.assertNotIn('inspection', self.report(original))
+        self.report(restarted)
+        retry = self.enqueue()
+        self.assertNotEqual(task['id'], retry['id'])
+        dispatched = self.report(restarted)['inspection']
+        self.assertEqual(dispatched, dict(id=retry['id'], project='p', name='ct', uuid=self.uid,
+                                          expires=retry['expires']))
+
+    def test_bind_when_first_available_before_dispatch_but_never_relabel_legacy_capture(self):
+        self.report(self.instance)
+        legacy = self.enqueue()['id']
+        self.assertEqual(self.report(self.instance)['inspection']['id'], legacy)
+        captured = evidence(self.ts)
+        self.result(legacy, ok=True, evidence=captured)
+        waiting = self.enqueue()['id']
+        current = dict(self.instance, incarnation='a' * 64)
+        self.report(current, response=False)
+        jobs = {row['id']: row for row in self.jobs()}
+        self.assertIsNone(jobs[legacy]['incarnation'])
+        self.assertEqual(self.load(legacy), captured)
+        self.assertEqual(jobs[waiting]['incarnation'], current['incarnation'])
+        self.assertIsNone(jobs[waiting]['delivered'])
+        # Losing a known run ID doesn't fall back to UUID-only dispatch.
+        self.assertNotIn('inspection', self.report(self.instance))
+        self.assertEqual(self.status(waiting)['error'], 'identity_changed')
+
+    def test_receipt_and_analysis_recheck_incarnation_independent_of_dispatch(self):
+        self.instance['incarnation'] = 'a' * 64
+        self.report(self.instance)
+        ident = self.enqueue()['id']
+        self.report(self.instance)
+        captured = evidence(self.ts)
+        # Exercise the callback/read guards separately from heartbeat cancellation.
+        with patch.object(i, 'dispatch', return_value=None):
+            self.report(dict(self.instance, incarnation='b' * 64))
+            for payload in (dict(ok=True, evidence=captured), dict(ok=False, error='proc_unreadable')):
+                with self.assertRaises(ValueError):
+                    self.result(ident, **payload)
+            self.assertEqual(self.status(ident)['status'], 'sent')
+            self.report(self.instance)
+            self.assertEqual(self.result(ident, ok=True, evidence=captured), {'ok': True})
+            self.assertEqual(self.load(ident), captured)
+            self.report(dict(self.instance, incarnation=None))
+            with self.assertRaises(ValueError):
+                self.result(ident, ok=True, evidence=captured)
+            with self.assertRaises(ValueError):
+                self.load(ident)
+        self.report(dict(self.instance, incarnation='b' * 64))
+        self.report(self.instance)
+        self.assertEqual(self.status(ident)['error'], 'identity_changed')
+        self.assertIsNone(self.jobs()[0]['evidence'])
+        with self.assertRaises(ValueError):
+            self.load(ident)
+
+    def test_background_model_send_requires_still_valid_inspection(self):
+        self.instance['incarnation'] = 'a' * 64
+        ident = self.complete()
+        service = Services(self.path, dict(AI_ENABLED='true', AI_BASE_URL='https://synthetic.invalid/v1',
+                                          AI_MODEL='synthetic', AI_API_KEY='test-key'))
+        request = dict(id=1, target='p/ct', level='process', inspection=ident)
+        with (patch.object(service.audit_jobs, 'start', return_value={'status': 'running'}) as start,
+              patch('audit.services.model_review') as model):
+            self.assertEqual(service.analyze(request, background=(('owner', 'rev'), {})), {'status': 'running'})
+            execute, release = start.call_args.args[-2:]
+            try:
+                self.report(dict(self.instance, incarnation='b' * 64))
+                with self.assertRaises(ValueError):
+                    execute()
+            finally:
+                release()
+            model.assert_not_called()
+            with s.connect(self.path) as db:
+                self.assertIsNone(db.execute('SELECT 1 FROM reports').fetchone())
+            self.instance['incarnation'] = 'b' * 64
+            request['inspection'] = self.complete()
+            model.return_value = 'synthetic report'
+            self.assertEqual(service.analyze(request)['status'], 'succeeded')
+            payload = model.call_args.args[2]
+            self.assertIn('process_snapshot', payload)
+            self.assertNotIn(self.instance['incarnation'], json.dumps(payload))
+
     def test_directional_evidence_round_trip_and_legacy_jobs(self):
         self.report(self.instance)
         task = self.enqueue()
@@ -459,6 +551,26 @@ class MigrationAndArchive(unittest.TestCase):
                 self.assertEqual(i.report_evidence(db, dict(id=1)), {'evidence': None})
                 self.assertEqual(s.dashboard(db)['reports'][0]['has_evidence'], 0)
                 self.assertTrue(db.execute('SELECT * FROM inspection_jobs').description)
+
+    def test_upgrade_existing_inspection_jobs_leaves_legacy_binding_unset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'old.db'
+            ident = str(uuid4())
+            ts = s.now()
+            with s.connect(path, True) as db:
+                db.execute('CREATE TABLE inspection_jobs(id TEXT PRIMARY KEY NOT NULL,node INTEGER NOT NULL, '
+                           'target TEXT NOT NULL,uuid TEXT NOT NULL,status TEXT NOT NULL,error TEXT,evidence TEXT, '
+                           'created INTEGER NOT NULL,expires INTEGER NOT NULL,delivered INTEGER,finished INTEGER, '
+                           'attempts INTEGER NOT NULL DEFAULT 0)')
+                db.execute("INSERT INTO inspection_jobs VALUES(?,1,'p/ct',?,'succeeded',NULL,?,?,?,?,?,1)",
+                           (ident, str(uuid4()), i.encode_evidence(evidence(ts)), ts - 2, ts + 300, ts - 1, ts))
+            s.init(path)
+            s.init(path)
+            with s.connect(path) as db:
+                task = i.lookup(db, ident, ts, evidence=True)
+                self.assertIsNone(task['incarnation'])
+                self.assertEqual(task['status'], 'succeeded')
+                self.assertEqual(json.loads(task['evidence']), evidence(ts))
 
     def test_postgres_archive_excludes_jobs_not_schema(self):
         with patch('audit.database.subprocess.run') as run:

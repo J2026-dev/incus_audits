@@ -95,6 +95,18 @@ class PoolHistory(unittest.TestCase):
         self.trend(range(700, 821, 20), interval=3 * 3600)
         self.assertEqual(self.query()['forecast']['span_seconds'], 18 * 3600)
 
+    def test_positive_prediction_near_threshold_is_not_already_reached(self):
+        total = 1_000_000
+        for used in (899_999, 900_000, 900_001):
+            points = [dict(status='ok', total=total, used=used-i*1500, ts=self.ts-i*3600)
+                      for i in range(19)]
+            days = pool_history.forecast(points, points[0])['days_to_90']
+            if used < 900_000:
+                self.assertGreater(days, 0)
+                self.assertLess(days, .01)
+            else:
+                self.assertEqual(days, 0)
+
     def test_forecast_uses_current_pool_trend_independent_of_display_window(self):
         self.extend_retention()
         self.trend(range(680, 801, 20))

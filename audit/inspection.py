@@ -3,7 +3,7 @@ import json
 import re
 from uuid import uuid4
 
-from . import control, store as s
+from . import control, operations, store as s
 
 MAX_RESULT_BYTES = 1024 * 1024
 MAX_PROCESSES = 1024
@@ -243,25 +243,25 @@ def encode_evidence(evidence):
     return encoded
 
 
-def instance_for(rows, target, uuid):
-    return next((r for r in rows if control.target_of(r) == target and r.get('uuid') == uuid), None)
-
-
-def identity_error(rows, target, uuid):
-    instance = instance_for(rows, target, uuid)
-    if not instance or sum(r.get('uuid') == uuid for r in rows) != 1:
-        return 'identity_changed'
+def check_instance(rows, target, uuid, incarnation=None):
+    matches = [r for r in rows if r.get('uuid') == uuid]
+    if len(matches) != 1 or control.target_of(matches[0]) != target:
+        return None, 'identity_changed'
+    instance = matches[0]
     if instance.get('inspect_capable') is not True:
-        return 'not_capable'
+        return None, 'not_capable'
     if instance['status'] != 'Running':
-        return 'not_running'
-    return None
+        return None, 'not_running'
+    if incarnation is not None and instance.get('incarnation') != incarnation:
+        return None, 'identity_changed'
+    return instance, None
 
 
-def require_instance(node, target, uuid, ts):
+def require_instance(node, target, uuid, ts, incarnation=None):
     s.require(node and s.online(node, ts), '节点不存在或已离线')
-    error = identity_error(json.loads(node['snapshot']), target, uuid)
+    instance, error = check_instance(json.loads(node['snapshot']), target, uuid, incarnation)
     s.require(not error, '实例已变更、未运行或不支持进程取证，请刷新页面')
+    return instance
 
 
 def summary(row, ts):
@@ -281,7 +281,9 @@ def summary(row, ts):
 def maintain(db, ts):
     db.execute("UPDATE inspection_jobs SET status='expired',error='expired',finished=expires "
                "WHERE status='pending' AND expires<=?", (ts,))
-    db.execute('DELETE FROM inspection_jobs WHERE finished<=?', (ts - RETENTION,))
+    cutoff = ts - RETENTION
+    operations.preserve_inspection_cleanup(db, ts, cutoff)
+    db.execute('DELETE FROM inspection_jobs WHERE finished<=?', (cutoff,))
 
 
 def clear_node(db, node):
@@ -295,41 +297,52 @@ def enqueue(db, data):
     s.require(uuid, '实例标识无效，请刷新页面')
     ts = s.now()
     node = db.execute('SELECT * FROM nodes WHERE id=?', (node_id,)).fetchone()
-    require_instance(node, target, uuid, ts)
+    instance = require_instance(node, target, uuid, ts)
+    incarnation = instance.get('incarnation')
     maintain(db, ts)
     task = db.execute("SELECT * FROM inspection_jobs WHERE node=? AND status='pending'", (node_id,)).fetchone()
     if task:
-        s.require(task['target'] == target and task['uuid'] == uuid, '节点已有待执行取证任务')
+        s.require(task['target'] == target and task['uuid'] == uuid and
+                  (task['incarnation'] is None or task['incarnation'] == incarnation), '节点已有待执行取证任务')
+        bind_undelivered(db, task, instance)
         return summary(task, ts)  # Duplicate admin request: do not schedule another collection.
     ident = str(uuid4())
     expires = ts + max(TTL, node['interval'] * (MAX_DELIVERIES - 1) + 30)
-    db.execute("INSERT INTO inspection_jobs(id,node,target,uuid,status,created,expires) VALUES(?,?,?,?,'pending',?,?)",
-               (ident, node_id, target, uuid, ts, expires))
+    db.execute("INSERT INTO inspection_jobs(id,node,target,uuid,incarnation,status,created,expires) "
+               "VALUES(?,?,?,?,?,'pending',?,?)", (ident, node_id, target, uuid, incarnation, ts, expires))
     s.log(db, f"进程取证请求 · {node['name']} · {target}")
     return dict(id=ident, status='pending', error=None, expires=expires)
+
+
+def bind_undelivered(db, task, instance):
+    # An upgraded Agent may first report its run ID while a job is waiting.
+    # Never retroactively label a previously dispatched legacy capture.
+    incarnation = instance.get('incarnation')
+    if task['incarnation'] is None and task['delivered'] is None and incarnation is not None:
+        db.execute('UPDATE inspection_jobs SET incarnation=? WHERE id=?', (incarnation, task['id']))
 
 
 def dispatch(db, node, rows, *, deliver=True):
     """Revalidate on every heartbeat, including ones carrying a higher-priority command."""
     ts = s.now()
     maintain(db, ts)
-    task = None
-    for row in db.execute("SELECT id,target,uuid,status,expires,attempts FROM inspection_jobs "
+    task = selected = None
+    for row in db.execute("SELECT id,target,uuid,incarnation,status,expires,attempts,delivered FROM inspection_jobs "
                           "WHERE node=? AND status IN ('pending','succeeded')", (node,)).fetchall():
-        error = identity_error(rows, row['target'], row['uuid'])
+        instance, error = check_instance(rows, row['target'], row['uuid'], row['incarnation'])
         if error:
             # Never re-enable evidence after the observed identity/capability/state was lost.
             # Keep the original finish time for retention of already completed jobs.
             db.execute("UPDATE inspection_jobs SET status='cancelled',error=?,finished=coalesce(finished,?),evidence=NULL "
                        "WHERE id=?", (error, ts, row['id']))
         elif row['status'] == 'pending':
-            task = row
+            bind_undelivered(db, row, instance)
+            task, selected = row, instance
     if not deliver or not task or task['attempts'] >= MAX_DELIVERIES:
         return None
-    instance = instance_for(rows, task['target'], task['uuid'])
     db.execute('UPDATE inspection_jobs SET delivered=coalesce(delivered,?),attempts=attempts+1 WHERE id=?',
                (ts, task['id']))
-    return dict(id=task['id'], project=instance['project'], name=instance['name'],
+    return dict(id=task['id'], project=selected['project'], name=selected['name'],
                 uuid=task['uuid'], expires=task['expires'])
 
 
@@ -346,6 +359,10 @@ def result(db, token, data):
         raise s.Denied
     ts = s.now()
     s.require(task['delivered'] is not None, '取证任务尚未下发')
+    # A bound result (including an exact retry) cannot acknowledge a different
+    # or now-unknown run. Older delivered jobs keep the UUID-only retry contract.
+    if task['incarnation'] is not None:
+        require_instance(node, task['target'], task['uuid'], ts, task['incarnation'])
     # Only fixed, non-sensitive errors are accepted.
     status, error, encoded = ('succeeded', None, encode_evidence(data['evidence'])) if data['ok'] else (
         'failed', choice(data['error'], ERROR_CODES), None)
@@ -354,7 +371,8 @@ def result(db, token, data):
                   (task['status'], task['error'], task['evidence']) == (status, error, encoded), '取证结果已记录或失效')
         return {'ok': True}
     s.require(task['status'] == 'pending' and ts < task['expires'], '取证任务已过期或失效')
-    require_instance(node, task['target'], task['uuid'], ts)
+    if task['incarnation'] is None:
+        require_instance(node, task['target'], task['uuid'], ts)
     if data['ok']:
         sampled, duration = data['evidence']['sampled'], data['evidence']['duration_ms']
         # The report/result use separate clocks. Bound both the capture start and
@@ -371,7 +389,7 @@ def result(db, token, data):
 def lookup(db, ident, ts, *, evidence=False):
     ident = control.identity(ident)
     s.require(ident)
-    columns = 'id,node,target,uuid,status,error,expires,delivered,finished' + (',evidence' if evidence else '')
+    columns = 'id,node,target,uuid,incarnation,status,error,expires,delivered,finished' + (',evidence' if evidence else '')
     row = db.execute(f'SELECT {columns} FROM inspection_jobs WHERE id=?', (ident,)).fetchone()
     s.require(row and ts < (row['finished'] if row['finished'] is not None else row['expires']) + RETENTION,
               '取证任务不存在或已过期')
@@ -384,16 +402,21 @@ def status(db, data):
     return summary(lookup(db, data['id'], ts), ts)
 
 
-def for_analysis(db, node_id, target, job_id):
-    """Load completed evidence without consuming it; caller supplies an authenticated admin context."""
+def require_for_analysis(db, node_id, target, job_id):
+    """Revalidate completed evidence against the current node snapshot without consuming it."""
     node_id, target = s.number(node_id, 1), s.text(target, 257)
     ts = s.now()
     task = lookup(db, job_id, ts, evidence=True)
     s.require(task['node'] == node_id and task['target'] == target and task['status'] == 'succeeded'
               and task['evidence'] is not None, '取证任务未完成、已失效或与实例不匹配')
     node = db.execute('SELECT * FROM nodes WHERE id=?', (node_id,)).fetchone()
-    require_instance(node, target, task['uuid'], ts)
-    return json.loads(task['evidence'])
+    require_instance(node, target, task['uuid'], ts, task['incarnation'])
+    return task['evidence']
+
+
+def for_analysis(db, node_id, target, job_id):
+    """Load completed evidence; caller supplies an authenticated admin context."""
+    return json.loads(require_for_analysis(db, node_id, target, job_id))
 
 
 def report_evidence(db, data):
